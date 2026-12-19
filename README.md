@@ -9,11 +9,7 @@
 
 ## 截图
 
-- 总览：积分余额、每日签到、近 7 天用量
-
-  ![总览](docs/screenshots/overview.png)
-
-- 同一张卡片右上角切到「派猫猫旅行」：逐账号看状态、点按钮派出或领取
+- 在总览的「每日签到」卡片右上角切到「派猫猫旅行」：逐账号看状态、点按钮派出或领取
 
   ![派猫猫旅行](docs/screenshots/overview-travel.png)
 
@@ -61,7 +57,51 @@
 
 ## 安装与启动
 
-同一份代码可以按两种形态使用：作为 WorkBuddy 插件，或者作为独立工具。任选其一，也可以都装——两种装法共用 `~/.workbuddy/toolbox/` 里的账号数据。
+不想自己敲命令？把下面这段话复制给你常用的 AI 助手（WorkBuddy 等），让它来装：
+
+```
+帮我安装 WorkBuddy 工具箱：把 https://github.com/TAROLRO/workbuddy-toolbox 克隆到本机，照着仓库 README 的「安装与启动」运行 install.ps1（-Mode both -Autostart -StartUI），完成后把面板地址告诉我，失败就把报错原文贴给我。
+```
+
+### 三步装好
+
+**第 1 步：先跑起来**
+
+```powershell
+git clone https://github.com/TAROLRO/workbuddy-toolbox.git
+cd workbuddy-toolbox
+.\install.ps1 -StartUI
+```
+
+装到 `%LOCALAPPDATA%\WorkBuddyToolbox` 并自动打开面板 `http://127.0.0.1:8765/`。到这里签到、看积分、切号就能用了。
+
+以后想再打开面板：
+
+```powershell
+& "$env:LOCALAPPDATA\WorkBuddyToolbox\scripts\wb_toolbox.py" ui start --open
+```
+
+**第 2 步（可选）：开机自动签到**
+
+```powershell
+.\install.ps1 -Autostart
+```
+
+注册两个登录自启任务并立即启动：`WorkBuddyToolbox-Web`（登录后拉起面板服务）和 `WorkBuddyToolbox-Daemon`（登录后补签、每天 00:05 签到，并做自动接力的定时检查）。
+
+**第 3 步（可选）：在 WorkBuddy 对话里用自然语言**
+
+```powershell
+.\install.ps1 -Mode plugin
+```
+
+把插件复制到 `%USERPROFILE%\.workbuddy\plugins\marketplaces\workbuddy-plugins-local\workbuddy-toolbox`。然后重启 WorkBuddy，在插件页安装 / 启用「WorkBuddy 工具箱」，对话里说「打开工具箱面板」。
+
+插件页里一直看不到它的话：在插件页把本地插件目录 `%USERPROFILE%\.workbuddy\plugins\marketplaces\workbuddy-plugins-local` 添加进来，再重新打开插件页。
+
+> 整个仓库本身就是一个合法的插件目录。想改代码的话，直接把仓库放在上面那个路径里用就行，不用再复制。
+
+### 两种形态的区别
 
 | | 作为 WorkBuddy 插件 | 作为独立工具 |
 |---|---|---|
@@ -70,57 +110,16 @@
 | 网页面板、命令行 | 有 | 有 |
 | 对话里的自然语言触发 | 有 | 没有 |
 
-先把代码拿到本地：
+只想用面板和命令行，第 1 步就够了；还想在对话里说一句话就签到，再做第 3 步。两种装法共用 `~/.workbuddy/toolbox/` 里的账号数据，也可以一次装完：`.\install.ps1 -Mode both -Autostart -StartUI`。
 
-```powershell
-git clone https://github.com/TAROLRO/workbuddy-toolbox.git
-cd workbuddy-toolbox
-```
-
-（或者下载 ZIP 解压，在解压出来的目录里操作。）
-
-### 方式一：作为 WorkBuddy 插件
-
-```powershell
-.\install.ps1 -Mode plugin
-```
-
-脚本把 `.codebuddy-plugin`、`ai.workbuddy`、`skills`、`README.md`、`LICENSE` 复制到：
-
-```
-%USERPROFILE%\.workbuddy\plugins\marketplaces\workbuddy-plugins-local\workbuddy-toolbox
-```
-
-然后：
-
-1. 重启 WorkBuddy
-2. 在插件页里安装 / 启用「WorkBuddy 工具箱」
-3. 在对话里说「打开工具箱面板」
-
-插件页里一直看不到它的话：在插件页把本地插件目录 `%USERPROFILE%\.workbuddy\plugins\marketplaces\workbuddy-plugins-local` 添加进来，再重新打开插件页。
-
-> 整个仓库本身就是一个合法的插件目录。想改代码的话，直接把仓库放在上面那个路径里用就行，不用再复制。
-
-### 方式二：作为独立工具
-
-```powershell
-.\install.ps1            # 复制到 %LOCALAPPDATA%\WorkBuddyToolbox
-.\install.ps1 -StartUI   # 装完顺便启动面板并打开浏览器
-```
-
-装好之后，随时这样打开面板：
-
-```powershell
-& "$env:LOCALAPPDATA\WorkBuddyToolbox\scripts\wb_toolbox.py" ui start --open
-```
-
-`install.ps1` 的常用参数：
+### 更多参数
 
 | 参数 | 作用 |
 |---|---|
 | （不带参数） | 装到 `%LOCALAPPDATA%\WorkBuddyToolbox`，重复执行即覆盖更新 |
 | `-StartUI` | 装完立刻启动面板并打开浏览器 |
-| `-Autostart` | 注册两个登录自启的计划任务并立即启动：`WorkBuddyToolbox-Web`（登录后在后台拉起面板服务）和 `WorkBuddyToolbox-Daemon`（登录后补签、每天 00:05 签到，并做自动接力的定时检查） |
+| `-Autostart` | 注册两个登录自启的计划任务并立即启动 |
+| `-Mode plugin` | 装成 WorkBuddy 插件（`-Mode both` = 插件和独立工具一起装） |
 | `-TargetDir <路径>` | 换一个安装目录 |
 | `-Port <端口>` | 面板端口，默认 8765 |
 | `-Uninstall` | 卸载：停掉任务和进程、删除安装目录；`~/.workbuddy/toolbox/` 里的账号数据保留不动 |
@@ -148,6 +147,8 @@ git pull
 账号绑定、快照、日志都在 `~/.workbuddy/toolbox/`，重装或更新不会动它们。
 
 ## 使用
+
+**第一次用**：在 WorkBuddy 客户端登录你常用的账号 → 打开面板的「账号与接力」页点「绑定当前账号」；换另一个账号登录后再绑定一次。之后回到「总览」点签到，切号、迁移对话也都在面板里点按钮就行。
 
 两种形态用的是同一个 `wb_toolbox.py`：
 
@@ -212,7 +213,7 @@ workbuddy-toolbox/
 - **账号显示「已确认未授权」**：快照里的登录态已被服务端拒绝，点「重新登录此账号」重新授权。
 - **面板打不开**：`ui status` 看服务是否在跑；端口冲突时用 `ui start --port 8766`。
 - **签到返回 `AUTH_REJECTED`**：登录失效，重新登录该账号后再试。
-- **`install.ps1` 找不到 Python**：先在终端确认 `python --version` 能输出版本号（3.8 及以上）；重开一个终端再试。
+- **`install.ps1` 找不到 Python**：先在终端确认 `python --version` 能输出版本号（3.8 及以上），再重开一个终端重试。
 
 ## 许可
 

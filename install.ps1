@@ -286,11 +286,11 @@ if ($WantPlugin) {
             Copy-Dir -From (Join-Path $RepoRoot 'ai.workbuddy') -To (Join-Path $PluginDest 'ai.workbuddy') -Clean
         }
         Copy-Dir -From (Join-Path $RepoRoot 'skills') -To (Join-Path $PluginDest 'skills') -Clean
-        foreach ($f in @('README.md', 'LICENSE')) {
+        foreach ($f in @('README.md', 'LICENSE', 'install.ps1')) {
             $src = Join-Path $RepoRoot $f
             if (Test-Path -LiteralPath $src) { Copy-Item -LiteralPath $src -Destination (Join-Path $PluginDest $f) -Force }
         }
-        Write-Note '已复制：.codebuddy-plugin / ai.workbuddy / skills / README.md / LICENSE'
+        Write-Note '已复制：.codebuddy-plugin / ai.workbuddy / skills / README.md / LICENSE / install.ps1'
     }
 
     # 本地插件市场清单：客户端扫描目录后会自动生成，没有时先写一份

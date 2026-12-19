@@ -1,6 +1,6 @@
 ---
 name: workbuddy-toolbox
-description: WorkBuddy 桌面端的本地工具箱技能：每日签到、派猫猫旅行（手动派出/领取）、多账号绑定与一键切换、账号重新登录（OAuth 浏览器授权）、对话与完整数据迁移、积分池与积分接力、积分与本机用量查看、本地网页面板、开机自启签到。当用户提到 WorkBuddy 的签到、积分、余额、到期时间、用量、切换账号/切号、绑定账号、登录失效/重新登录、派猫猫旅行、对话迁移、积分接力/积分池、打开工具箱面板/界面/点按钮操作、安装开机自动签到时使用。典型说法："帮我签到"、"每日自动签到"、"开机自动签到"、"派猫猫旅行"、"派出猫猫"、"领取旅行奖励"、"看看猫猫旅行状态"、"绑定这个账号"、"切换到小号/切号"、"重新登录这个账号"、"这个账号登录失效了"、"看看我的积分/用量/余额/到期时间"、"打开工具箱面板/界面"、"我要点按钮操作"、"把对话迁移到另一个账号"、"一键迁移全部对话"、"选择对话迁移"、"完整迁移账号数据"、"积分接力"、"接力到下一个账号"、"余额不足自动换号"、"看看积分池/哪个号先到期"、"安装开机自启签到"。
+description: WorkBuddy 桌面端的本地工具箱技能：每日签到、派猫猫旅行（手动派出/领取）、多账号绑定与一键切换、账号重新登录（OAuth 浏览器授权）、对话与完整数据迁移、积分池与积分接力、积分与本机用量查看、本地网页面板、开机自启签到。当用户提到 WorkBuddy 的签到、积分、余额、到期时间、用量、切换账号/切号、绑定账号、登录失效/重新登录、派猫猫旅行、对话迁移、积分接力/积分池、打开工具箱面板/界面/点按钮操作、安装开机自动签到时使用。典型说法："帮我签到"、"每日自动签到"、"开机自动签到"、"派猫猫旅行"、"派出猫猫"、"领取旅行奖励"、"看看猫猫旅行状态"、"绑定这个账号"、"切换到小号/切号"、"重新登录这个账号"、"这个账号登录失效了"、"看看我的积分/用量/余额/到期时间"、"打开工具箱面板/界面"、"我要点按钮操作"、"把对话迁移到另一个账号"、"一键迁移全部对话"、"选择对话迁移"、"完整迁移账号数据"、"积分接力"、"接力到下一个账号"、"余额不足自动换号"、"看看积分池/哪个号先到期"、"安装开机自启签到"、"安装工具箱"、"卸载工具箱"。
 ---
 
 # WorkBuddy 工具箱
@@ -23,6 +23,7 @@ python "<本技能目录的绝对路径>/scripts/wb_toolbox.py" <子命令> [参
 - 对话与数据：列出对话、迁移（可带空间/长期记忆/连接器/自动化/云端映射）、回滚最近一次迁移。
 - 积分与用量：积分余额与到期批次、本机 Token 用量、积分池排序与积分接力（手动或自动）。
 - 本地网页面板（总览 / 账号与接力 / 上下文洞察 / 对话迁移）、开机自启签到、环境自检 `doctor`。
+- 安装与维护：用仓库里的 `install.ps1` 把工具箱装成 WorkBuddy 插件或独立工具、注册登录自启、更新、卸载（见第 8 节）。
 
 **不做**（功能范围；遇到这类请求直接说明，不要用变通方式实现）
 
@@ -168,4 +169,37 @@ python "<本技能目录的绝对路径>/scripts/wb_toolbox.py" <子命令> [参
 - `... doctor --online`：检查客户端运行时、凭据位置、Token 解密、绑定账号数、自启任务、签到接口连通性。
 - 命令返回非 `ok` 时先读 `report` / `message` 并如实转述，不要自行猜测原因，也不要重试写操作。
 - 完整错误码清单与处理方式见 [references/errors.md](references/errors.md)（`RUNTIME_NOT_FOUND`、`NO_AUTH`、`KEY_MISMATCH`、`DB_LOCKED`、`SNAPSHOT_EXPIRED`、`PRECHECK_UNVERIFIED`、`SNAPSHOT_WRITE_FAILED`、`SWITCH_VERIFY_FAILED`、`OAUTH_*`、`TARGET_LOW`、`TRAVEL_*` 等）；与安全相关的三个预检状态以「能力边界 → 必须遵守」为准。
+
+## 8. 安装、更新与卸载（在本机部署，或用户让你帮他装）
+
+用户说「帮我装一下 WorkBuddy 工具箱 / 更新工具箱 / 卸载工具箱」时按这里做。仓库：`https://github.com/TAROLRO/workbuddy-toolbox`（Windows 10/11 + Python 3.8+，脚本自己会找 Python）。
+
+**先找 `install.ps1`**
+
+- 本 SKILL.md 所在目录向上两级就是仓库根（`skills/workbuddy-toolbox` → `skills` → 仓库）；里面有 `install.ps1` 就就地用它。
+- 没有（比如在客户端插件缓存里运行）就先克隆：`git clone https://github.com/TAROLRO/workbuddy-toolbox.git <临时目录或用户指定目录>`。
+
+**再选参数执行**（PowerShell；脚本自己会提权无关，普通用户权限即可）
+
+| 用户想要 | 命令 |
+|---|---|
+| 只要面板和命令行 | `powershell -ExecutionPolicy Bypass -File <仓库>\install.ps1` |
+| 装完顺手打开面板 | 加 `-StartUI` |
+| 登录后自动签到 | 加 `-Autostart`（注册 `WorkBuddyToolbox-Web`、`WorkBuddyToolbox-Daemon` 两个登录自启任务并立即启动） |
+| 在 WorkBuddy 对话里用 | 加 `-Mode plugin`（复制到 `%USERPROFILE%\.workbuddy\plugins\marketplaces\workbuddy-plugins-local\workbuddy-toolbox`） |
+| 全都要 | `-Mode both -Autostart -StartUI` |
+| 换目录 / 换端口 | `-TargetDir <路径>` / `-Port <端口>` |
+| 卸载 | `-Uninstall`（只删安装目录和上面两个计划任务；`~/.workbuddy/toolbox/` 里的账号数据、备份、日志保留，不要替用户删） |
+| 重复执行 | 即覆盖更新；独立工具默认 `-Port 8765`、`%LOCALAPPDATA%\WorkBuddyToolbox` |
+
+**装完后**
+
+- `-Mode plugin` / `-Mode both`：提醒用户重启 WorkBuddy，在插件页安装 / 启用「WorkBuddy 工具箱」；插件页看不到时，把本地插件目录 `%USERPROFILE%\.workbuddy\plugins\marketplaces\workbuddy-plugins-local` 加进插件页再重开。
+- `-StartUI` 会打开 `http://127.0.0.1:8765/`；没开就告诉用户 `python "<安装目录>/scripts/wb_toolbox.py" ui start --open`（插件方式换成插件目录里的脚本路径）。
+
+**边界**
+
+- 安装 / 更新 / 卸载属于写操作：动计划任务（`-Autostart` 或 `-Uninstall`）前先向用户确认。
+- 脚本报错、找不到 Python、PowerShell 执行策略拦截时，把 `install.ps1` 的原始输出转述给用户；执行策略问题建议改用 `powershell -ExecutionPolicy Bypass -File <仓库>\install.ps1 ...`。
+- 不要修改 `~/.workbuddy/toolbox/` 下的账号数据、不要改系统代理或环境变量、不要安装第三方 Python 包。
 
