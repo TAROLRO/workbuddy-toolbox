@@ -1,0 +1,1175 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""上下文洞察（Context Insights）：增量索引 + 聚合。
+
+数据源
+    ~/.workbuddy/projects/<工作区>/<会话 id>.jsonl
+    ~/.workbuddy/projects/<工作区>/<会话 id>/subagents/agent-*.jsonl
+索引库
+    ~/.workbuddy/toolbox/insights.db（SQLite，按 路径 + mtime + size 增量）
+
+口径说明（与面板上显示的文案一一对应）
+    - 「计费 Token」= 每次模型请求服务商报告的 prompt + completion 逐次累加。
+    - 「积分」= 每次请求 rawUsage.credit 累加（本机真实计费，不是估价）。
+    - 「缓存命中率」= cached_tokens / prompt_tokens。
+    - 「构成」= 每轮 context-usage 官方投影（systemPrompt / conversation / tools / mcp / skills）
+      的占比，折算到该轮内每次请求的 prompt tokens；输出侧按 reasoning_tokens 拆成推理与回答。
+      没有投影的请求不计入构成，并单独返回 comp_missing_tokens 以便界面如实标注。
+    - 「活跃时长」= 相邻记录时间差累加，单次间隔超过 5 分钟视为空闲不计。
+"""
+
+import json
+import os
+import re
+import sqlite3
+import threading
+import time
+from datetime import date, datetime, timedelta
+
+IDLE_GAP_MS = 5 * 60 * 1000
+
+COMP_KEYS = ("systemPrompt", "conversation", "tools", "mcp", "skills")
+COMP_LABEL = {
+    "systemPrompt": "系统提示词",
+    "conversation": "对话与结果",
+    "tools": "工具定义",
+    "mcp": "MCP 工具",
+    "skills": "技能注入",
+    "reasoning": "推理",
+    "answer": "回答",
+}
+COMP_ORDER = ("systemPrompt", "tools", "mcp", "skills", "conversation", "reasoning", "answer")
+
+_PREFILTER = ('"usage"', '"function_call"', '"message"', '"reasoning"', '"context-usage"',
+              '"turnFileChanges"', '"skillSelections"', '"compaction"')
+
+_UQ_RE = re.compile(r"<user_query\b[^>]*>(.*?)</user_query\s*>", re.IGNORECASE | re.DOTALL)
+_INJ_RE = re.compile(
+    r"<(system-reminder|user_info|identity_context|project_context|memory|additional-data|"
+    r"available_deferred_tools|connector-status|compact-summary|user_query|skill)\b[^>]*>.*?</\1\s*>",
+    re.IGNORECASE | re.DOTALL,
+)
+_TAG_RE = re.compile(r"<[^>]{1,200}>")
+_SEG_SPLIT_RE = re.compile(r"\|\||&&|;|\||\n")
+_ENV_ASSIGN_RE = re.compile(r"^[A-Za-z_][A-Za-z0-9_]*=")
+_SHELL_NOISE = {"cd", "export", "set", "then", "do", "if", "for", "while", "else", "fi", "done",
+                "return", "exit", "true", "false", "test", "{",
+                # heredoc / 内联脚本里的语句首词，不是被执行的程序
+                "import", "from", "def", "class", "const", "let", "var", "function", "print",
+                "raise", "with", "try", "except", "elif", "lambda", "await", "async", "pass",
+                "break", "continue", "yield", "assert", "global", "nonlocal", "del"}
+
+_INDEX_LOCK = threading.Lock()
+_INDEX_STATE = {"running": False, "done": 0, "total": 0, "error": None, "last": 0.0, "current": ""}
+
+
+# ---------------------------------------------------------------------------
+# 路径
+# ---------------------------------------------------------------------------
+def workbuddy_root():
+    return os.environ.get("WORKBUDDY_CONFIG_DIR") or os.path.join(os.path.expanduser("~"), ".workbuddy")
+
+
+def data_dir():
+    return os.environ.get("WORKBUDDY_TOOLBOX_DIR") or os.path.join(workbuddy_root(), "toolbox")
+
+
+def projects_dir():
+    return os.environ.get("WORKBUDDY_TOOLBOX_PROJECTS") or os.path.join(workbuddy_root(), "projects")
+
+
+def db_file():
+    return os.environ.get("WORKBUDDY_TOOLBOX_DB") or os.path.join(workbuddy_root(), "workbuddy.db")
+
+
+def index_path():
+    return os.path.join(data_dir(), "insights.db")
+
+
+# ---------------------------------------------------------------------------
+# 索引库
+# ---------------------------------------------------------------------------
+SCHEMA = """
+CREATE TABLE IF NOT EXISTS files(
+  path TEXT PRIMARY KEY, session_id TEXT, is_sub INTEGER, mtime REAL, size INTEGER, indexed_at REAL,
+  first_ts INTEGER, last_ts INTEGER, active_ms INTEGER, user_msgs INTEGER, assistant_msgs INTEGER,
+  compactions INTEGER, file_changes INTEGER, ctx_tokens INTEGER, ctx_window INTEGER,
+  first_user TEXT, title_ai TEXT, errors INTEGER
+);
+CREATE TABLE IF NOT EXISTS requests(
+  path TEXT, session_id TEXT, turn_id TEXT, ts INTEGER, day TEXT, model TEXT,
+  input INTEGER, output INTEGER, cached INTEGER, reason INTEGER, credit REAL,
+  c_sys REAL, c_tools REAL, c_mcp REAL, c_skills REAL, c_conv REAL, c_reason REAL, c_answer REAL,
+  covered INTEGER
+);
+CREATE INDEX IF NOT EXISTS requests_day ON requests(day);
+CREATE INDEX IF NOT EXISTS requests_sid ON requests(session_id);
+CREATE INDEX IF NOT EXISTS requests_path ON requests(path);
+CREATE TABLE IF NOT EXISTS events(
+  path TEXT, session_id TEXT, ts INTEGER, day TEXT, kind TEXT, key TEXT
+);
+CREATE INDEX IF NOT EXISTS events_day ON events(day);
+CREATE INDEX IF NOT EXISTS events_kind ON events(kind, key);
+CREATE INDEX IF NOT EXISTS events_path ON events(path);
+"""
+
+
+def open_db():
+    os.makedirs(data_dir(), exist_ok=True)
+    con = sqlite3.connect(index_path(), timeout=30)
+    con.execute("PRAGMA journal_mode=WAL")
+    con.execute("PRAGMA synchronous=NORMAL")
+    con.executescript(SCHEMA)
+    return con
+
+
+# ---------------------------------------------------------------------------
+# 解析
+# ---------------------------------------------------------------------------
+def _visible_text(content):
+    if isinstance(content, str):
+        raw = content
+    elif isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, dict):
+                t = item.get("text")
+                if isinstance(t, str) and t.strip():
+                    parts.append(t)
+            elif isinstance(item, str):
+                parts.append(item)
+        raw = "\n".join(parts)
+    else:
+        return ""
+    raw = raw.strip()
+    if not raw:
+        return ""
+    m = _UQ_RE.search(raw)
+    if m:
+        raw = m.group(1)
+    raw = _INJ_RE.sub(" ", raw)
+    raw = _TAG_RE.sub(" ", raw)
+    lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
+    return " ".join(lines).strip()
+
+
+def _split_segments(command):
+    """按 && / || / ; / | / 换行切分命令，忽略引号内的分隔符。"""
+    segs = []
+    buf = []
+    quote = None
+    i = 0
+    n = len(command)
+    while i < n:
+        ch = command[i]
+        if quote:
+            buf.append(ch)
+            if ch == quote:
+                quote = None
+            i += 1
+            continue
+        if ch in ("'", '"'):
+            quote = ch
+            buf.append(ch)
+            i += 1
+            continue
+        two = command[i:i + 2]
+        if two in ("&&", "||"):
+            segs.append("".join(buf))
+            buf = []
+            i += 2
+            continue
+        if ch in (";", "|", "\n"):
+            segs.append("".join(buf))
+            buf = []
+            i += 1
+            continue
+        buf.append(ch)
+        i += 1
+    segs.append("".join(buf))
+    return segs
+
+
+def _programs(command):
+    """从 shell 命令里提取实际执行的程序名（按段各取段首）。"""
+    out = []
+    if not command:
+        return out
+    for seg in _split_segments(command):
+        seg = seg.strip()
+        if not seg:
+            continue
+        toks = seg.split()
+        i = 0
+        while i < len(toks) and _ENV_ASSIGN_RE.match(toks[i]):
+            i += 1
+        if i >= len(toks):
+            continue
+        tok = toks[i].strip("\"'")
+        if not tok or tok.startswith("-") or tok.startswith(">") or tok.startswith("$"):
+            continue
+        raw_tok = tok
+        tok = os.path.basename(tok.replace("\\", "/"))
+        tok = re.sub(r"\.(exe|cmd|bat|ps1|sh)$", "", tok, flags=re.IGNORECASE)
+        if tok.isupper() and len(tok) <= 8:
+            continue  # heredoc 结束标记（EOF / PY / SH …）
+        tok = tok.lower()
+        if not tok or len(tok) > 24 or tok in _SHELL_NOISE or tok.isdigit():
+            continue
+        if not re.match(r"^[a-z0-9_.\-+\u4e00-\u9fff]+$", tok):
+            continue
+        out.append(tok)
+        if len(out) >= 6:
+            break
+    return out
+
+
+def _tool_args(raw):
+    if isinstance(raw, dict):
+        return raw
+    if not isinstance(raw, str) or not raw:
+        return {}
+    try:
+        obj = json.loads(raw)
+        return obj if isinstance(obj, dict) else {}
+    except ValueError:
+        return {}
+
+
+def _day_of(ts):
+    try:
+        return datetime.fromtimestamp(ts / 1000.0).strftime("%Y-%m-%d")
+    except (OverflowError, OSError, ValueError):
+        return ""
+
+
+def parse_transcript(path, session_id, is_sub):
+    """单文件解析：返回 (file_row, request_rows, event_rows)。"""
+    reqs = []
+    events = []
+    snaps = []          # (ts, {category: tokens})
+    seen_req = set()
+    turns = set()
+    prev_ts = None
+    first_ts = 0
+    last_ts = 0
+    active_ms = 0
+    user_msgs = assistant_msgs = 0
+    compactions = 0
+    comp_ids = set()
+    file_changes = 0
+    ctx_tokens = 0
+    ctx_window = 0
+    first_user = ""
+    title_ai = ""
+    errors = 0
+
+    try:
+        fh = open(path, "r", encoding="utf-8", errors="replace")
+    except OSError:
+        return None, [], []
+
+    with fh:
+        for line in fh:
+            if not any(marker in line for marker in _PREFILTER):
+                continue
+            try:
+                obj = json.loads(line)
+            except ValueError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            rtype = obj.get("type")
+            ts = obj.get("timestamp")
+            if not isinstance(ts, (int, float)):
+                ts = None
+            if ts:
+                ts = int(ts)
+                if not first_ts or ts < first_ts:
+                    first_ts = ts
+                if ts > last_ts:
+                    last_ts = ts
+                if prev_ts is not None and 0 < ts - prev_ts <= IDLE_GAP_MS:
+                    active_ms += ts - prev_ts
+                prev_ts = ts
+
+            pd = obj.get("providerData")
+            if not isinstance(pd, dict):
+                pd = {}
+
+            if rtype == "message":
+                role = obj.get("role")
+                if role == "user":
+                    user_msgs += 1
+                    if not first_user and not is_sub:
+                        text = _visible_text(obj.get("content"))
+                        if text and len(text) > 2:
+                            first_user = text[:160]
+                elif role == "assistant":
+                    assistant_msgs += 1
+                cid = pd.get("compactionId")
+                if cid and cid not in comp_ids:
+                    comp_ids.add(cid)
+                    compactions += 1
+
+            elif rtype == "context-usage":
+                cats = obj.get("usageByCategory")
+                if isinstance(cats, dict) and ts:
+                    total = sum(float(cats.get(k) or 0) for k in COMP_KEYS)
+                    if total > 0:
+                        snaps.append((ts, {k: float(cats.get(k) or 0) / total for k in COMP_KEYS}))
+                ct = obj.get("contextTokens")
+                if isinstance(ct, (int, float)) and ct > ctx_tokens:
+                    ctx_tokens = int(ct)
+                cw = obj.get("contextWindow")
+                if isinstance(cw, (int, float)) and cw > ctx_window:
+                    ctx_window = int(cw)
+
+            elif rtype in ("function_call", "function_call_result", "reasoning"):
+                usage = pd.get("usage")
+                if isinstance(usage, dict) and ts:
+                    key = (pd.get("conversationRequestId"), pd.get("stepSeq"), pd.get("messageId"), ts)
+                    if key not in seen_req:
+                        seen_req.add(key)
+                        raw = pd.get("rawUsage") if isinstance(pd.get("rawUsage"), dict) else {}
+                        inp = int(usage.get("inputTokens") or raw.get("prompt_tokens") or 0)
+                        out = int(usage.get("outputTokens") or raw.get("completion_tokens") or 0)
+                        cached = 0
+                        details = usage.get("inputTokensDetails")
+                        if isinstance(details, list) and details and isinstance(details[0], dict):
+                            cached = int(details[0].get("cached_tokens") or 0)
+                        if not cached:
+                            cached = int(raw.get("prompt_cache_hit_tokens") or raw.get("cached_tokens") or 0)
+                        reason = 0
+                        odet = usage.get("outputTokensDetails")
+                        if isinstance(odet, list) and odet and isinstance(odet[0], dict):
+                            reason = int(odet[0].get("reasoning_tokens") or 0)
+                        if not reason:
+                            reason = int(raw.get("completion_thinking_tokens") or 0)
+                        credit = raw.get("credit")
+                        try:
+                            credit = float(credit or 0)
+                        except (TypeError, ValueError):
+                            credit = 0.0
+                        turn_id = str(pd.get("conversationRequestId") or "")
+                        if turn_id:
+                            turns.add(turn_id)
+                        reqs.append({
+                            "ts": ts, "day": _day_of(ts), "turn": turn_id,
+                            "model": str(pd.get("requestModelId") or pd.get("model") or ""),
+                            "input": inp, "output": out, "cached": min(cached, inp) if inp else 0,
+                            "reason": min(reason, out) if out else 0, "credit": credit,
+                        })
+
+                if rtype == "function_call":
+                    name = str(obj.get("name") or "")
+                    if name and ts:
+                        events.append((ts, _day_of(ts), "tool", name))
+                        args = _tool_args(obj.get("arguments"))
+                        if name in ("Bash", "PowerShell"):
+                            cmd = args.get("command")
+                            if isinstance(cmd, str):
+                                for prog in _programs(cmd):
+                                    events.append((ts, _day_of(ts), "cmd", prog))
+                        elif name == "Skill":
+                            sk = args.get("skill") or args.get("name")
+                            if isinstance(sk, str) and sk.strip():
+                                events.append((ts, _day_of(ts), "skill", sk.strip()))
+                elif rtype == "function_call_result":
+                    if obj.get("status") not in (None, "completed"):
+                        errors += 1
+
+            sel = pd.get("codebuddy.ai/skillSelections")
+            if isinstance(sel, list) and ts:
+                for item in sel:
+                    if isinstance(item, dict):
+                        nm = item.get("name") or item.get("id")
+                        if isinstance(nm, str) and nm.strip():
+                            events.append((ts, _day_of(ts), "skill", nm.strip()))
+
+            tfc = pd.get("turnFileChanges")
+            if isinstance(tfc, list):
+                file_changes += len(tfc)
+
+            if rtype == "ai-title" and not title_ai:
+                t = obj.get("aiTitle")
+                if isinstance(t, str):
+                    title_ai = t[:120]
+
+    # 构成折算：每次请求取「不晚于它的最近一次投影」，没有则退到最早一次
+    snaps.sort(key=lambda x: x[0])
+    snap_ts = [s[0] for s in snaps]
+    req_rows = []
+    for r in reqs:
+        ratios = None
+        if snaps:
+            lo, hi = 0, len(snap_ts) - 1
+            idx = -1
+            while lo <= hi:
+                mid = (lo + hi) // 2
+                if snap_ts[mid] <= r["ts"]:
+                    idx = mid
+                    lo = mid + 1
+                else:
+                    hi = mid - 1
+            ratios = snaps[idx if idx >= 0 else 0][1]
+        covered = 1 if ratios else 0
+        inp = float(r["input"])
+        if ratios:
+            c_sys = inp * ratios["systemPrompt"]
+            c_tools = inp * ratios["tools"]
+            c_mcp = inp * ratios["mcp"]
+            c_skills = inp * ratios["skills"]
+            c_conv = inp * ratios["conversation"]
+        else:
+            c_sys = c_tools = c_mcp = c_skills = c_conv = 0.0
+        out = float(r["output"])
+        c_reason = float(r["reason"])
+        c_answer = max(0.0, out - c_reason)
+        req_rows.append((
+            path, session_id, r["turn"], r["ts"], r["day"], r["model"],
+            r["input"], r["output"], r["cached"], r["reason"], r["credit"],
+            c_sys, c_tools, c_mcp, c_skills, c_conv, c_reason, c_answer, covered,
+        ))
+
+    event_rows = [(path, session_id, ts, day, kind, key) for (ts, day, kind, key) in events]
+
+    try:
+        st = os.stat(path)
+        mtime, size = st.st_mtime, st.st_size
+    except OSError:
+        mtime, size = 0.0, 0
+
+    file_row = (
+        path, session_id, 1 if is_sub else 0, mtime, size, time.time(),
+        first_ts, last_ts, active_ms, user_msgs, assistant_msgs,
+        compactions, file_changes, ctx_tokens, ctx_window,
+        first_user, title_ai, errors,
+    )
+    return file_row, req_rows, event_rows
+
+
+# ---------------------------------------------------------------------------
+# 增量索引
+# ---------------------------------------------------------------------------
+def list_transcripts():
+    """返回 [(path, session_id, is_sub)]。"""
+    root = projects_dir()
+    out = []
+    if not os.path.isdir(root):
+        return out
+    for dirpath, dirnames, filenames in os.walk(root):
+        base = os.path.basename(dirpath)
+        parent = os.path.basename(os.path.dirname(dirpath))
+        is_sub_dir = base == "subagents"
+        for name in filenames:
+            if not name.endswith(".jsonl"):
+                continue
+            stem = name[:-6]
+            if is_sub_dir:
+                if not stem.startswith("agent-"):
+                    continue
+                sid = parent
+                if not sid:
+                    continue
+                out.append((os.path.join(dirpath, name), sid, True))
+            else:
+                if stem.startswith("agent-"):
+                    continue
+                out.append((os.path.join(dirpath, name), stem, False))
+    return out
+
+
+def _pending_work(con):
+    files = list_transcripts()
+    known = {}
+    for row in con.execute("SELECT path, mtime, size FROM files"):
+        known[row[0]] = (row[1], row[2])
+    todo = []
+    for path, sid, is_sub in files:
+        try:
+            st = os.stat(path)
+        except OSError:
+            continue
+        if known.get(path) != (st.st_mtime, st.st_size):
+            todo.append((path, sid, is_sub))
+    live = set(p for p, _s, _i in files)
+    gone = [p for p in known if p not in live]
+    return todo, gone
+
+
+def sync_index(force=False):
+    """增量重建索引；返回统计。线程安全（同一时间只有一个索引在跑）。"""
+    if not _INDEX_LOCK.acquire(blocking=False):
+        return {"ok": True, "skipped": True, "state": dict(_INDEX_STATE)}
+    try:
+        con = open_db()
+        try:
+            todo, gone = _pending_work(con)
+            if force:
+                con.execute("DELETE FROM requests")
+                con.execute("DELETE FROM events")
+                con.execute("DELETE FROM files")
+                con.commit()
+                todo, gone = _pending_work(con)
+            _INDEX_STATE.update({"running": True, "done": 0, "total": len(todo), "error": None, "current": ""})
+            for path in gone:
+                con.execute("DELETE FROM requests WHERE path = ?", (path,))
+                con.execute("DELETE FROM events WHERE path = ?", (path,))
+                con.execute("DELETE FROM files WHERE path = ?", (path,))
+            if gone:
+                con.commit()
+            for path, sid, is_sub in todo:
+                _INDEX_STATE["current"] = os.path.basename(path)
+                file_row, req_rows, event_rows = parse_transcript(path, sid, is_sub)
+                if file_row is not None:
+                    con.execute("DELETE FROM requests WHERE path = ?", (path,))
+                    con.execute("DELETE FROM events WHERE path = ?", (path,))
+                    con.execute("DELETE FROM files WHERE path = ?", (path,))
+                    con.execute(
+                        "INSERT INTO files VALUES (%s)" % ",".join("?" * 18), file_row
+                    )
+                    if req_rows:
+                        con.executemany(
+                            "INSERT INTO requests VALUES (%s)" % ",".join("?" * 19), req_rows
+                        )
+                    if event_rows:
+                        con.executemany(
+                            "INSERT INTO events VALUES (%s)" % ",".join("?" * 6), event_rows
+                        )
+                    con.commit()
+                _INDEX_STATE["done"] += 1
+            _INDEX_STATE["last"] = time.time()
+            return {"ok": True, "indexed": len(todo), "removed": len(gone)}
+        finally:
+            con.close()
+    except Exception as e:  # noqa: BLE001
+        _INDEX_STATE["error"] = "%s: %s" % (type(e).__name__, e)
+        return {"ok": False, "error": _INDEX_STATE["error"]}
+    finally:
+        _INDEX_STATE["running"] = False
+        _INDEX_STATE["current"] = ""
+        _INDEX_LOCK.release()
+
+
+def ensure_index_async(force=False):
+    """若索引过期且没有任务在跑，就起一个后台线程重建。"""
+    if _INDEX_STATE["running"]:
+        return False
+    try:
+        con = open_db()
+        try:
+            todo, gone = _pending_work(con)
+        finally:
+            con.close()
+    except Exception:  # noqa: BLE001
+        todo, gone = [], []
+    if not todo and not gone and not force:
+        return False
+    th = threading.Thread(target=sync_index, kwargs={"force": force}, daemon=True)
+    th.start()
+    return True
+
+
+def index_status():
+    return {
+        "running": bool(_INDEX_STATE["running"]),
+        "done": int(_INDEX_STATE["done"]),
+        "total": int(_INDEX_STATE["total"]),
+        "current": _INDEX_STATE["current"],
+        "error": _INDEX_STATE["error"],
+        "last": _INDEX_STATE["last"],
+    }
+
+
+# ---------------------------------------------------------------------------
+# 聚合
+# ---------------------------------------------------------------------------
+def _session_meta():
+    """从 workbuddy.db 读会话元信息：{sid: {...}}。"""
+    meta = {}
+    path = db_file()
+    if not os.path.isfile(path):
+        return meta
+    try:
+        con = sqlite3.connect("file:%s?mode=ro" % path.replace("?", "%3F"), uri=True)
+    except sqlite3.Error:
+        return meta
+    try:
+        rows = con.execute(
+            "SELECT s.id, s.title, s.custom_title, s.cwd, s.user_id, s.model, s.context_window, "
+            "s.status, s.updated_at, s.created_at, s.deleted_at, sp.name "
+            "FROM sessions s LEFT JOIN spaces sp ON s.space_id = sp.id"
+        ).fetchall()
+    except sqlite3.Error:
+        rows = []
+    finally:
+        con.close()
+    for r in rows:
+        sid, title, custom, cwd, uid, model, cwin, status, upd, cre, deleted, space = r
+        meta[str(sid)] = {
+            "title": (custom or title or "").strip(),
+            "cwd": cwd or "",
+            "uid": str(uid or ""),
+            "model": model or "",
+            "context_window": int(cwin or 0),
+            "status": status or "",
+            "updated_at": int(upd or 0),
+            "created_at": int(cre or 0),
+            "deleted": bool(deleted) and str(deleted) not in ("", "-1", "0"),
+            "space": space or "",
+        }
+    return meta
+
+
+def _composition(sums):
+    total = sum(sums.values())
+    items = []
+    for key in COMP_ORDER:
+        val = float(sums.get(key) or 0)
+        items.append({
+            "key": key,
+            "label": COMP_LABEL[key],
+            "value": round(val),
+            "share": (val / total) if total > 0 else 0.0,
+        })
+    return items
+
+
+def _new_session_agg():
+    return {
+        "requests": 0, "turns": set(), "input": 0, "output": 0, "cached": 0, "reason": 0,
+        "credits": 0.0, "last_ts": 0, "models": {}, "comp": {k: 0.0 for k in COMP_ORDER},
+        "covered_tokens": 0, "tokens": 0,
+    }
+
+
+def _fold_session_row(agg, r):
+    """把一行 requests 记录累加进会话聚合（会话卡片与 sid 聚焦共用，保证字段口径一致）。"""
+    sid, turn, ts, d, model, inp, out, cached, reason, credit, cs, ct, cm, ck, cv, cr, ca, covered = r
+    agg["requests"] += 1
+    if turn:
+        agg["turns"].add(turn)
+    agg["input"] += inp
+    agg["output"] += out
+    agg["cached"] += cached
+    agg["reason"] += reason
+    agg["credits"] += credit
+    agg["tokens"] += inp + out
+    if ts > agg["last_ts"]:
+        agg["last_ts"] = ts
+    if model:
+        agg["models"][model] = agg["models"].get(model, 0) + 1
+    if covered:
+        agg["comp"]["systemPrompt"] += cs
+        agg["comp"]["tools"] += ct
+        agg["comp"]["mcp"] += cm
+        agg["comp"]["skills"] += ck
+        agg["comp"]["conversation"] += cv
+        agg["comp"]["reasoning"] += cr
+        agg["comp"]["answer"] += ca
+        agg["covered_tokens"] += inp + out
+    return covered
+
+
+def _session_card(sid, agg, meta, fmeta, labels):
+    m = meta.get(sid) or {}
+    fm = fmeta.get(sid) or {}
+    title = m.get("title") or fm.get("title_ai") or "(无标题)"
+    cwd = m.get("cwd") or ""
+    space = m.get("space") or ""
+    models = sorted(agg["models"].items(), key=lambda x: -x[1])
+    return {
+        "id": sid,
+        "title": title,
+        "cwd": cwd,
+        "workspace": os.path.basename(cwd.replace("\\", "/")) if cwd else "",
+        "space": space,
+        "uid": m.get("uid", ""),
+        "account": labels.get(m.get("uid", ""), ""),
+        "model": (models[0][0] if models else m.get("model") or ""),
+        "models": [k for k, _v in models[:3]],
+        "status": m.get("status", ""),
+        "requests": agg["requests"],
+        "turns": len(agg["turns"]),
+        "input": agg["input"],
+        "output": agg["output"],
+        "tokens": agg["tokens"],
+        "cached": agg["cached"],
+        "cache_rate": (agg["cached"] / agg["input"]) if agg["input"] else 0.0,
+        "credits": round(agg["credits"], 4),
+        "last_ts": agg["last_ts"],
+        "first_user": fm.get("first_user", ""),
+        "active_ms": fm.get("active_ms", 0),
+        "ctx_tokens": fm.get("ctx_tokens", 0),
+        "ctx_window": fm.get("ctx_window") or m.get("context_window") or 0,
+        "compactions": fm.get("compactions", 0),
+        "file_changes": fm.get("file_changes", 0),
+        "errors": fm.get("errors", 0),
+        "sub_agents": fm.get("sub_agents", 0),
+        "composition": _composition(agg["comp"]),
+        "comp_covered": (agg["covered_tokens"] / agg["tokens"]) if agg["tokens"] else 0.0,
+    }
+
+
+def _parse_ymd(s):
+    try:
+        return datetime.strptime(str(s)[:10], "%Y-%m-%d").date()
+    except Exception:
+        return None
+
+
+def _month_bounds(ym):
+    """'YYYY-MM' -> (first_date, last_date, ym)；非法输入返回 None。"""
+    try:
+        y, m = int(str(ym)[:4]), int(str(ym)[5:7])
+        first = date(y, m, 1)
+    except Exception:
+        return None
+    nxt = date(y + (1 if m == 12 else 0), 1 if m == 12 else m + 1, 1)
+    return first, nxt - timedelta(days=1), "%04d-%02d" % (y, m)
+
+
+def _earliest_day():
+    """「全部日期」范围用的最早记录日（requests 与 events 取更早者）；无数据返回 None。"""
+    con = open_db()
+    try:
+        vals = []
+        for sql in (
+            "SELECT MIN(day) FROM requests WHERE day IS NOT NULL AND day != ''",
+            "SELECT MIN(day) FROM events WHERE day IS NOT NULL AND day != ''",
+        ):
+            try:
+                v = con.execute(sql).fetchone()[0]
+            except sqlite3.Error:
+                v = None
+            if v:
+                vals.append(str(v)[:10])
+        days = [d for d in (_parse_ymd(v) for v in vals) if d]
+        return min(days) if days else None
+    finally:
+        con.close()
+
+
+def calendar_data(month=None, uid=None):
+    """月历热力图数据：整月逐日 Token 聚合 + 当月汇总 + 有数据的年份。
+
+    只受账号范围影响，不受全局日期 / 技能 / 工具 / 命令筛选影响。
+    """
+    today = date.today()
+    bounds = _month_bounds(month) if month else None
+    if not bounds:
+        bounds = _month_bounds("%04d-%02d" % (today.year, today.month))
+    first, last, ym = bounds
+    con = open_db()
+    try:
+        rows = con.execute(
+            "SELECT session_id, day, input, output, cached FROM requests WHERE day >= ? AND day <= ?",
+            (first.isoformat(), last.isoformat()),
+        ).fetchall()
+        year_rows = con.execute(
+            "SELECT DISTINCT substr(day, 1, 4) FROM requests WHERE day IS NOT NULL AND day != ''"
+        ).fetchall()
+    finally:
+        con.close()
+    meta = _session_meta() if uid else {}
+
+    def in_scope(sid):
+        if not uid:
+            return True
+        return ((meta.get(sid) or {}).get("uid") or "") == uid
+
+    agg = {}
+    for sid, d, inp, out, cached in rows:
+        if not in_scope(sid):
+            continue
+        slot = agg.get(d)
+        if slot is None:
+            slot = agg[d] = {"tokens": 0, "input": 0, "output": 0, "cached": 0, "requests": 0}
+        slot["tokens"] += (inp or 0) + (out or 0)
+        slot["input"] += inp or 0
+        slot["output"] += out or 0
+        slot["cached"] += cached or 0
+        slot["requests"] += 1
+
+    today_iso = today.isoformat()
+    n_days = (last - first).days + 1
+    days = []
+    total = t_in = t_cache = t_req = 0
+    active = 0
+    peak = None
+    for i in range(n_days):
+        d = (first + timedelta(days=i)).isoformat()
+        s = agg.get(d) or {"tokens": 0, "input": 0, "output": 0, "cached": 0, "requests": 0}
+        days.append({
+            "date": d, "tokens": s["tokens"], "input": s["input"], "output": s["output"],
+            "cached": s["cached"], "requests": s["requests"], "future": d > today_iso,
+        })
+        total += s["tokens"]; t_in += s["input"]; t_cache += s["cached"]; t_req += s["requests"]
+        if s["tokens"] > 0:
+            active += 1
+            if peak is None or s["tokens"] > peak["tokens"]:
+                peak = {"date": d, "tokens": s["tokens"]}
+
+    years = []
+    for r in year_rows:
+        v = str(r[0] or "").strip()
+        if len(v) == 4 and v.isdigit():
+            years.append(int(v))
+    if today.year not in years:
+        years.append(today.year)
+    years = sorted(set(years))
+
+    return {
+        "ok": True,
+        "month": ym,
+        "year": first.year,
+        "month_num": first.month,
+        "days": days,
+        "summary": {
+            "month": ym, "days": n_days, "tokens": total,
+            "input": t_in, "cached": t_cache, "requests": t_req,
+            "active_days": active,
+            "cache_rate": (t_cache / t_in) if t_in else 0.0,
+            "peak": peak,
+        },
+        "years": years,
+    }
+
+
+def query(days=7, uid=None, day=None, skill=None, tool=None, cmd=None, search=None,
+          sort="recent", limit=120, account_labels=None, sid=None,
+          start=None, end=None, month=None, cal_month=None, all_dates=False):
+    """按范围与筛选条件聚合洞察数据。
+
+    全局日期范围：all_dates（全部记录） > 显式 start/end > month(YYYY-MM) > day(YYYY-MM-DD) > days 预设。
+    cal_month：月历热力图要展示的月份（默认取范围结束日所在月）。
+
+    sid：聚焦某个会话。命中时它的卡片一定出现在 sessions 第一位并带 "focus": true，
+    即使它不在当前日期 / 账号 / 技能工具命令筛选内，或被 limit 截断。
+    """
+    today = date.today()
+    s = _parse_ymd(start) if start else None
+    e = _parse_ymd(end) if end else None
+    if all_dates:
+        # 全部日期：从最早一条记录到今天，不受 366 天上限约束
+        first = _earliest_day()
+        e = today
+        s = first if (first and first <= today) else today
+    else:
+        if s and e:
+            if s > e:
+                s, e = e, s
+        elif month:
+            b = _month_bounds(month)
+            if b:
+                s, e = b[0], b[1]
+        elif day:
+            _d = _parse_ymd(day)
+            if _d:
+                s = e = _d
+        if not s or not e:
+            try:
+                preset = max(1, min(int(days or 7), 90))
+            except (TypeError, ValueError):
+                preset = 7
+            e = today
+            s = today - timedelta(days=preset - 1)
+        if (e - s).days + 1 > 366:
+            s = e - timedelta(days=365)
+    days = (e - s).days + 1
+    start_day, end_day = s.isoformat(), e.isoformat()
+    start = s
+    if day:
+        day = str(day)[:10]
+    focus_sid = str(sid).strip() if sid is not None else ""
+    focus_sid = focus_sid or None
+
+    con = open_db()
+    try:
+        reqs = con.execute(
+            "SELECT session_id, turn_id, ts, day, model, input, output, cached, reason, credit, "
+            "c_sys, c_tools, c_mcp, c_skills, c_conv, c_reason, c_answer, covered "
+            "FROM requests WHERE day >= ? AND day <= ?",
+            (start_day, end_day),
+        ).fetchall()
+        events = con.execute(
+            "SELECT session_id, ts, day, kind, key FROM events WHERE day >= ? AND day <= ?",
+            (start_day, end_day),
+        ).fetchall()
+        file_rows = con.execute(
+            "SELECT path, session_id, is_sub, first_ts, last_ts, active_ms, user_msgs, assistant_msgs, "
+            "compactions, file_changes, ctx_tokens, ctx_window, first_user, title_ai, errors FROM files"
+        ).fetchall()
+        # 聚焦会话：按 session_id 取全量行（不受日期范围限制）
+        focus_rows = []
+        if focus_sid:
+            focus_rows = con.execute(
+                "SELECT session_id, turn_id, ts, day, model, input, output, cached, reason, credit, "
+                "c_sys, c_tools, c_mcp, c_skills, c_conv, c_reason, c_answer, covered "
+                "FROM requests WHERE session_id = ?",
+                (focus_sid,),
+            ).fetchall()
+        indexed_files = len(file_rows)
+        try:
+            last_indexed = con.execute("SELECT MAX(indexed_at) FROM files").fetchone()[0] or 0.0
+        except sqlite3.Error:
+            last_indexed = 0.0
+        indexed_sessions = len(set(r[1] for r in file_rows))
+    finally:
+        con.close()
+
+    meta = _session_meta()
+    labels = account_labels or {}
+
+    def uid_of(sid):
+        m = meta.get(sid)
+        return m["uid"] if m else ""
+
+    # 账号范围
+    if uid:
+        scope = set(sid for sid in set(r[0] for r in reqs) | set(e[0] for e in events) if uid_of(sid) == uid)
+    else:
+        scope = None  # 不过滤
+
+    def in_scope(sid):
+        return scope is None or sid in scope
+
+    # 日期收窄
+    if day:
+        reqs = [r for r in reqs if r[3] == day]
+        events = [e for e in events if e[2] == day]
+    reqs = [r for r in reqs if in_scope(r[0])]
+    events = [e for e in events if in_scope(e[0])]
+
+    # 会话级筛选（技能 / 工具 / 命令）只影响会话卡片
+    session_filter = None
+    for kind, key in (("skill", skill), ("tool", tool), ("cmd", cmd)):
+        if key:
+            hit = set(e[0] for e in events if e[3] == kind and e[4] == key)
+            session_filter = hit if session_filter is None else (session_filter & hit)
+    if session_filter is None:
+        session_filter = None
+
+    # KPI
+    kpi = {
+        "sessions": 0, "requests": len(reqs), "turns": 0, "input": 0, "output": 0, "total": 0,
+        "cached": 0, "cache_rate": 0.0, "credits": 0.0, "tool_calls": 0, "active_ms": 0,
+        "compactions": 0, "file_changes": 0, "errors": 0, "sub_agents": 0,
+    }
+    comp = {k: 0.0 for k in COMP_ORDER}
+    comp_missing = 0
+    by_day = {}
+    per_session = {}
+    turns_all = set()
+    for r in reqs:
+        sid, turn, ts, d, model, inp, out, cached, reason, credit, cs, ct, cm, ck, cv, cr, ca, covered = r
+        agg = per_session.get(sid)
+        if agg is None:
+            agg = per_session[sid] = _new_session_agg()
+        covered = _fold_session_row(agg, r)
+        if turn:
+            turns_all.add((sid, turn))
+        if not covered:
+            comp_missing += inp + out
+        comp["systemPrompt"] += cs
+        comp["tools"] += ct
+        comp["mcp"] += cm
+        comp["skills"] += ck
+        comp["conversation"] += cv
+        comp["reasoning"] += cr
+        comp["answer"] += ca
+        kpi["input"] += inp
+        kpi["output"] += out
+        kpi["cached"] += cached
+        kpi["credits"] += credit
+        slot = by_day.get(d)
+        if slot is None:
+            slot = by_day[d] = {
+                "date": d, "tokens": 0, "credits": 0.0, "requests": 0,
+                "input": 0, "output": 0, "cached": 0, "reason": 0,
+            }
+        slot["tokens"] += inp + out
+        slot["credits"] += credit
+        slot["requests"] += 1
+        slot["input"] += inp
+        slot["output"] += out
+        slot["cached"] += cached
+        slot["reason"] += reason
+
+    kpi["total"] = kpi["input"] + kpi["output"]
+    kpi["turns"] = len(turns_all)
+    kpi["cache_rate"] = (kpi["cached"] / kpi["input"]) if kpi["input"] else 0.0
+
+    # 文件级元信息聚合到会话
+    fmeta = {}
+    for row in file_rows:
+        (_p, sid, is_sub, fts, lts, active, um, am, comps, fchg, ctok, cwin, fuser, tai, errs) = row
+        m = fmeta.get(sid)
+        if m is None:
+            m = fmeta[sid] = {
+                "first_ts": 0, "last_ts": 0, "active_ms": 0, "user_msgs": 0, "assistant_msgs": 0,
+                "compactions": 0, "file_changes": 0, "ctx_tokens": 0, "ctx_window": 0,
+                "first_user": "", "title_ai": "", "errors": 0, "sub_agents": 0, "files": 0,
+            }
+        m["files"] += 1
+        if is_sub:
+            m["sub_agents"] += 1
+        else:
+            if fuser:
+                m["first_user"] = fuser
+            if tai:
+                m["title_ai"] = tai
+            if ctok > m["ctx_tokens"]:
+                m["ctx_tokens"] = ctok
+            if cwin > m["ctx_window"]:
+                m["ctx_window"] = cwin
+        if fts and (not m["first_ts"] or fts < m["first_ts"]):
+            m["first_ts"] = fts
+        if lts > m["last_ts"]:
+            m["last_ts"] = lts
+        m["active_ms"] += active or 0
+        m["user_msgs"] += um or 0
+        m["assistant_msgs"] += am or 0
+        m["compactions"] += comps or 0
+        m["file_changes"] += fchg or 0
+        m["errors"] += errs or 0
+
+    active_sids = set(per_session.keys())
+    for sid in active_sids:
+        m = fmeta.get(sid) or {}
+        kpi["active_ms"] += m.get("active_ms", 0)
+        kpi["compactions"] += m.get("compactions", 0)
+        kpi["file_changes"] += m.get("file_changes", 0)
+        kpi["errors"] += m.get("errors", 0)
+        kpi["sub_agents"] += m.get("sub_agents", 0)
+
+    # KPI / 图表 / 统计卡只跟随范围（账号 + 日期）；技能 / 工具 / 命令筛选只影响会话卡片
+    kpi["sessions"] = len(active_sids)
+    kpi["tool_calls"] = len([e for e in events if e[3] == "tool"])
+
+    # 每日用量（范围内补零）；原有字段与顺序不变，末尾追加 input / output / cached / reason
+    daily = []
+    for i in range(days):
+        d = (start + timedelta(days=i)).isoformat()
+        slot = by_day.get(d) or {
+            "date": d, "tokens": 0, "credits": 0.0, "requests": 0,
+            "input": 0, "output": 0, "cached": 0, "reason": 0,
+        }
+        daily.append({
+            "date": d, "tokens": slot["tokens"], "credits": round(slot["credits"], 4),
+            "requests": slot["requests"],
+            "input": int(slot.get("input") or 0),
+            "output": int(slot.get("output") or 0),
+            "cached": int(slot.get("cached") or 0),
+            "reason": int(slot.get("reason") or 0),
+        })
+
+    # 月历热力图：整月逐日聚合，只受账号范围影响（不受日期/技能/工具/命令筛选影响）
+    cal = calendar_data(cal_month or (day[:7] if day else end_day[:7]), uid=uid)
+
+    # 三类统计
+    def tally(kind, top=60):
+        agg = {}
+        for sid, ts, d, k, key in events:
+            if k != kind:
+                continue
+            item = agg.get(key)
+            if item is None:
+                item = agg[key] = {"key": key, "count": 0, "last": 0}
+            item["count"] += 1
+            if ts > item["last"]:
+                item["last"] = ts
+        items = sorted(agg.values(), key=lambda x: (-x["count"], x["key"]))
+        return items[:top], len(items)
+
+    tallies = {}
+    tally_totals = {}
+    for kind, name in (("skill", "skills"), ("tool", "tools"), ("cmd", "cmds")):
+        items, total = tally(kind)
+        tallies[name] = items
+        tally_totals[name] = total
+
+    # 会话卡片
+    q = (search or "").strip().lower()
+    cards = []
+    for sid, agg in per_session.items():
+        if session_filter is not None and sid not in session_filter:
+            continue
+        m = meta.get(sid) or {}
+        fm = fmeta.get(sid) or {}
+        if q:
+            hay = " ".join([
+                m.get("title") or fm.get("title_ai") or "(无标题)",
+                m.get("cwd") or "", m.get("space") or "", fm.get("first_user", ""),
+            ]).lower()
+            if q not in hay:
+                continue
+        cards.append(_session_card(sid, agg, meta, fmeta, labels))
+
+    if sort == "tokens":
+        cards.sort(key=lambda c: -c["tokens"])
+    elif sort == "context":
+        cards.sort(key=lambda c: -c["ctx_tokens"])
+    elif sort == "credits":
+        cards.sort(key=lambda c: -c["credits"])
+    else:
+        cards.sort(key=lambda c: -c["last_ts"])
+
+    # sid 聚焦：不受日期 / 账号 / 技能工具命令 / 搜索 / limit 影响，固定排第一位
+    sessions_out = cards[:max(1, min(int(limit or 120), 400))]
+    if focus_sid and focus_rows:
+        fagg = _new_session_agg()
+        for r in focus_rows:
+            _fold_session_row(fagg, r)
+        fcard = _session_card(focus_sid, fagg, meta, fmeta, labels)
+        fcard["focus"] = True
+        sessions_out = [fcard] + [c for c in sessions_out if c["id"] != focus_sid]
+
+    accounts = {}
+    for sid in set(list(meta.keys())):
+        u = meta[sid].get("uid") or ""
+        if not u:
+            continue
+        a = accounts.get(u)
+        if a is None:
+            a = accounts[u] = {"uid": u, "label": labels.get(u, "") or ("未绑定账号 %s" % u[:8]),
+                               "sessions": 0, "tokens": 0}
+        if sid in fmeta:
+            a["sessions"] += 1
+    for c in cards:
+        a = accounts.get(c["uid"])
+        if a:
+            a["tokens"] += c["tokens"]
+
+    return {
+        "ok": True,
+        "range": {"days": days, "start": start_day, "end": end_day, "day": day or "",
+                  "all": bool(all_dates)},
+        "filters": {"uid": uid or "", "day": day or "", "skill": skill or "", "tool": tool or "",
+                    "cmd": cmd or "", "search": search or "", "sort": sort},
+        "kpi": kpi,
+        "daily": daily,
+        "calendar": cal,
+        "composition": _composition(comp),
+        "comp_missing_tokens": comp_missing,
+        "tallies": tallies,
+        "tally_totals": tally_totals,
+        "sessions": sessions_out,
+        "sessions_total": len(cards),
+        "accounts": sorted(accounts.values(), key=lambda a: (-a["tokens"], a["label"])),
+        "index": dict(index_status(), files=indexed_files, sessions=indexed_sessions,
+                      last_indexed=last_indexed),
+    }
+
+
+if __name__ == "__main__":
+    import sys
+    t0 = time.time()
+    res = sync_index(force="--force" in sys.argv)
+    print("index:", json.dumps(res, ensure_ascii=False), "%.1fs" % (time.time() - t0))
+    data = query(days=int(os.environ.get("INSIGHTS_DAYS", "30")))
+    print("sessions=%d requests=%d tokens=%s credits=%.2f cache=%.1f%%" % (
+        data["kpi"]["sessions"], data["kpi"]["requests"], data["kpi"]["total"],
+        data["kpi"]["credits"], data["kpi"]["cache_rate"] * 100))
+    print("tallies:", {k: len(v) for k, v in data["tallies"].items()})

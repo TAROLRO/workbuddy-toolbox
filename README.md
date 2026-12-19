@@ -1,0 +1,219 @@
+# WorkBuddy 工具箱
+
+一个给 WorkBuddy 桌面端用的本地小工具：网页面板，加上同名命令行。
+每日签到、派猫猫旅行、多账号切换、对话迁移、积分接力，以及积分余额和本机用量查看，都在同一个面板里完成。
+
+![总览](docs/screenshots/overview.png)
+
+> 非官方工具，与 WorkBuddy 官方无关。功能依赖客户端的本地登录凭据与官方接口，客户端大版本更新后可能失效。
+
+## 截图
+
+- 总览：积分余额、每日签到、近 7 天用量
+
+  ![总览](docs/screenshots/overview.png)
+
+- 同一张卡片右上角切到「派猫猫旅行」：逐账号看状态、点按钮派出或领取
+
+  ![派猫猫旅行](docs/screenshots/overview-travel.png)
+
+- 账号与接力：账号卡区分「读取成功 / 读取失败 / 已确认未授权 / 暂未检查」
+
+  ![账号与接力](docs/screenshots/accounts.png)
+
+- 深色主题
+
+  ![深色主题](docs/screenshots/overview-travel-dark.png)
+
+（截图由 `docs/mock/build_snapshots.js` 用真实前端代码 + 虚构数据生成，不含任何真实账号信息。）
+
+## 功能
+
+**签到与成长中心**
+
+- 每日签到：先查状态再领取，幂等，可一次签全部账号。
+- 派猫猫旅行（手动版）：看各账号的旅行状态，到点手动领取奖励、空闲时手动派出。不做后台自动派发或自动领奖。
+- 登录自启（可选）：登录 Windows 后自动签到，并补签当天遗漏的部分。
+
+**多账号**
+
+- 绑定：把当前登录账号的登录态存成快照，起个名字。
+- 一键切换：关闭 WorkBuddy、写入目标账号登录态、再启动它；界面上按阶段显示进度，后台失败会如实回报。
+- 重新登录：浏览器授权 + 本地轮询，核对账号一致后才入库；失败账号直接在面板上点「重新登录此账号」，不必回客户端重登。
+- 单账号重试：只重新检查一个账号，不影响其他账号、不切换。
+
+**对话与接力**
+
+- 对话迁移：把对话连同空间、长期记忆、连接器、自动化任务一起迁到另一个账号，可回滚。
+- 积分接力：按「临期优先」给账号排序，余额不足时把当前对话交接给下一个账号并切换。
+- 自动接力（默认关闭）：由守护进程定时检查余额并接力。
+
+**用量与面板**
+
+- 积分余额、到期批次、订阅类型。
+- 本机 Token 用量：按天统计、按模型/技能/工具拆解、月历热力图。
+
+## 环境要求
+
+- Windows 10 / 11
+- WorkBuddy 桌面端（已在 5.13.2 上验证），并且已经在客户端登录过至少一个账号
+- Python 3.8 及以上（只用标准库，不需要 `pip install` 任何东西；开发环境为 3.13）
+
+## 安装与启动
+
+同一份代码可以按两种形态使用：作为 WorkBuddy 插件，或者作为独立工具。任选其一，也可以都装——两种装法共用 `~/.workbuddy/toolbox/` 里的账号数据。
+
+| | 作为 WorkBuddy 插件 | 作为独立工具 |
+|---|---|---|
+| 怎么用 | 在 WorkBuddy 对话里说「帮我签到」，或直接跑命令行 | 浏览器里打开面板，或直接跑命令行 |
+| 需要 | WorkBuddy 桌面端 | Python + 本机在 WorkBuddy 客户端登录过 |
+| 网页面板、命令行 | 有 | 有 |
+| 对话里的自然语言触发 | 有 | 没有 |
+
+先把代码拿到本地：
+
+```powershell
+git clone https://github.com/TAROLRO/workbuddy-toolbox.git
+cd workbuddy-toolbox
+```
+
+（或者下载 ZIP 解压，在解压出来的目录里操作。）
+
+### 方式一：作为 WorkBuddy 插件
+
+```powershell
+.\install.ps1 -Mode plugin
+```
+
+脚本把 `.codebuddy-plugin`、`ai.workbuddy`、`skills`、`README.md`、`LICENSE` 复制到：
+
+```
+%USERPROFILE%\.workbuddy\plugins\marketplaces\workbuddy-plugins-local\workbuddy-toolbox
+```
+
+然后：
+
+1. 重启 WorkBuddy
+2. 在插件页里安装 / 启用「WorkBuddy 工具箱」
+3. 在对话里说「打开工具箱面板」
+
+插件页里一直看不到它的话：在插件页把本地插件目录 `%USERPROFILE%\.workbuddy\plugins\marketplaces\workbuddy-plugins-local` 添加进来，再重新打开插件页。
+
+> 整个仓库本身就是一个合法的插件目录。想改代码的话，直接把仓库放在上面那个路径里用就行，不用再复制。
+
+### 方式二：作为独立工具
+
+```powershell
+.\install.ps1            # 复制到 %LOCALAPPDATA%\WorkBuddyToolbox
+.\install.ps1 -StartUI   # 装完顺便启动面板并打开浏览器
+```
+
+装好之后，随时这样打开面板：
+
+```powershell
+& "$env:LOCALAPPDATA\WorkBuddyToolbox\scripts\wb_toolbox.py" ui start --open
+```
+
+`install.ps1` 的常用参数：
+
+| 参数 | 作用 |
+|---|---|
+| （不带参数） | 装到 `%LOCALAPPDATA%\WorkBuddyToolbox`，重复执行即覆盖更新 |
+| `-StartUI` | 装完立刻启动面板并打开浏览器 |
+| `-Autostart` | 注册两个登录自启的计划任务并立即启动：`WorkBuddyToolbox-Web`（登录后在后台拉起面板服务）和 `WorkBuddyToolbox-Daemon`（登录后补签、每天 00:05 签到，并做自动接力的定时检查） |
+| `-TargetDir <路径>` | 换一个安装目录 |
+| `-Port <端口>` | 面板端口，默认 8765 |
+| `-Uninstall` | 卸载：停掉任务和进程、删除安装目录；`~/.workbuddy/toolbox/` 里的账号数据保留不动 |
+
+`-Autostart` 也可以和 `-Mode plugin`（或 `-Mode both`）一起用，这时计划任务指向插件目录里的脚本。
+
+安装脚本会自己找 Python 3.8+：依次看 `python` / `python3` / `py -3` 启动器、常见安装目录，以及 WorkBuddy 自带的 Python。
+
+如果 PowerShell 提示「无法加载文件 install.ps1，因为在此系统上禁止运行脚本」，改用：
+
+```powershell
+powershell -ExecutionPolicy Bypass -File .\install.ps1
+```
+
+（后面要加参数就接在 `-File .\install.ps1` 后面。）
+
+### 更新
+
+```powershell
+git pull
+.\install.ps1                # 独立工具：重跑一遍即可，计划任务还指向同一个目录，不用重装
+.\install.ps1 -Mode plugin   # 插件：重新复制一遍，重启 WorkBuddy 后在插件页重装
+```
+
+账号绑定、快照、日志都在 `~/.workbuddy/toolbox/`，重装或更新不会动它们。
+
+## 使用
+
+两种形态用的是同一个 `wb_toolbox.py`：
+
+- 插件方式：`skills\workbuddy-toolbox\scripts\wb_toolbox.py`（对话里由技能调用）
+- 独立工具：`%LOCALAPPDATA%\WorkBuddyToolbox\scripts\wb_toolbox.py`
+
+**面板**：四个页面——总览、账号与接力、上下文洞察、对话迁移。危险操作（切换、迁移、回滚、移除）都有确认弹窗，默认焦点在「取消」。
+
+**命令行**（输出 JSON，用 `ok` 判断成败）：
+
+| 命令 | 作用 |
+|---|---|
+| `status` | 当前账号、积分余额、到期批次、今日签到 |
+| `usage --days 7` | 本机用量统计 |
+| `checkin --all` | 全部账号签到 |
+| `travel status` | 各账号的派猫猫旅行状态（只读） |
+| `travel depart [账号]` / `travel claim [账号]` | 手动派出 / 领取奖励 |
+| `accounts list` | 已绑定账号与当前登录账号 |
+| `accounts bind <名字>` | 把当前登录账号存成快照 |
+| `accounts switch <名字>` | 切换到指定账号（会重启 WorkBuddy） |
+| `accounts probe <名字>` | 只重新检查一个账号 |
+| `accounts login start --account <名字>` | 发起重新登录，拿到授权链接后用 `login poll <loginId>` 轮询 |
+| `sessions list` / `sessions migrate --to <账号> --all` | 对话列表 / 迁移 |
+| `sessions rollback` | 回滚最近一次迁移 |
+| `pool` / `relay plan` | 积分池与接力顺序 |
+| `doctor --online` | 环境与链路自检 |
+| `ui start` / `ui status` / `ui stop` | 面板服务 |
+
+**自然语言**（装了插件时）：「帮我签到」「切换到小号」「重新登录这个账号」「把对话迁移到小号」「看看积分池」。
+
+## 数据与隐私
+
+- 账号快照：`~/.workbuddy/toolbox/accounts/`；备份：`~/.workbuddy/toolbox/backups/`；日志：`~/.workbuddy/toolbox/logs/`
+- 令牌只在内存里解密用于请求官方接口，不打印、不写日志。面板接口不返回任何令牌。
+- 备份文件里含登录态，**不要外发或提交到仓库**。
+- 切换账号时会把服务端轮换后的新令牌重新封装写回该账号自己的快照（用客户端同一套本机密钥），全程不产生明文落盘。
+
+## 目录结构
+
+```
+workbuddy-toolbox/
+├─ install.ps1                          安装脚本：装成插件 / 独立工具 / 注册登录自启
+├─ .codebuddy-plugin/
+│  └─ plugin.json                       插件清单
+├─ ai.workbuddy/
+│  └─ assets/icon.svg                   插件图标
+├─ skills/workbuddy-toolbox/
+│  ├─ SKILL.md                          技能说明（让 Agent 知道何时、怎么调用）
+│  ├─ references/errors.md              错误码与处理方式
+│  ├─ scripts/wb_toolbox.py             主程序：命令行 + 本地服务 + 账号/签到/迁移/接力
+│  ├─ scripts/wb_insights.py            上下文洞察的本机统计
+│  └─ web/                              面板前端（index.html + app.js + app.css）
+├─ docs/screenshots/                    README 截图
+├─ docs/mock/                           截图用的演示页面与生成脚本（数据全部虚构）
+├─ README.md
+└─ LICENSE
+```
+
+## 常见问题
+
+- **切换后客户端还是未登录**：先看 `~/.workbuddy/toolbox/logs/switch.log` 里的 `verify FAILED`；账号卡上点「重新登录此账号」通常能解决。
+- **账号显示「已确认未授权」**：快照里的登录态已被服务端拒绝，点「重新登录此账号」重新授权。
+- **面板打不开**：`ui status` 看服务是否在跑；端口冲突时用 `ui start --port 8766`。
+- **签到返回 `AUTH_REJECTED`**：登录失效，重新登录该账号后再试。
+- **`install.ps1` 找不到 Python**：先在终端确认 `python --version` 能输出版本号（3.8 及以上）；重开一个终端再试。
+
+## 许可
+
+MIT，见 [LICENSE](LICENSE)。

@@ -1,0 +1,8599 @@
+#!/usr/bin/env python3
+# -*- coding: utf-8 -*-
+"""WorkBuddy 工具箱（本地插件）命令行脚本。
+
+能力：
+  - checkin      每日签到（支持多账号，幂等；401/403 明确回报）
+  - status       查看账号、积分余额、到期批次与今日签到状态
+  - usage        查看本机用量统计（积分消耗 + 模型 Token，按天聚合）
+  - accounts     账号快照绑定 / 列表 / 一键切换（关闭客户端 → 写入登录态 → 重启）
+  - sessions     列出当前账号对话；按 --all 或 --ids 迁移对话到目标账号（带备份与回滚）
+  - autostart    Windows 开机自启签到（计划任务：登录后延迟 + 每日 00:05）
+  - doctor       环境与链路自检
+
+声明：非官方工具。签到与积分接口来自客户端行为与公开开源项目（88lin/workbuddy-auto-signin，MIT）
+的研究，客户端更新后可能失效。所有操作只使用本机当前登录账号的凭据，凭据与 Token 只在本机内存
+中使用，不落盘明文、不打印。
+"""
+
+import argparse
+import contextlib
+import glob
+import hashlib
+import io
+import html as html_lib
+import json
+import os
+import re
+import shutil
+import sqlite3
+import subprocess
+import sys
+import tempfile
+import threading
+import time
+import urllib.error
+import urllib.request
+from datetime import datetime
+from string import Template
+from xml.sax.saxutils import escape as xml_escape
+
+VERSION = "1.3.0"
+
+_HELPER_LOCK = threading.Lock()
+_STATE_LOCK = threading.Lock()
+_STATE_CACHE = {"t": 0.0, "days": None, "data": None}
+_TOKEN_CACHE = {}
+_TOKEN_MEM_TTL = 600.0            # 进程内缓存有效期（秒）
+_TOKEN_SOFT_TTL = 6 * 3600.0      # expires_at 缺失时的磁盘软过期（秒）
+_TOKEN_HARD_TTL = 7 * 86400.0     # expires_at 缺失时的磁盘硬上限（秒）
+_TOKEN_KEEP_DAYS = 60             # 磁盘条目最长保留天数
+_TOKEN_KEEP_MAX = 32              # 磁盘条目最多保留条数
+_TOKEN_FILE_LOCK = threading.Lock()
+_TOKEN_REDACT_RE = re.compile(r"[A-Za-z0-9._~+/-]{40,}={0,2}")
+_INSIGHTS_MOD = None
+
+
+class _NamedMutex:
+    """跨进程串行化凭据助手调用，避免多个后台进程同时拉起 Electron 导致 rc=5。"""
+
+    def __init__(self, name="Local\\WorkBuddyToolboxAuthHelper", timeout_ms=30000):
+        self.name = name
+        self.timeout_ms = timeout_ms
+        self.k32 = None
+        self.handle = None
+        self.acquired = False
+
+    def __enter__(self):
+        if os.name != "nt":
+            return self
+        try:
+            import ctypes
+            from ctypes import wintypes
+
+            k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+            k32.CreateMutexW.argtypes = [wintypes.LPCWSTR, wintypes.BOOL, wintypes.LPCWSTR]
+            k32.CreateMutexW.restype = wintypes.HANDLE
+            k32.WaitForSingleObject.argtypes = [wintypes.HANDLE, wintypes.DWORD]
+            k32.WaitForSingleObject.restype = wintypes.DWORD
+            k32.ReleaseMutex.argtypes = [wintypes.HANDLE]
+            k32.CloseHandle.argtypes = [wintypes.HANDLE]
+            self.k32 = k32
+            h = k32.CreateMutexW(None, False, self.name)
+            if not h:
+                return self
+            self.handle = h
+            self.acquired = (k32.WaitForSingleObject(h, self.timeout_ms) == 0)
+        except Exception:  # noqa: BLE001
+            self.acquired = False
+        return self
+
+    def __exit__(self, *args):
+        if self.handle and self.k32:
+            try:
+                if self.acquired:
+                    self.k32.ReleaseMutex(self.handle)
+                self.k32.CloseHandle(self.handle)
+            except Exception:  # noqa: BLE001
+                pass
+        return False
+
+
+def _insights():
+    """按需加载同目录的上下文洞察模块（增量索引 + 聚合）。"""
+    global _INSIGHTS_MOD
+    if _INSIGHTS_MOD is None:
+        here = os.path.dirname(os.path.abspath(__file__))
+        if here not in sys.path:
+            sys.path.insert(0, here)
+        import wb_insights  # noqa: WPS433
+        _INSIGHTS_MOD = wb_insights
+    return _INSIGHTS_MOD
+
+DEFAULT_ENDPOINT = "https://copilot.tencent.com"
+AI_ENDPOINT = "https://www.workbuddy.ai"
+AI_DOMAIN = "www.workbuddy.ai"
+TASK_NAME = "WorkBuddyToolbox-AutoCheckin"
+ACCOUNT_NAME_RE = re.compile(r"[0-9A-Za-z\u4e00-\u9fff][0-9A-Za-z\u4e00-\u9fff._-]{0,31}")
+RESERVED_NAMES = ("current", "client")
+ALLOWED_TOKEN_RE = re.compile(r"^[A-Za-z0-9._~+/\-]+=*$")
+
+
+# ---------------------------------------------------------------------------
+# 基础工具
+# ---------------------------------------------------------------------------
+class ToolError(Exception):
+    def __init__(self, code, message):
+        self.code = code
+        self.message = message
+        super().__init__(message)
+
+    def to_dict(self):
+        return {"ok": False, "error": {"code": self.code, "message": self.message}}
+
+
+def emit(obj, exit_code=0, pretty=True):
+    text = json.dumps(obj, ensure_ascii=False, indent=2 if pretty else None)
+    try:
+        sys.stdout.write(text + "\n")
+        sys.stdout.flush()
+    except Exception:
+        pass
+    return exit_code
+
+
+def home_dir():
+    return os.path.expanduser("~")
+
+
+def workbuddy_root():
+    return os.environ.get("WORKBUDDY_CONFIG_DIR") or os.path.join(home_dir(), ".workbuddy")
+
+
+def data_dir():
+    return os.environ.get("WORKBUDDY_TOOLBOX_DIR") or os.path.join(workbuddy_root(), "toolbox")
+
+
+def accounts_dir():
+    return os.path.join(data_dir(), "accounts")
+
+
+def backups_dir():
+    return os.path.join(data_dir(), "backups")
+
+
+def logs_dir():
+    return os.path.join(data_dir(), "logs")
+
+
+def db_file():
+    return os.environ.get("WORKBUDDY_TOOLBOX_DB") or os.path.join(workbuddy_root(), "workbuddy.db")
+
+
+def projects_dir():
+    return os.environ.get("WORKBUDDY_TOOLBOX_PROJECTS") or os.path.join(workbuddy_root(), "projects")
+
+
+def ensure_dir(path):
+    os.makedirs(path, exist_ok=True)
+    return path
+
+
+def now_iso():
+    return datetime.now().astimezone().isoformat(timespec="seconds")
+
+
+def fmt_ms(ms):
+    try:
+        return datetime.fromtimestamp(float(ms) / 1000.0).strftime("%Y-%m-%d %H:%M")
+    except Exception:
+        return ""
+
+
+def read_json(path, default=None):
+    try:
+        with open(path, "r", encoding="utf-8") as f:
+            return json.load(f)
+    except (OSError, ValueError):
+        return default
+
+
+def write_json_atomic(path, obj):
+    ensure_dir(os.path.dirname(path) or ".")
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=".tmp-", suffix=".json")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(obj, f, ensure_ascii=False, indent=2)
+            f.write("\n")
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
+def write_bytes_atomic(path, data):
+    ensure_dir(os.path.dirname(path) or ".")
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=".tmp-", suffix=".bin")
+    try:
+        with os.fdopen(fd, "wb") as f:
+            f.write(data)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
+def redact(text):
+    """把疑似令牌的长字符串替换成 ***，避免令牌进入任何日志或 stdout。"""
+    try:
+        return _TOKEN_REDACT_RE.sub("***", str(text or ""))
+    except Exception:  # noqa: BLE001
+        return "***"
+
+
+def short(text, limit=300):
+    s = redact(text)
+    return s if len(s) <= limit else s[:limit] + "…"
+
+
+# ---------------------------------------------------------------------------
+# 凭据文件与客户端运行时
+# ---------------------------------------------------------------------------
+def auth_candidates():
+    local = os.environ.get("LOCALAPPDATA") or os.path.join(home_dir(), "AppData", "Local")
+    return [
+        os.path.join(workbuddy_root(), "auth", "workbuddy-desktop.info"),
+        os.path.join(local, "CodeBuddyExtension", "Data", "Public", "auth", "workbuddy-desktop.info"),
+        os.path.join(local, "CodeBuddyExtension", "Data", "Public", "auth", "Tencent-Cloud.coding-copilot.info"),
+    ]
+
+
+def find_auth_file():
+    override = os.environ.get("WORKBUDDY_TOOLBOX_AUTH") or os.environ.get("WORKBUDDY_AUTH_FILE")
+    if override:
+        return override if os.path.isfile(override) else None
+    for cand in auth_candidates():
+        if os.path.isfile(cand):
+            return cand
+    return None
+
+
+def _parse_semver(text):
+    if not isinstance(text, str) or not re.fullmatch(r"[0-9]{1,8}(?:\.[0-9]{1,8}){1,3}", text):
+        return None
+    return tuple(int(p) for p in text.split("."))
+
+
+def _resolve_runtime_from_root(root):
+    if not root or not os.path.isdir(root):
+        return None
+    launcher = os.path.join(root, "WorkBuddy.exe")
+    if not os.path.isfile(launcher):
+        launcher = None
+    versions = os.path.join(root, "versions")
+    if os.path.isdir(versions):
+        preferred = []
+        rec = os.path.join(root, "activation.record")
+        try:
+            with open(rec, "r", encoding="utf-8", errors="replace") as f:
+                lines = f.read(4096).splitlines()
+            if len(lines) >= 4 and lines[0] == "WB-ACTIVATION-1" and _parse_semver(lines[3]):
+                preferred.append(lines[3])
+        except OSError:
+            pass
+        try:
+            dirs = [d for d in os.listdir(versions) if _parse_semver(d)]
+        except OSError:
+            dirs = []
+        for d in sorted(dirs, key=_parse_semver, reverse=True):
+            if d not in preferred:
+                preferred.append(d)
+        for ver in preferred:
+            exe = os.path.join(versions, ver, "WorkBuddy-app.exe")
+            if os.path.isfile(exe):
+                return {
+                    "root": root,
+                    "runtime": exe,
+                    "launcher": launcher or exe,
+                    "version": ver,
+                }
+    exe = os.path.join(root, "WorkBuddy-app.exe")
+    if os.path.isfile(exe):
+        return {"root": root, "runtime": exe, "launcher": launcher or exe, "version": None}
+    return None
+
+
+def _registry_install_dirs():
+    if os.name != "nt":
+        return []
+    try:
+        import winreg
+    except ImportError:
+        return []
+    found = []
+    sub = r"SOFTWARE\Microsoft\Windows\CurrentVersion\Uninstall"
+    for hive in (winreg.HKEY_CURRENT_USER, winreg.HKEY_LOCAL_MACHINE):
+        try:
+            with winreg.OpenKey(hive, sub) as root:
+                count = winreg.QueryInfoKey(root)[0]
+                for i in range(count):
+                    try:
+                        with winreg.OpenKey(root, winreg.EnumKey(root, i)) as key:
+                            try:
+                                name = winreg.QueryValueEx(key, "DisplayName")[0]
+                            except OSError:
+                                continue
+                            if not isinstance(name, str) or not re.fullmatch(
+                                r"WorkBuddy(?:\s+\d+(?:\.\d+)*(?:[-+][0-9A-Za-z.-]+)?)?", name.strip(), re.I
+                            ):
+                                continue
+                            for field in ("InstallLocation", "DisplayIcon"):
+                                try:
+                                    val = winreg.QueryValueEx(key, field)[0]
+                                except OSError:
+                                    continue
+                                if not isinstance(val, str) or not val.strip():
+                                    continue
+                                val = val.strip().strip('"')
+                                if field == "DisplayIcon":
+                                    val = re.sub(r",\s*-?\d+$", "", val).strip().strip('"')
+                                    val = os.path.dirname(val) if os.path.splitext(val)[1].lower() == ".exe" else val
+                                if val and os.path.isdir(val):
+                                    found.append(val)
+                    except OSError:
+                        continue
+        except OSError:
+            continue
+    return found
+
+
+def find_runtime():
+    override = os.environ.get("WORKBUDDY_EXE")
+    if override and os.path.isfile(override):
+        override = os.path.abspath(override)
+        base = os.path.basename(override).lower()
+        if base == "workbuddy-app.exe":
+            parent = os.path.dirname(override)
+            root = os.path.dirname(os.path.dirname(parent)) if os.path.basename(os.path.dirname(parent)).lower() == "versions" else parent
+            launcher = os.path.join(root, "WorkBuddy.exe")
+            return {"root": root, "runtime": override, "launcher": launcher if os.path.isfile(launcher) else override, "version": os.path.basename(parent)}
+        resolved = _resolve_runtime_from_root(os.path.dirname(override))
+        if resolved:
+            return resolved
+    roots = []
+    env_root = os.environ.get("WORKBUDDY_INSTALL_ROOT")
+    if env_root:
+        roots.append(env_root)
+    roots.append(r"C:\Workbuddy")
+    local = os.environ.get("LOCALAPPDATA") or os.path.join(home_dir(), "AppData", "Local")
+    roots.append(os.path.join(local, "Programs", "WorkBuddy"))
+    for var in ("ProgramFiles", "ProgramFiles(x86)"):
+        if os.environ.get(var):
+            roots.append(os.path.join(os.environ[var], "WorkBuddy"))
+    roots.extend(_registry_install_dirs())
+    for root in roots:
+        resolved = _resolve_runtime_from_root(root)
+        if resolved:
+            return resolved
+    return None
+
+
+# ---------------------------------------------------------------------------
+# 加密凭据解密（JS 助手）
+# 说明：解密流程参考 MIT 开源项目 88lin/workbuddy-auto-signin 的公开实现，改写为通用文本/令牌解密。
+# ---------------------------------------------------------------------------
+AUTH_HELPER_JS = r"""
+'use strict';
+const crypto = require('crypto');
+const inputLimit = 65536;
+const failure = reason => { throw {reason}; };
+const object = x => x !== null && typeof x === 'object' && !Array.isArray(x);
+function base64(value, length) {
+  if (typeof value !== 'string' || value.length > inputLimit) failure('INVALID_FORMAT');
+  const bytes = Buffer.from(value, 'base64');
+  if (bytes.toString('base64') !== value || (length !== undefined && bytes.length !== length))
+    failure('INVALID_FORMAT');
+  return bytes;
+}
+function utf8(bytes) {
+  const text = bytes.toString('utf8');
+  if (!Buffer.from(text, 'utf8').equals(bytes)) failure('INVALID_FORMAT');
+  return text;
+}
+function decode(value) {
+  if (!object(value) || Object.keys(value).sort().join(',') !== '$wbEncrypted,envelope' || value.$wbEncrypted !== 1)
+    failure('UNSUPPORTED_ENVELOPE');
+  let envelope;
+  try { envelope = JSON.parse(utf8(base64(value.envelope))); }
+  catch (e) { failure(e.reason || 'INVALID_FORMAT'); }
+  if (!object(envelope) || !Number.isInteger(envelope.suite)) failure('INVALID_FORMAT');
+  if (envelope.suite !== 1) failure('UNSUPPORTED_ENVELOPE');
+  if (Object.keys(envelope).sort().join(',') !== 'authTag,ciphertext,keyId,nonce,suite' ||
+      typeof envelope.keyId !== 'string' || !/^[0-9a-f]{16}$/.test(envelope.keyId)) failure('INVALID_FORMAT');
+  return {keyId: envelope.keyId, nonce: base64(envelope.nonce, 12),
+    tag: base64(envelope.authTag, 16), ciphertext: base64(envelope.ciphertext)};
+}
+function nativeStorage() {
+  try {
+    const storage = process._linkedBinding('electron_browser_workbuddy_storage');
+    if (typeof storage.loggerGet !== 'function') failure('RUNTIME_UNAVAILABLE');
+    return storage;
+  } catch (_) { failure('RUNTIME_UNAVAILABLE'); }
+}
+function decrypt(envelope) {
+  let payload;
+  try { payload = JSON.parse(nativeStorage().loggerGet()); }
+  catch (_) { failure('RUNTIME_UNAVAILABLE'); }
+  let key;
+  let plaintext;
+  try {
+    if (!object(payload) || payload.version !== 1) failure('RUNTIME_UNAVAILABLE');
+    let secret;
+    try { secret = base64(payload.atRestSecretKey, 32); }
+    catch (_) { failure('RUNTIME_UNAVAILABLE'); }
+    const empty = secret.every(b => b === 0);
+    secret.fill(0);
+    if (empty) failure('RUNTIME_UNAVAILABLE');
+    key = crypto.createHash('sha256').update(payload.atRestSecretKey, 'utf8').digest();
+    payload = null;
+    if (crypto.createHash('sha256').update(key).digest('hex').slice(0, 16) !== envelope.keyId)
+      failure('KEY_MISMATCH');
+    const lp = s => {
+      const bytes = Buffer.from(s, 'utf8');
+      const length = Buffer.alloc(4); length.writeUInt32BE(bytes.length);
+      return Buffer.concat([length, bytes]);
+    };
+    const aad = Buffer.concat([Buffer.from('WB-AAD\0', 'ascii'), Buffer.from([1]),
+      lp('WBEV1'), lp('sym-v1'), Buffer.from([0, 0, 0, 1]), lp(envelope.keyId), Buffer.from([2, 0, 0])]);
+    try {
+      const cipher = crypto.createDecipheriv('aes-256-gcm', key, envelope.nonce, {authTagLength: 16});
+      cipher.setAAD(aad); cipher.setAuthTag(envelope.tag);
+      plaintext = Buffer.concat([cipher.update(envelope.ciphertext), cipher.final()]);
+    } catch (_) { failure('DECRYPT_FAILED'); }
+    return utf8(plaintext);
+  } finally {
+    if (key) key.fill(0);
+    if (plaintext) plaintext.fill(0);
+  }
+}
+// 与 decrypt 对称：用于把刷新后轮换的新令牌重新封装成客户端可识别的 $wbEncrypted 信封。
+// 密钥同样来自客户端本机 at-rest key，不落盘、不外传；AAD 结构与客户端保持一致。
+function encrypt(text) {
+  if (typeof text !== 'string' || !text.length || text.length > 32768) failure('INVALID_FORMAT');
+  let payload;
+  try { payload = JSON.parse(nativeStorage().loggerGet()); }
+  catch (_) { failure('RUNTIME_UNAVAILABLE'); }
+  let key;
+  let ciphertext;
+  try {
+    if (!object(payload) || payload.version !== 1) failure('RUNTIME_UNAVAILABLE');
+    let secret;
+    try { secret = base64(payload.atRestSecretKey, 32); }
+    catch (_) { failure('RUNTIME_UNAVAILABLE'); }
+    const empty = secret.every(b => b === 0);
+    secret.fill(0);
+    if (empty) failure('RUNTIME_UNAVAILABLE');
+    key = crypto.createHash('sha256').update(payload.atRestSecretKey, 'utf8').digest();
+    payload = null;
+    const keyId = crypto.createHash('sha256').update(key).digest('hex').slice(0, 16);
+    const lp = s => {
+      const bytes = Buffer.from(s, 'utf8');
+      const length = Buffer.alloc(4); length.writeUInt32BE(bytes.length);
+      return Buffer.concat([length, bytes]);
+    };
+    const aad = Buffer.concat([Buffer.from('WB-AAD\0', 'ascii'), Buffer.from([1]),
+      lp('WBEV1'), lp('sym-v1'), Buffer.from([0, 0, 0, 1]), lp(keyId), Buffer.from([2, 0, 0])]);
+    const nonce = crypto.randomBytes(12);
+    try {
+      const cipher = crypto.createCipheriv('aes-256-gcm', key, nonce, {authTagLength: 16});
+      cipher.setAAD(aad);
+      ciphertext = Buffer.concat([cipher.update(Buffer.from(text, 'utf8')), cipher.final()]);
+      const tag = cipher.getAuthTag();
+      const envelope = {suite: 1, keyId, nonce: nonce.toString('base64'),
+        authTag: tag.toString('base64'), ciphertext: ciphertext.toString('base64')};
+      return {$wbEncrypted: 1, envelope: Buffer.from(JSON.stringify(envelope), 'utf8').toString('base64')};
+    } catch (_) { failure('ENCRYPT_FAILED'); }
+  } finally {
+    if (key) key.fill(0);
+    if (ciphertext) ciphertext.fill(0);
+  }
+}
+let chunks = [], size = 0;
+function reply(value) {
+  process.stdout.write(JSON.stringify({version: 1, ...value}), () => process.exit(value.ok ? 0 : 1));
+}
+process.stdin.on('data', chunk => {
+  size += chunk.length;
+  if (size > inputLimit) reply({ok: false, reason: 'INVALID_FORMAT'});
+  else chunks.push(chunk);
+});
+process.stdin.on('error', () => reply({ok: false, reason: 'HELPER_PROTOCOL'}));
+process.stdin.on('end', () => {
+  try {
+    const request = JSON.parse(utf8(Buffer.concat(chunks))); chunks = [];
+    if (!object(request) || request.version !== 1) failure('HELPER_PROTOCOL');
+    if (request.operation === 'probe') {
+      nativeStorage();
+      if (!crypto.getCiphers().includes('aes-256-gcm')) failure('RUNTIME_UNAVAILABLE');
+      reply({ok: true, electron: process.versions.electron || 'unknown'});
+    } else if (request.operation === 'decrypt' || request.operation === 'decrypt_text') {
+      const text = decrypt(decode(request.value));
+      if (!text.length || text.length > 32768) failure('INVALID_FORMAT');
+      if (request.operation === 'decrypt' && !/^[A-Za-z0-9._~+\/-]+=*$/.test(text)) failure('INVALID_FORMAT');
+      reply({ok: true, text});
+    } else if (request.operation === 'encrypt') {
+      if (typeof request.value !== 'string') failure('INVALID_FORMAT');
+      reply({ok: true, value: encrypt(request.value)});
+    } else failure('HELPER_PROTOCOL');
+  } catch (e) {
+    const reasons = ['INVALID_FORMAT','UNSUPPORTED_ENVELOPE','RUNTIME_UNAVAILABLE',
+      'KEY_MISMATCH','DECRYPT_FAILED','ENCRYPT_FAILED','HELPER_PROTOCOL'];
+    reply({ok: false, reason: reasons.includes(e.reason) ? e.reason : 'HELPER_PROTOCOL'});
+  }
+});
+"""
+
+AUTH_REASONS = {
+    "INVALID_FORMAT": "登录凭据格式无效，请检查凭据文件或客户端版本",
+    "UNSUPPORTED_ENVELOPE": "暂不支持此加密凭据格式，可能需要更新本插件",
+    "RUNTIME_NOT_FOUND": "未找到 WorkBuddy 客户端，无法解密密凭据；可用环境变量 WORKBUDDY_EXE 指定客户端路径",
+    "RUNTIME_UNAVAILABLE": "客户端运行时不支持所需的解密接口，请检查客户端版本",
+    "KEY_MISMATCH": "凭据与客户端密钥不匹配，请确认凭据来自当前安装的 WorkBuddy 客户端",
+    "DECRYPT_FAILED": "加密凭据认证失败，凭据可能不完整，请重新登录客户端后再试",
+    "HELPER_PROTOCOL": "客户端凭据助手返回无效结果",
+}
+
+
+def _run_helper_once(runtime, request, data, timeout):
+    env = {
+        k: v
+        for k, v in os.environ.items()
+        if not k.upper().startswith(("NODE_", "ELECTRON_", "WORKBUDDY_"))
+    }
+    env["ELECTRON_RUN_AS_NODE"] = "1"
+    creationflags = getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0
+    try:
+        proc = subprocess.Popen(
+            [runtime["runtime"], "-e", AUTH_HELPER_JS],
+            stdin=subprocess.PIPE,
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            env=env,
+            shell=False,
+            creationflags=creationflags,
+        )
+    except OSError:
+        raise ToolError("RUNTIME_UNAVAILABLE", AUTH_REASONS["RUNTIME_UNAVAILABLE"])
+    try:
+        out, err = proc.communicate(data, timeout=timeout)
+    except subprocess.TimeoutExpired:
+        proc.kill()
+        proc.communicate()
+        raise ToolError("HELPER_TIMEOUT", "凭据处理超时，请稍后重试")
+    text = out.decode("utf-8", "replace")
+    for line in reversed(text.splitlines()):
+        s = line.strip()
+        if not s.startswith("{"):
+            continue
+        try:
+            obj = json.loads(s)
+        except ValueError:
+            continue
+        if isinstance(obj, dict) and obj.get("version") == 1:
+            if obj.get("ok") is True:
+                return obj
+            reason = obj.get("reason")
+            if reason in AUTH_REASONS:
+                raise ToolError(reason, AUTH_REASONS[reason])
+            raise ToolError("HELPER_PROTOCOL", AUTH_REASONS["HELPER_PROTOCOL"])
+    try:
+        ensure_dir(logs_dir())
+        with open(os.path.join(logs_dir(), "helper.log"), "a", encoding="utf-8") as f:
+            f.write(
+                "[%s] helper protocol error rc=%s stdout=%r stderr=%r\n"
+                % (
+                    datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
+                    proc.returncode,
+                    short(text, 300),
+                    short(err.decode("utf-8", "replace"), 600),
+                )
+            )
+    except OSError:
+        pass
+    raise ToolError("HELPER_PROTOCOL", AUTH_REASONS["HELPER_PROTOCOL"])
+
+
+def run_helper(request, timeout=20.0):
+    runtime = find_runtime()
+    if not runtime:
+        raise ToolError("RUNTIME_NOT_FOUND", AUTH_REASONS["RUNTIME_NOT_FOUND"])
+    data = json.dumps(dict(request, version=1), ensure_ascii=True).encode("ascii")
+    last = None
+    # Electron 助手进程并发启动时可能整进程退出（无输出，rc=5），因此串行化 + 协议级失败重试
+    with _HELPER_LOCK, _NamedMutex():
+        for attempt in range(3):
+            try:
+                return _run_helper_once(runtime, request, data, timeout)
+            except ToolError as e:
+                last = e
+                if e.code != "HELPER_PROTOCOL" or attempt >= 2:
+                    raise
+                time.sleep(0.4 + 0.5 * attempt)
+    raise last
+
+
+# ---------------------------------------------------------------------------
+# 会话上下文（凭据解析）
+# ---------------------------------------------------------------------------
+def read_credential_json(auth_file, attempts=3, delay=0.6):
+    last = None
+    for i in range(attempts):
+        try:
+            with open(auth_file, "r", encoding="utf-8") as f:
+                return json.load(f)
+        except PermissionError as e:
+            last = e
+            if i < attempts - 1:
+                time.sleep(delay)
+        except FileNotFoundError:
+            raise ToolError("NO_AUTH", "未找到 WorkBuddy 登录凭据，请先登录 WorkBuddy 桌面端")
+        except (ValueError, OSError) as e:
+            last = e
+            break
+    raise ToolError("AUTH_INVALID", "无法读取登录凭据文件：%s" % short(last))
+
+
+def load_ctx(auth_file, name=None):
+    if not auth_file or not os.path.isfile(auth_file):
+        raise ToolError("NO_AUTH", "未找到 WorkBuddy 登录凭据，请先登录 WorkBuddy 桌面端")
+    data = read_credential_json(auth_file)
+    if not isinstance(data, dict):
+        raise ToolError("AUTH_INVALID", "登录凭据文件格式无效")
+    auth = data.get("auth") or {}
+    account = data.get("account") or {}
+    uid = account.get("uid")
+    if not isinstance(auth, dict) or not isinstance(account, dict) or not uid or not auth.get("accessToken"):
+        raise ToolError("NO_SESSION", "当前凭据缺少登录账号信息，请先在 WorkBuddy 客户端登录")
+    domain = auth.get("domain") if isinstance(auth.get("domain"), str) else ""
+    endpoint = (auth.get("endpoint") or (AI_ENDPOINT if domain.casefold() == AI_DOMAIN else DEFAULT_ENDPOINT)).rstrip("/")
+    return {
+        "auth_file": auth_file,
+        "auth": auth,
+        "account": account,
+        "uid": uid,
+        "domain": domain,
+        "endpoint": endpoint,
+        "name": name or ("uid-" + str(uid)[:8]),
+    }
+
+
+def _worker_decrypt(envelope):
+    """在独立短生命周期进程中解密；长驻后台进程内 Electron 助手偶发 rc=5 时作为兜底。"""
+    fd, out_path = tempfile.mkstemp(prefix="wbt-dec-", suffix=".json")
+    os.close(fd)
+    proc = None
+    try:
+        cmd = _backend_command(["_decrypt-worker", out_path])
+        # 无窗口 pythonw 在无控制台父进程下 stdout 管道可能为空，改用文件传递结果
+        if os.name == "nt" and cmd and os.path.basename(cmd[0]).lower() == "pythonw.exe":
+            console_py = os.path.join(os.path.dirname(cmd[0]), "python.exe")
+            if os.path.isfile(console_py):
+                cmd = [console_py] + cmd[1:]
+        proc = subprocess.run(
+            cmd,
+            input=json.dumps({"value": envelope}, ensure_ascii=True).encode("ascii"),
+            stdout=subprocess.PIPE,
+            stderr=subprocess.PIPE,
+            timeout=25,
+            close_fds=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0,
+        )
+        with open(out_path, "r", encoding="utf-8") as f:
+            obj = json.load(f)
+        if isinstance(obj, dict) and obj.get("ok") and obj.get("accessToken"):
+            return obj["accessToken"]
+    except Exception as e:  # noqa: BLE001
+        try:
+            ensure_dir(logs_dir())
+            with open(os.path.join(logs_dir(), "helper.log"), "a", encoding="utf-8") as f:
+                f.write("[%s] decrypt worker error: %s rc=%s stderr=%r\n" % (
+                    datetime.now().strftime("%Y-%m-%d %H:%M:%S"), e,
+                    (proc.returncode if proc is not None else "?"),
+                    short((proc.stderr.decode("utf-8", "replace") if proc is not None else ""), 300)))
+        except OSError:
+            pass
+    finally:
+        try:
+            os.remove(out_path)
+        except OSError:
+            pass
+    return None
+
+
+# ---------------------------------------------------------------------------
+# accessToken 磁盘缓存（<data_dir>/token-cache.json）
+# ---------------------------------------------------------------------------
+def token_cache_path():
+    return os.path.join(data_dir(), "token-cache.json")
+
+
+def _token_envelope_key(uid, envelope):
+    """缓存键 = uid + "|" + sha256(信封规范化 JSON)。信封原文绝不进入键或文件。"""
+    try:
+        canon = json.dumps(envelope, sort_keys=True, ensure_ascii=True, separators=(",", ":"))
+    except (TypeError, ValueError):
+        return None
+    return "%s|%s" % (uid or "", hashlib.sha256(canon.encode("utf-8")).hexdigest())
+
+
+def _read_token_disk():
+    try:
+        obj = read_json(token_cache_path(), None)
+    except Exception:  # noqa: BLE001
+        return {}
+    if not isinstance(obj, dict):
+        return {}
+    tokens = obj.get("tokens")
+    if not isinstance(tokens, dict):
+        return {}
+    out = {}
+    for k, v in tokens.items():
+        if not isinstance(k, str) or not isinstance(v, dict):
+            continue
+        tok = v.get("token")
+        if not isinstance(tok, str) or not tok or not ALLOWED_TOKEN_RE.match(tok):
+            continue
+        try:
+            saved_at = float(v.get("saved_at") or 0)
+        except (TypeError, ValueError):
+            saved_at = 0.0
+        exp = v.get("expires_at")
+        if not isinstance(exp, (int, float)) or isinstance(exp, bool):
+            exp = None
+        out[k] = {
+            "token": tok,
+            "uid": v.get("uid") if isinstance(v.get("uid"), str) else "",
+            "saved_at": saved_at,
+            "expires_at": exp,
+        }
+    return out
+
+
+def _write_token_disk(tokens):
+    try:
+        now = time.time()
+        items = []
+        for k, v in tokens.items():
+            try:
+                saved_at = float(v.get("saved_at") or 0)
+            except (TypeError, ValueError):
+                continue
+            if (now - saved_at) > _TOKEN_KEEP_DAYS * 86400.0:
+                continue
+            items.append((saved_at, k, v))
+        items.sort(key=lambda x: x[0], reverse=True)
+        items = items[:_TOKEN_KEEP_MAX]
+        obj = {"version": 1, "tokens": dict((k, v) for _s, k, v in items)}
+        path = token_cache_path()
+        with _TOKEN_FILE_LOCK:
+            write_json_atomic(path, obj)
+            try:
+                os.chmod(path, 0o600)
+            except OSError:
+                pass
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _disk_entry_alive(entry, now, hard=False):
+    """expires_at（毫秒）优先；缺失时软过期 saved_at+6h / 硬上限 saved_at+7d。"""
+    exp = entry.get("expires_at")
+    if isinstance(exp, (int, float)):
+        return (now * 1000.0) < float(exp)
+    saved = float(entry.get("saved_at") or 0)
+    ttl = _TOKEN_HARD_TTL if hard else _TOKEN_SOFT_TTL
+    return (now - saved) < ttl
+
+
+def _token_log(msg):
+    try:
+        ensure_dir(logs_dir())
+        with open(os.path.join(logs_dir(), "helper.log"), "a", encoding="utf-8") as f:
+            f.write("[%s] %s\n" % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), msg))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def invalidate_token(ctx):
+    """清除进程内缓存与磁盘上该 uid 的全部条目。"""
+    uid = ctx.get("uid") or ""
+    try:
+        for k in [k for k in _TOKEN_CACHE if k.startswith(str(uid) + "|")]:
+            _TOKEN_CACHE.pop(k, None)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        disk = _read_token_disk()
+        drop = [k for k, v in disk.items() if (v.get("uid") or "") == uid or k.startswith(str(uid) + "|")]
+        if drop:
+            for k in drop:
+                disk.pop(k, None)
+            _write_token_disk(disk)
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def decrypt_token(ctx, force=False):
+    token = ctx["auth"].get("accessToken")
+    if isinstance(token, str):
+        if token and ALLOWED_TOKEN_RE.match(token):
+            return token
+        raise ToolError("INVALID_FORMAT", "凭据中的访问令牌格式无效")
+    if isinstance(token, dict) and token.get("$wbEncrypted") == 1:
+        uid = ctx.get("uid") or ""
+        cache_key = "%s|%s" % (uid, json.dumps(token, sort_keys=True, ensure_ascii=True))
+        disk_key = _token_envelope_key(uid, token)
+        now = time.time()
+        if not force:
+            cached = _TOKEN_CACHE.get(cache_key)
+            # 同一凭据 10 分钟内复用已解密令牌，避免每次页面刷新都拉起 Electron 助手
+            if cached and (now - cached[1]) < _TOKEN_MEM_TTL:
+                return cached[0]
+            # 磁盘精确命中（指纹一致）且未软过期：完全不拉起 Electron
+            if disk_key:
+                try:
+                    entry = _read_token_disk().get(disk_key)
+                except Exception:  # noqa: BLE001
+                    entry = None
+                if entry and _disk_entry_alive(entry, now):
+                    _TOKEN_CACHE[cache_key] = (entry["token"], now)
+                    return entry["token"]
+        else:
+            _TOKEN_CACHE.pop(cache_key, None)
+        try:
+            reply = run_helper({"operation": "decrypt", "value": token})
+            text = reply.get("text") or ""
+            if not text or not ALLOWED_TOKEN_RE.match(text):
+                raise ToolError("INVALID_FORMAT", "解密后的访问令牌格式无效")
+        except ToolError as e:
+            if e.code in ("HELPER_PROTOCOL", "HELPER_TIMEOUT", "RUNTIME_UNAVAILABLE", "RUNTIME_NOT_FOUND"):
+                cached = _TOKEN_CACHE.get(cache_key)
+                if cached:
+                    return cached[0]
+                # 磁盘回退：该 uid 最近一条，不要求指纹匹配，可软过期，只受硬上限约束
+                best = None
+                try:
+                    for _k, v in _read_token_disk().items():
+                        if (v.get("uid") or "") != uid:
+                            continue
+                        if not _disk_entry_alive(v, time.time(), hard=True):
+                            continue
+                        if best is None or float(v.get("saved_at") or 0) > float(best.get("saved_at") or 0):
+                            best = v
+                except Exception:  # noqa: BLE001
+                    best = None
+                if best:
+                    _TOKEN_CACHE[cache_key] = (best["token"], time.time())
+                    _token_log("decrypt disk fallback uid=%s code=%s" % (str(uid)[:8], e.code))
+                    return best["token"]
+                text = _worker_decrypt(token) if e.code in ("HELPER_PROTOCOL", "HELPER_TIMEOUT", "RUNTIME_UNAVAILABLE") else None
+                _token_log("decrypt fallback code=%s worker_ok=%s" % (e.code, bool(text)))
+                if not text or not ALLOWED_TOKEN_RE.match(text):
+                    raise
+            else:
+                raise
+        _TOKEN_CACHE[cache_key] = (text, time.time())
+        if disk_key:
+            try:
+                exp = ctx.get("auth", {}).get("expiresAt")
+                if not isinstance(exp, (int, float)) or isinstance(exp, bool):
+                    exp = None
+                disk = _read_token_disk()
+                disk[disk_key] = {
+                    "token": text,
+                    "uid": uid,
+                    "saved_at": time.time(),
+                    "expires_at": exp,
+                }
+                _write_token_disk(disk)
+            except Exception:  # noqa: BLE001
+                pass
+        return text
+    raise ToolError("INVALID_FORMAT", "凭据中的访问令牌格式不受支持")
+
+
+def build_headers(ctx, force=False):
+    headers = {
+        "Accept": "application/json",
+        "Authorization": "Bearer " + decrypt_token(ctx, force=force),
+        "Content-Type": "application/json",
+        "X-User-Id": ctx["uid"],
+        "User-Agent": "WorkBuddy",
+    }
+    account = ctx.get("account") or {}
+    ent = account.get("enterpriseId")
+    if ent:
+        headers["X-Enterprise-Id"] = ent
+        headers["X-Tenant-Id"] = ent
+    if ctx.get("domain"):
+        headers["X-Domain"] = ctx["domain"]
+    return headers
+
+
+def call_with_token_retry(ctx, call):
+    """call(headers) -> (code, body)；遇 401/403 时强制重新解密并重试一次。"""
+    headers = build_headers(ctx)
+    code, body = call(headers)
+    if code in (401, 403):
+        invalidate_token(ctx)
+        try:
+            headers = build_headers(ctx, force=True)
+        except ToolError:
+            return code, body
+        code2, body2 = call(headers)
+        if code2 in (401, 403):
+            return code2, body2
+        return code2, body2
+    return code, body
+
+
+def _nickname_cache():
+    return read_json(os.path.join(data_dir(), "nicknames.json"), {}) or {}
+
+
+def _save_nickname_cache(cache):
+    try:
+        write_json_atomic(os.path.join(data_dir(), "nicknames.json"), cache)
+    except OSError:
+        pass
+
+
+def decrypt_nickname(ctx, use_cache=True):
+    uid = ctx.get("uid")
+    cache = _nickname_cache() if use_cache else {}
+    if uid in cache:
+        return cache[uid]
+    nick = ctx.get("account", {}).get("nickname")
+    if isinstance(nick, str) and nick:
+        result = nick
+    elif isinstance(nick, dict) and nick.get("$wbEncrypted") == 1:
+        try:
+            result = run_helper({"operation": "decrypt_text", "value": nick}).get("text")
+        except ToolError:
+            result = None
+    else:
+        result = None
+    if result and uid:
+        cache[uid] = result
+        _save_nickname_cache(cache)
+    return result
+
+
+
+# ---------------------------------------------------------------------------
+# HTTP 与 API 响应解析
+# ---------------------------------------------------------------------------
+def http_json(url, headers, payload=None, method=None, timeout=20):
+    if method is None:
+        method = "POST" if payload is not None else "GET"
+    data = json.dumps(payload if payload is not None else {}).encode("utf-8") if method == "POST" else None
+    req = urllib.request.Request(url, data=data, headers=headers, method=method)
+    try:
+        with urllib.request.urlopen(req, timeout=timeout) as resp:
+            raw = resp.read().decode("utf-8", "replace")
+            try:
+                return resp.status, json.loads(raw)
+            except ValueError:
+                return resp.status, {"raw": raw[:500]}
+    except urllib.error.HTTPError as e:
+        raw = e.read().decode("utf-8", "replace")
+        try:
+            return e.code, json.loads(raw)
+        except ValueError:
+            return e.code, {"raw": raw[:500]}
+    except urllib.error.URLError as e:
+        return -1, {"error": str(getattr(e, "reason", e))}
+    except Exception as e:  # noqa: BLE001
+        return -1, {"error": str(e)}
+
+
+def post_read(url, headers, payload=None):
+    """只读查询：网络失败或 5xx 时短暂重试。"""
+    delays = (1.5, 3.0)
+    code, body = http_json(url, headers, payload if payload is not None else {})
+    for delay in delays:
+        if code == -1 or code >= 500:
+            time.sleep(delay)
+            code, body = http_json(url, headers, payload if payload is not None else {})
+        else:
+            break
+    return code, body
+
+
+def unwrap_data(body):
+    if isinstance(body, dict) and isinstance(body.get("data"), dict):
+        return body["data"]
+    return body if isinstance(body, dict) else {}
+
+
+def api_ok(code, body):
+    if not (200 <= code < 300) or not isinstance(body, dict):
+        return False
+    if "raw" in body:
+        return False
+    biz = body.get("code")
+    return biz in (None, 0, "0")
+
+
+def find_int(obj, keys):
+    if isinstance(obj, dict):
+        for k in keys:
+            if k in obj and isinstance(obj[k], (int, float)) and not isinstance(obj[k], bool):
+                return int(round(obj[k]))
+        for v in obj.values():
+            found = find_int(v, keys)
+            if found is not None:
+                return found
+    elif isinstance(obj, list):
+        for v in obj[:20]:
+            found = find_int(v, keys)
+            if found is not None:
+                return found
+    return None
+
+
+def body_detail(body):
+    if isinstance(body, dict):
+        parts = []
+        if body.get("code") not in (None, 0):
+            parts.append("code=%s" % body.get("code"))
+        msg = body.get("msg") or body.get("message") or body.get("error")
+        if msg:
+            parts.append(str(msg))
+        if body.get("raw"):
+            parts.append(str(body["raw"])[:160])
+        return "，".join(parts)
+    return short(str(body))
+
+
+def auth_failure(code, step):
+    if code == 401:
+        return {
+            "result": "AUTH_REJECTED",
+            "needs_attention": True,
+            "http": 401,
+            "step": step,
+            "report": "登录已失效（HTTP 401，%s）：请在 WorkBuddy 客户端重新登录后再试" % step,
+        }
+    return {
+        "result": "FORBIDDEN",
+        "needs_attention": True,
+        "http": 403,
+        "step": step,
+        "report": "服务端拒绝此操作（HTTP 403，%s）：请检查账号权限或活动条件" % step,
+    }
+
+
+# ---------------------------------------------------------------------------
+# 账号注册表
+# ---------------------------------------------------------------------------
+def registry_path():
+    return os.path.join(data_dir(), "accounts.json")
+
+
+def load_registry():
+    data = read_json(registry_path(), None)
+    if not isinstance(data, dict) or not isinstance(data.get("accounts"), list):
+        return {"version": 1, "accounts": []}
+    data["accounts"] = [a for a in data["accounts"] if isinstance(a, dict) and a.get("name") and a.get("uid")]
+    return data
+
+
+_REGISTRY_LOCK = threading.Lock()
+
+# 账号卡状态（四态）：成功 / 读取失败 / 已确认未授权 / 暂未检查。
+# 「上次读到过积分」与「本轮检查是否成功」分开记录，不混成一个 ok。
+ACCOUNT_STATE_OK = "ok"
+ACCOUNT_STATE_FAILED = "failed"
+ACCOUNT_STATE_UNAUTHORIZED = "unauthorized"
+ACCOUNT_STATE_UNCHECKED = "unchecked"
+
+
+def save_registry(reg):
+    write_json_atomic(registry_path(), reg)
+
+
+def update_account_record(uid, **fields):
+    """更新账号库（accounts.json）里某个 uid 的非凭据字段（状态、时间、上次读数、备注）。
+
+    账号库只放绑定关系、备注、刷新状态与上次读到的汇总数字；凭据仍只在快照文件里。
+    返回更新后的条目（找不到返回 None）。
+    """
+    if not uid:
+        return None
+    with _REGISTRY_LOCK:
+        reg = load_registry()
+        target = None
+        for e in reg.get("accounts", []):
+            if str(e.get("uid")) == str(uid):
+                e.update(fields)
+                target = dict(e)
+                break
+        if target is not None:
+            try:
+                save_registry(reg)
+            except Exception:  # noqa: BLE001
+                pass
+        return target
+
+
+def get_account_record(uid):
+    for e in load_registry().get("accounts", []):
+        if str(e.get("uid")) == str(uid):
+            return e
+    return None
+
+
+def mark_account_auth(uid, state, error=None, ok_snapshot=None):
+    """记录一次账号检查的结果到账号库，供账号卡在未检查时展示上次已知状态。"""
+    now = now_iso()
+    fields = {"state": state, "checked_at": now}
+    if state == ACCOUNT_STATE_UNAUTHORIZED:
+        fields["needs_relogin"] = True
+        fields["auth_error"] = error or "登录已失效（已确认未授权）"
+    else:
+        if state == ACCOUNT_STATE_OK:
+            fields["needs_relogin"] = False
+            fields["auth_error"] = None
+            fields["last_ok_at"] = now
+        if error is not None:
+            fields["last_error"] = error
+        elif state == ACCOUNT_STATE_OK:
+            fields["last_error"] = None
+    if isinstance(ok_snapshot, dict):
+        # 只记汇总数字与最早到期批次，不存任何令牌或认证对象
+        fields["last_credits"] = {
+            "total": ok_snapshot.get("total"),
+            "subscription": ok_snapshot.get("subscription") or "",
+            "earliest_expiry": ok_snapshot.get("earliest_expiry") or "",
+            "earliest_remain": ok_snapshot.get("earliest_remain"),
+        }
+    return update_account_record(uid, **fields)
+
+
+def snapshot_path(uid):
+    return os.path.join(accounts_dir(), "%s.info" % uid)
+
+
+def find_entry(reg, name):
+    if not isinstance(name, str):
+        return None
+    for entry in reg.get("accounts", []):
+        if str(entry.get("name", "")).casefold() == name.casefold():
+            return entry
+    return None
+
+
+def validate_account_name(name):
+    if not isinstance(name, str) or not ACCOUNT_NAME_RE.fullmatch(name) or name.casefold() in RESERVED_NAMES:
+        raise ToolError(
+            "INVALID_NAME",
+            "账号名需为 1~32 位中文/英文/数字/._-，且以文字或数字开头，不能使用 current 或 client",
+        )
+    return name
+
+
+def current_uid():
+    auth_file = find_auth_file()
+    if not auth_file:
+        return None
+    data = read_json(auth_file)
+    if isinstance(data, dict) and isinstance(data.get("account"), dict):
+        return data["account"].get("uid")
+    return None
+
+
+def resolve_account(name=None):
+    """按账号名解析上下文；name 为空/current/client 时用客户端当前登录。"""
+    if name in (None, "", "current", "client"):
+        auth_file = find_auth_file()
+        if not auth_file:
+            raise ToolError("NO_AUTH", "未找到 WorkBuddy 登录凭据，请先登录 WorkBuddy 桌面端")
+        return load_ctx(auth_file)
+    reg = load_registry()
+    entry = find_entry(reg, name)
+    if not entry:
+        raise ToolError("ACCOUNT_NOT_FOUND", "未找到账号「%s」，请先用 accounts bind 绑定" % name)
+    snap = snapshot_path(entry["uid"])
+    if not os.path.isfile(snap):
+        raise ToolError("SNAPSHOT_MISSING", "账号「%s」的登录态快照缺失，请重新登录该账号后执行 accounts bind %s --force" % (entry["name"], entry["name"]))
+    ctx = load_ctx(snap, name=entry["name"])
+    entry_nick = entry.get("nickname")
+    if entry_nick:
+        # 用注册表缓存昵称，避免每次解密
+        cache = _nickname_cache()
+        if entry["uid"] not in cache:
+            cache[entry["uid"]] = entry_nick
+            _save_nickname_cache(cache)
+    return ctx
+
+
+def account_brief(ctx):
+    return {
+        "name": ctx.get("name"),
+        "uid": ctx["uid"],
+        "nickname": decrypt_nickname(ctx),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 签到
+# ---------------------------------------------------------------------------
+ALREADY_RE = re.compile(
+    r"^(?:您|你)?(?:今日|今天)?(?:已经|已)(?:签到(?:过)?|签过|打卡(?:过)?)(?:了)?(?:$|[。！!，,；;\s])"
+)
+
+
+def _is_already_checked_in(code, body):
+    if body is None:
+        return 200 <= code < 300
+    if not ((200 <= code < 300) or code == 400) or not isinstance(body, dict):
+        return False
+    msg = body.get("msg")
+    return isinstance(msg, str) and ALREADY_RE.match(msg.strip()) is not None
+
+
+def _is_claim_in_flight(code, body):
+    if code != 429 or not isinstance(body, dict) or body.get("code") != 10001:
+        return False
+    msg = body.get("msg")
+    return isinstance(msg, str) and msg.strip() in ("请求处理中", "请求处理中，请勿重复操作")
+
+
+def _status_report(data, prefix):
+    parts = []
+    if data.get("today_credit") is not None:
+        parts.append("今日 +%s" % data.get("today_credit"))
+    elif data.get("daily_credit") is not None:
+        parts.append("每日 %s" % data.get("daily_credit"))
+    if data.get("streak_days") is not None:
+        parts.append("连续 %s 天" % data.get("streak_days"))
+    if data.get("total_credits") is not None:
+        parts.append("累计 %s 积分" % data.get("total_credits"))
+    report = "%s（%s）" % (prefix, "，".join(parts)) if parts else prefix
+    return {
+        "result": "ALREADY",
+        "needs_attention": False,
+        "report": report,
+        "today_checked_in": True,
+        "today_credit": data.get("today_credit"),
+        "daily_credit": data.get("daily_credit"),
+        "streak_days": data.get("streak_days"),
+        "total_credits": data.get("total_credits"),
+    }
+
+
+def _checkin_status(headers, endpoint):
+    return post_read(endpoint + "/v2/billing/meter/checkin-activity-status", headers, {})
+
+
+def checkin_one(ctx):
+    base = {"account": account_brief(ctx)}
+    endpoint = ctx["endpoint"]
+
+    def _status(h):
+        return _checkin_status(h, endpoint)
+
+    def _claim(h):
+        return http_json(endpoint + "/v2/billing/meter/daily-checkin", h, {})
+
+    code, body = call_with_token_retry(ctx, _status)
+    if code in (401, 403):
+        out = auth_failure(code, "查询签到状态")
+        out.update(base)
+        return out
+    if not api_ok(code, body):
+        out = {
+            "result": "ERROR",
+            "needs_attention": True,
+            "http": code,
+            "report": "查询签到状态失败：%s" % (body_detail(body) or "网络异常"),
+        }
+        out.update(base)
+        return out
+    data = unwrap_data(body)
+    if data.get("today_checked_in"):
+        out = _status_report(data, "今日已签到")
+        out.update(base)
+        return out
+
+    # 尚未签到：领取
+    code2, body2 = call_with_token_retry(ctx, _claim)
+    if code2 in (401, 403):
+        out = auth_failure(code2, "领取每日签到积分")
+        out.update(base)
+        return out
+    if api_ok(code2, body2):
+        credit = find_int(body2, ("credit", "credits", "today_credit", "reward_credit"))
+        if credit is None:
+            credit = data.get("daily_credit") or data.get("today_credit")
+        # 成功后再查一次状态以获取连续天数与累计积分
+        detail = {}
+        sc, sbody = call_with_token_retry(ctx, _status)
+        if api_ok(sc, sbody):
+            detail = unwrap_data(sbody)
+        streak = detail.get("streak_days")
+        total = detail.get("total_credits")
+        parts = []
+        if credit is not None:
+            parts.append("成功领取 %s 积分" % credit)
+        else:
+            parts.append("签到成功")
+        if streak is not None:
+            parts.append("连续 %s 天" % streak)
+        if total is not None:
+            parts.append("累计 %s 积分" % total)
+        out = {
+            "result": "SUCCESS",
+            "needs_attention": False,
+            "report": "，".join(parts),
+            "today_credit": credit,
+            "streak_days": streak,
+            "total_credits": total,
+        }
+        out.update(base)
+        return out
+    if _is_already_checked_in(code2, body2):
+        out = _status_report(data, "今日已签到")
+        out.update(base)
+        return out
+    if _is_claim_in_flight(code2, body2):
+        time.sleep(3.0)
+        sc, sbody = call_with_token_retry(ctx, _status)
+        if api_ok(sc, sbody) and unwrap_data(sbody).get("today_checked_in"):
+            out = _status_report(unwrap_data(sbody), "今日已签到")
+            out.update(base)
+            return out
+        out = {
+            "result": "ERROR",
+            "needs_attention": True,
+            "http": code2,
+            "report": "服务端返回「请求处理中」，回查未确认到账，请稍后重试",
+        }
+        out.update(base)
+        return out
+    out = {
+        "result": "ERROR",
+        "needs_attention": True,
+        "http": code2,
+        "report": "领取签到积分失败：%s" % (body_detail(body2) or "未知错误"),
+    }
+    out.update(base)
+    return out
+
+
+def _checkin_log(entry):
+    try:
+        ensure_dir(logs_dir())
+        path = os.path.join(logs_dir(), "checkin.log")
+        with open(path, "a", encoding="utf-8") as f:
+            f.write("[%s] %s\n" % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), json.dumps(entry, ensure_ascii=False)))
+    except OSError:
+        pass
+
+
+def _record_checkin(uid, name, result):
+    """把最近一次签到结果写回账号注册表（尽力而为）。"""
+    try:
+        reg = load_registry()
+        changed = False
+        for entry in reg["accounts"]:
+            if entry.get("uid") == uid:
+                entry["last_checkin_at"] = now_iso()
+                entry["last_checkin_result"] = str(result.get("result") or "UNKNOWN")[:32]
+                entry["last_checkin_report"] = short(result.get("report"), 200)
+                if name and not entry.get("name"):
+                    entry["name"] = name
+                changed = True
+        if changed:
+            save_registry(reg)
+    except OSError:
+        pass
+
+
+def cmd_checkin(args):
+    targets = []
+    if args.account:
+        ctx = resolve_account(args.account)
+        targets.append(ctx)
+    elif args.all:
+        reg = load_registry()
+        seen = set()
+        for entry in reg["accounts"]:
+            try:
+                ctx = resolve_account(entry["name"])
+            except ToolError as e:
+                targets.append(e)
+                continue
+            if ctx["uid"] in seen:
+                continue
+            seen.add(ctx["uid"])
+            targets.append(ctx)
+        # 当前登录账号若未绑定，也一并签到
+        try:
+            cur = resolve_account(None)
+            if cur["uid"] not in seen:
+                seen.add(cur["uid"])
+                targets.append(cur)
+        except ToolError:
+            pass
+        if not targets:
+            targets.append(ToolError("NO_ACCOUNT", "没有可签到的账号：未绑定账号且未检测到当前登录凭据"))
+    else:
+        targets.append(resolve_account(None))
+
+    results = []
+    for item in targets:
+        if isinstance(item, ToolError):
+            results.append({
+                "result": "ERROR",
+                "needs_attention": True,
+                "report": item.message,
+                "account": None,
+            })
+            continue
+        try:
+            out = checkin_one(item)
+        except ToolError as e:
+            out = {
+                "result": "AUTH_ERROR",
+                "needs_attention": True,
+                "report": e.message,
+                "account": account_brief(item),
+            }
+        else:
+            _record_checkin(item["uid"], item.get("name"), out)
+        results.append(out)
+
+    any_attention = any(r.get("needs_attention") for r in results)
+    summary_parts = []
+    for r in results:
+        label = ""
+        acc = r.get("account") or {}
+        label = acc.get("nickname") or acc.get("name") or "未识别账号"
+        summary_parts.append("%s：%s" % (label, r.get("report")))
+    payload = {
+        "ok": not any_attention,
+        "command": "checkin",
+        "summary": "；".join(summary_parts),
+        "needs_attention": any_attention,
+        "accounts": results,
+    }
+    if args.silent:
+        _checkin_log(payload)
+        return 0 if not any_attention else 1
+    return emit(payload, 0 if not any_attention else 1)
+
+
+# ---------------------------------------------------------------------------
+# 派猫猫旅行（成长中心）
+# 手动版：只读状态 + 手动派出 / 领取，不做后台自动循环。
+# 接口契约与状态机参考 zhujinrun/workbuddy-switch（MIT）的 travel.rs，用标准库重写。
+# ---------------------------------------------------------------------------
+TRAVEL_API_PREFIX = "/activity/growth/buddy/travel"
+TRAVEL_KNOWN_STATES = ("idle", "traveling", "arrived")
+
+
+def _travel_supported(ctx):
+    """成长中心（派猫猫旅行）仅国内版可用；国际版直接短路，不发任何请求。"""
+    domain = str(ctx.get("domain") or "").casefold()
+    endpoint = str(ctx.get("endpoint") or "").casefold()
+    if domain == AI_DOMAIN.casefold() or domain.endswith(".workbuddy.ai"):
+        return False
+    return "workbuddy.ai" not in endpoint
+
+
+def _travel_headers(ctx, force=False):
+    headers = build_headers(ctx, force=force)
+    endpoint = str(ctx.get("endpoint") or DEFAULT_ENDPOINT).rstrip("/")
+    headers["x-client-platform"] = "web"
+    headers["origin"] = endpoint
+    headers["referer"] = endpoint + "/profile/growth-center"
+    return headers
+
+
+def _travel_request(ctx, path, method="GET", payload=None):
+    """调用旅行接口；401/403 时强制重新解密令牌重试一次，只读请求额外重试一次网络/5xx。"""
+    url = str(ctx.get("endpoint") or DEFAULT_ENDPOINT).rstrip("/") + TRAVEL_API_PREFIX + path
+    body = payload if method == "POST" else None
+
+    def _once(headers):
+        return http_json(url, headers, body, method=method, timeout=20)
+
+    headers = _travel_headers(ctx)
+    code, resp = _once(headers)
+    if method == "GET" and (code == -1 or code >= 500):
+        time.sleep(1.5)
+        code, resp = _once(headers)
+    if code in (401, 403):
+        invalidate_token(ctx)
+        try:
+            headers = _travel_headers(ctx, force=True)
+        except ToolError:
+            return code, resp
+        code, resp = _once(headers)
+    return code, resp
+
+
+def _travel_ok(code, resp):
+    """成长中心接口的业务码可能是 0 也可能是 200，两者都算成功。"""
+    if not (200 <= code < 300) or not isinstance(resp, dict) or "raw" in resp:
+        return False
+    return resp.get("code") in (None, 0, "0", 200, "200")
+
+
+def _travel_error(resp, code):
+    return body_detail(resp) or ("HTTP %s" % code if code and code > 0 else "网络异常")
+
+
+def travel_config(ctx):
+    """读取旅行配置（地点列表）。返回 {ok, enabled, locations:[{id,name}]}。"""
+    code, resp = _travel_request(ctx, "/config", "GET")
+    if not _travel_ok(code, resp):
+        return {"ok": False, "error": _travel_error(resp, code)}
+    data = unwrap_data(resp)
+    locations = []
+    for item in data.get("locations") or []:
+        if isinstance(item, dict):
+            locations.append({"id": item.get("id"), "name": str(item.get("name") or "")})
+    enabled = data.get("enabled")
+    enabled = True if enabled is None else bool(enabled)
+    return {"ok": True, "enabled": bool(enabled and locations), "locations": locations}
+
+
+def travel_status(ctx):
+    """读取当前旅行状态；缺 state / 未知 state 一律当失败，避免被当成 idle 后误判。"""
+    code, resp = _travel_request(ctx, "/status", "GET")
+    if not _travel_ok(code, resp):
+        return {"ok": False, "error": _travel_error(resp, code), "http": code}
+    data = unwrap_data(resp)
+    raw = data.get("state")
+    state = raw.strip().lower() if isinstance(raw, str) else ""
+    if state not in TRAVEL_KNOWN_STATES:
+        return {"ok": False, "error": ("unknown travel state: %s" % raw) if raw else "missing travel state"}
+    loc = data.get("location") if isinstance(data.get("location"), dict) else {}
+    return {
+        "ok": True,
+        "state": state,
+        "location_id": loc.get("id"),
+        "location_name": str(loc.get("name") or ""),
+        "depart_at": data.get("depart_at") or 0,
+        "arrive_at": data.get("arrive_at") or 0,
+        "daily_limit_reached": bool(data.get("daily_limit_reached")),
+        "buddy_id": data.get("buddy_id") or 0,
+        "record_id": data.get("record_id") or 0,
+        "server_now": data.get("server_now") or 0,
+        "reward_credit": data.get("reward_credit"),
+    }
+
+
+def _classify_depart_error(message):
+    """HTTP 429 是限流，不等于「今日已派」；只有文案明确 daily limit 才算当日完成。"""
+    raw = str(message or "").lower()
+    if "already traveling" in raw:
+        return "already"
+    if "daily limit" in raw or "daily_limit" in raw:
+        return "daily-limit"
+    if "no active buddy" in raw:
+        return "no-buddy"
+    if "location not available" in raw:
+        return "location-unavailable"
+    return "other"
+
+
+def _travel_view_from_status(st):
+    """把状态响应转成界面用的展示行（label 与官方网页同一套判断）。"""
+    if not st.get("ok"):
+        return {
+            "ok": False, "label": "error", "state": None, "error": st.get("error"),
+            "can_depart": False, "can_claim": False,
+        }
+    state = st["state"]
+    if state == "arrived":
+        label, can_depart, can_claim = "arrived", False, True
+    elif state == "traveling":
+        label, can_depart, can_claim = "traveling", False, False
+    elif st.get("daily_limit_reached"):
+        # idle + daily_limit_reached 即官网「累了，明天再来吧」
+        label, can_depart, can_claim = "finished", False, False
+    else:
+        label, can_depart, can_claim = "untraveled", True, False
+    return {
+        "ok": True, "label": label, "state": state, "error": None,
+        "location_name": st.get("location_name") or "",
+        "depart_at": st.get("depart_at") or 0,
+        "arrive_at": st.get("arrive_at") or 0,
+        "record_id": st.get("record_id") or 0,
+        "reward_credit": st.get("reward_credit"),
+        "daily_limit_reached": bool(st.get("daily_limit_reached")),
+        "can_depart": can_depart, "can_claim": can_claim,
+    }
+
+
+def travel_view(ctx):
+    """只读：单个账号的旅行展示行。"""
+    if not _travel_supported(ctx):
+        return {
+            "ok": False, "label": "unsupported", "state": None,
+            "error": "当前账号不是国内版，成长中心不支持派猫猫旅行",
+            "can_depart": False, "can_claim": False,
+        }
+    return _travel_view_from_status(travel_status(ctx))
+
+
+def _travel_result(ctx, ok, result, report, view=None):
+    try:
+        brief = account_brief(ctx)
+    except Exception:  # noqa: BLE001
+        brief = {"name": ctx.get("name"), "uid": ctx.get("uid"), "nickname": None}
+    out = {"ok": bool(ok), "result": result, "report": report, "account": brief}
+    if isinstance(view, dict):
+        out["travel"] = view
+    return out
+
+
+def travel_depart(ctx):
+    """手动派出：先看服务端状态，再按地点列表依次尝试。"""
+    if not _travel_supported(ctx):
+        return _travel_result(ctx, False, "TRAVEL_SKIPPED", "当前账号不是国内版，成长中心不支持派猫猫旅行")
+    st = travel_status(ctx)
+    if not st.get("ok"):
+        return _travel_result(ctx, False, "TRAVEL_ERROR", "读取旅行状态失败：%s" % st.get("error"))
+    view = _travel_view_from_status(st)
+    if st["state"] == "arrived":
+        return _travel_result(ctx, True, "TRAVEL_ARRIVED", "猫猫已到达，请先领取奖励", view)
+    if st["state"] == "traveling":
+        return _travel_result(ctx, True, "TRAVEL_TRAVELING", "猫猫正在旅行中", view)
+    if st.get("daily_limit_reached"):
+        return _travel_result(ctx, True, "TRAVEL_DAILY_LIMIT", "今日已派过（累了，明天再来吧）", view)
+
+    cfg = travel_config(ctx)
+    if not cfg.get("ok"):
+        return _travel_result(ctx, False, "TRAVEL_ERROR", "读取旅行配置失败：%s" % cfg.get("error"), view)
+    locations = cfg.get("locations") or []
+    if not cfg.get("enabled") or not locations:
+        return _travel_result(ctx, False, "TRAVEL_SKIPPED", "当前没有可用的旅行地点", view)
+
+    last_unavailable = False
+    for loc in locations:
+        code, resp = _travel_request(ctx, "/depart", "POST", {"location_id": loc.get("id")})
+        if _travel_ok(code, resp):
+            after = travel_status(ctx)
+            new_view = _travel_view_from_status(after) if after.get("ok") else view
+            return _travel_result(ctx, True, "TRAVEL_DEPARTED",
+                                  "已派猫猫去「%s」旅行" % (loc.get("name") or "旅行"), new_view)
+        msg = _travel_error(resp, code)
+        kind = _classify_depart_error(msg)
+        if kind == "already":
+            return _travel_result(ctx, True, "TRAVEL_ALREADY", "猫猫已在旅行中", view)
+        if kind == "daily-limit":
+            return _travel_result(ctx, True, "TRAVEL_DAILY_LIMIT", "今日已派过（服务端返回每日上限）", view)
+        if kind == "no-buddy":
+            return _travel_result(ctx, False, "TRAVEL_SKIPPED", "该账号还没有可派出的 Buddy", view)
+        if kind == "location-unavailable":
+            last_unavailable = True
+            continue
+        return _travel_result(ctx, False, "TRAVEL_ERROR", "派出失败：%s" % short(msg, 120), view)
+    if last_unavailable:
+        return _travel_result(ctx, False, "TRAVEL_SKIPPED", "所有旅行地点当前不可用", view)
+    return _travel_result(ctx, False, "TRAVEL_ERROR", "派出失败", view)
+
+
+def travel_claim(ctx):
+    """手动领取：只有服务端 state 为 arrived 时才提交领取。"""
+    if not _travel_supported(ctx):
+        return _travel_result(ctx, False, "TRAVEL_SKIPPED", "当前账号不是国内版，成长中心不支持派猫猫旅行")
+    st = travel_status(ctx)
+    if not st.get("ok"):
+        return _travel_result(ctx, False, "TRAVEL_ERROR", "读取旅行状态失败：%s" % st.get("error"))
+    view = _travel_view_from_status(st)
+    if st["state"] != "arrived":
+        return _travel_result(ctx, True, "TRAVEL_NOT_ARRIVED", "猫猫还没回来，暂时没有可领取的奖励", view)
+    record_id = st.get("record_id") or 0
+    payload = {"record_id": record_id} if record_id else {}
+    code, resp = _travel_request(ctx, "/claim", "POST", payload)
+    if not _travel_ok(code, resp):
+        return _travel_result(ctx, False, "TRAVEL_ERROR", "领取失败：%s" % short(_travel_error(resp, code), 120), view)
+    reward = unwrap_data(resp).get("reward_credit")
+    after = travel_status(ctx)
+    new_view = _travel_view_from_status(after) if after.get("ok") else view
+    report = "已领取旅行奖励 %s 积分" % reward if reward is not None else "已领取旅行奖励"
+    return _travel_result(ctx, True, "TRAVEL_CLAIMED", report, new_view)
+
+
+def collect_travel():
+    """只读：当前登录账号 + 全部绑定账号的旅行状态行。"""
+    reg = load_registry()
+    cur_uid = current_uid()
+    targets = []
+    seen = set()
+    for entry in reg.get("accounts", []):
+        uid = entry.get("uid")
+        if not uid or uid in seen:
+            continue
+        seen.add(uid)
+        targets.append({"name": entry.get("name"), "uid": uid, "bound": True, "entry": entry})
+    if cur_uid and cur_uid not in seen:
+        seen.add(cur_uid)
+        targets.append({"name": None, "uid": cur_uid, "bound": False, "entry": None})
+
+    rows = []
+    for t in targets:
+        entry = t.get("entry") or {}
+        row = {
+            "name": t["name"] or entry.get("nickname") or "当前登录",
+            # 动作目标：未绑定的当前登录账号传空串，后端按客户端当前登录解析
+            "target": t["name"] if t["bound"] else "",
+            "uid": t["uid"], "nickname": entry.get("nickname"),
+            "active": t["uid"] == cur_uid, "bound": t["bound"],
+        }
+        try:
+            ctx = resolve_account(t["name"])
+        except ToolError as e:
+            row.update({"ok": False, "label": "error", "state": None, "error": e.message,
+                        "can_depart": False, "can_claim": False})
+            rows.append(row)
+            continue
+        row["uid"] = ctx["uid"]
+        if not row.get("nickname"):
+            try:
+                row["nickname"] = decrypt_nickname(ctx)
+            except Exception:  # noqa: BLE001
+                pass
+        if not row.get("name") or row["name"] == "当前登录":
+            row["name"] = row.get("nickname") or row["name"]
+        row.update(travel_view(ctx))
+        rows.append(row)
+    return rows
+
+
+def cmd_travel(args):
+    action = getattr(args, "travel_action", None) or "status"
+    name = getattr(args, "name", None)
+    if action == "status":
+        if name:
+            ctx = resolve_account(name)
+            row = {"name": ctx.get("name"), "uid": ctx["uid"], "active": None, "bound": None}
+            try:
+                row["nickname"] = decrypt_nickname(ctx)
+            except Exception:  # noqa: BLE001
+                pass
+            row.update(travel_view(ctx))
+            rows = [row]
+        else:
+            rows = collect_travel()
+        return emit({
+            "ok": True, "command": "travel", "action": "status",
+            "generated_at": now_iso(), "accounts": rows,
+        }, 0)
+    ctx = resolve_account(name)
+    out = travel_depart(ctx) if action == "depart" else travel_claim(ctx)
+    out["command"] = "travel"
+    out["action"] = action
+    return emit(out, 0 if out.get("ok") else 1)
+
+
+# ---------------------------------------------------------------------------
+# 积分、签到状态与用量
+# ---------------------------------------------------------------------------
+def fetch_checkin_status(headers, endpoint):
+    code, body = _checkin_status(headers, endpoint)
+    return code, body
+
+
+def _fetch_packages_ex(headers, endpoint, codes):
+    """返回 (http_code, out)；遇到 401/403 立即返回该码，便于上层强制重新解密后重试。"""
+    out = []
+    if not codes:
+        return 200, out
+    for path, source in (
+        ("/billing/meter/get-user-resource-free-packages", "free"),
+        ("/billing/meter/get-user-resource-paid-packages", "paid"),
+    ):
+        code, body = post_read(endpoint + path, headers, {"PackageCodes": codes, "pageNumber": 1, "pageSize": 100})
+        if code in (401, 403):
+            return code, out
+        if not api_ok(code, body):
+            continue
+        data = unwrap_data(body)
+        for item in data.get("Accounts") or []:
+            if not isinstance(item, dict):
+                continue
+            try:
+                remain = float(item.get("CycleCapacityRemain") or 0)
+                size = float(item.get("CycleCapacitySize") or 0)
+            except (TypeError, ValueError):
+                continue
+            if remain <= 0:
+                continue
+            out.append({
+                "name": item.get("PackageName") or item.get("PackageCode"),
+                "package_code": item.get("PackageCode"),
+                "source": source,
+                "remain": round(remain, 2),
+                "size": round(size, 2),
+                "expire_at": item.get("CycleEndTime") or item.get("ExpiredTime") or "",
+                "expired_at": item.get("ExpiredTime") or "",
+            })
+    out.sort(key=lambda x: x.get("expire_at") or "9999")
+    return 200, out
+
+
+def _fetch_packages(headers, endpoint, codes):
+    return _fetch_packages_ex(headers, endpoint, codes)[1]
+
+
+def fetch_credits_snapshot(ctx):
+    endpoint = ctx["endpoint"]
+    code, body = call_with_token_retry(
+        ctx, lambda h: post_read(endpoint + "/billing/meter/get-user-resource-summary", h, {})
+    )
+    if code in (401, 403):
+        raise ToolError("AUTH_REJECTED", "查询积分失败：登录已失效（HTTP %s），请重新登录" % code)
+    if not api_ok(code, body):
+        raise ToolError("API_ERROR", "查询积分失败：%s" % (body_detail(body) or "网络异常"))
+    data = unwrap_data(body)
+    try:
+        total = round(float(data.get("TotalCredits") or 0), 2)
+    except (TypeError, ValueError):
+        total = 0.0
+    groups = []
+    for g in data.get("CreditGroups") or []:
+        if not isinstance(g, dict):
+            continue
+        groups.append({
+            "name": g.get("Name") or g.get("Kind"),
+            "remain": g.get("CycleRemainCapacity"),
+            "total": g.get("CycleTotalCapacity"),
+        })
+    codes = []
+    for p in data.get("Packages") or []:
+        if isinstance(p, dict) and p.get("PackageCode"):
+            codes.append(p["PackageCode"])
+    packages = call_with_token_retry(
+        ctx, lambda h: _fetch_packages_ex(h, endpoint, codes)
+    )[1]
+    return {
+        "total": total,
+        "subscription": data.get("SubscriptionPackageName") or "",
+        "is_paid_user": bool(data.get("IsPaidUser")),
+        "groups": groups,
+        "packages": packages,
+        "expiring_soon": packages[0] if packages else None,
+    }
+
+
+def _session_ids_of(uid):
+    db = db_file()
+    if not os.path.isfile(db):
+        return [], {}
+    con = sqlite3.connect("file:%s?mode=ro" % db.replace("?", "%3F"), uri=True)
+    try:
+        rows = con.execute("SELECT id FROM sessions WHERE user_id = ?", (uid,)).fetchall()
+        return [r[0] for r in rows], {}
+    except sqlite3.Error:
+        return [], {}
+    finally:
+        con.close()
+
+
+def _find_transcripts(session_ids):
+    found = {}
+    ids = set(str(s) for s in session_ids)
+    root = projects_dir()
+    if not ids or not os.path.isdir(root):
+        return found
+    for dirpath, _dirnames, filenames in os.walk(root):
+        for name in filenames:
+            if name.endswith(".jsonl"):
+                stem = name[:-6]
+                if stem in ids and stem not in found:
+                    found[stem] = os.path.join(dirpath, name)
+    return found
+
+
+def _usage_from_rows(session_ids, titles, usage_rows, transcripts, days, account=None):
+    """按给定会话集合统计积分消耗与 Token 用量（纯计算，不读盘）。"""
+    cutoff_ms = int((time.time() - days * 86400) * 1000)
+    ids = set(str(x) for x in session_ids)
+    by_day = {}
+
+    def day_bucket(day):
+        return by_day.setdefault(day, {"date": day, "credits_used": 0.0, "tokens_prompt": 0, "tokens_completion": 0, "tokens_total": 0, "model_records": 0})
+
+    # 积分消耗：session_usage.credit_json（按会话最后更新时间归日，估算）
+    session_credits = {}
+    for sid, cj, updated_at in usage_rows:
+        sid = str(sid)
+        if sid not in ids:
+            continue
+        try:
+            obj = json.loads(cj) if cj else {}
+        except (ValueError, TypeError):
+            obj = {}
+        total = 0.0
+        if isinstance(obj, dict):
+            for v in obj.values():
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+                    total += float(v)
+        if total <= 0:
+            continue
+        session_credits[sid] = round(total, 2)
+        if isinstance(updated_at, (int, float)) and updated_at >= cutoff_ms:
+            day = datetime.fromtimestamp(updated_at / 1000.0).strftime("%Y-%m-%d")
+            day_bucket(day)["credits_used"] = round(day_bucket(day)["credits_used"] + total, 2)
+
+    # Token 用量：会话 jsonl 中带 providerData.rawUsage 的记录，按记录时间戳归日
+    for sid, path in transcripts.items():
+        sid = str(sid)
+        if sid not in ids:
+            continue
+        try:
+            with open(path, "r", encoding="utf-8", errors="replace") as f:
+                for line in f:
+                    if '"rawUsage"' not in line:
+                        continue
+                    try:
+                        obj = json.loads(line)
+                    except ValueError:
+                        continue
+                    ts = obj.get("timestamp")
+                    if not isinstance(ts, (int, float)) or ts < cutoff_ms:
+                        continue
+                    pd = obj.get("providerData")
+                    ru = pd.get("rawUsage") if isinstance(pd, dict) else None
+                    if not isinstance(ru, dict):
+                        continue
+                    day = datetime.fromtimestamp(ts / 1000.0).strftime("%Y-%m-%d")
+                    b = day_bucket(day)
+                    b["tokens_prompt"] += int(ru.get("prompt_tokens") or 0)
+                    b["tokens_completion"] += int(ru.get("completion_tokens") or 0)
+                    b["tokens_total"] += int(ru.get("total_tokens") or (int(ru.get("prompt_tokens") or 0) + int(ru.get("completion_tokens") or 0)))
+                    b["model_records"] += 1
+        except OSError:
+            continue
+
+    days_list = [by_day[d] for d in sorted(by_day.keys())]
+    totals = {
+        "credits_used": round(sum(d["credits_used"] for d in days_list), 2),
+        "tokens_prompt": sum(d["tokens_prompt"] for d in days_list),
+        "tokens_completion": sum(d["tokens_completion"] for d in days_list),
+        "tokens_total": sum(d["tokens_total"] for d in days_list),
+        "model_records": sum(d["model_records"] for d in days_list),
+    }
+    top_sessions = sorted(
+        (
+            dict({"session_id": sid, "title": titles.get(sid, "(无标题)"), "credits_used": v},
+                 **({"account": account} if account else {}))
+            for sid, v in session_credits.items()
+        ),
+        key=lambda x: x["credits_used"],
+        reverse=True,
+    )[:5]
+    return {
+        "days": days,
+        "by_day": days_list,
+        "totals": totals,
+        "top_sessions_by_credits": top_sessions,
+        "transcripts_found": len([s for s in transcripts if str(s) in ids]),
+        "note": "Token 用量按本机会话 jsonl 记录的时间戳统计；积分消耗取自本地 session_usage，按会话最后更新时间归日，仅供参考。",
+    }
+
+
+def _load_usage_inputs(uids):
+    """一次读库 + 一次遍历会话目录，供多账号聚合复用。"""
+    db = db_file()
+    if not os.path.isfile(db):
+        raise ToolError("NO_DB", "未找到本机数据库：%s" % db)
+    con = sqlite3.connect("file:%s?mode=ro" % db.replace("?", "%3F"), uri=True)
+    rows_by_uid = {}
+    all_ids = []
+    try:
+        for uid in uids:
+            rows = con.execute("SELECT id, title, custom_title, updated_at FROM sessions WHERE user_id = ?", (uid,)).fetchall()
+            rows_by_uid[uid] = rows
+            all_ids.extend(r[0] for r in rows)
+        try:
+            usage_rows = con.execute("SELECT session_id, credit_json, updated_at FROM session_usage").fetchall()
+        except sqlite3.Error:
+            usage_rows = []
+    finally:
+        con.close()
+    return rows_by_uid, usage_rows, _find_transcripts(all_ids)
+
+
+def compute_usage(uid, days):
+    rows_by_uid, usage_rows, transcripts = _load_usage_inputs([uid])
+    rows = rows_by_uid.get(uid) or []
+    titles = {str(r[0]): (r[2] or r[1] or "(无标题)") for r in rows}
+    return _usage_from_rows([r[0] for r in rows], titles, usage_rows, transcripts, days)
+
+
+def _merge_usage(parts, days):
+    """把多个账号的用量合并成一份总计（按天求和、排行榜合并）。"""
+    by_day = {}
+    top = []
+    transcripts_found = 0
+    for u in parts:
+        for d in u.get("by_day") or []:
+            b = by_day.setdefault(d["date"], {
+                "date": d["date"], "credits_used": 0.0, "tokens_prompt": 0,
+                "tokens_completion": 0, "tokens_total": 0, "model_records": 0,
+            })
+            b["credits_used"] = round(b["credits_used"] + float(d.get("credits_used") or 0), 2)
+            for k in ("tokens_prompt", "tokens_completion", "tokens_total", "model_records"):
+                b[k] += int(d.get(k) or 0)
+        top.extend(u.get("top_sessions_by_credits") or [])
+        transcripts_found += int(u.get("transcripts_found") or 0)
+    days_list = [by_day[d] for d in sorted(by_day.keys())]
+    top.sort(key=lambda x: float(x.get("credits_used") or 0), reverse=True)
+    return {
+        "days": days,
+        "by_day": days_list,
+        "totals": {
+            "credits_used": round(sum(d["credits_used"] for d in days_list), 2),
+            "tokens_prompt": sum(d["tokens_prompt"] for d in days_list),
+            "tokens_completion": sum(d["tokens_completion"] for d in days_list),
+            "tokens_total": sum(d["tokens_total"] for d in days_list),
+            "model_records": sum(d["model_records"] for d in days_list),
+        },
+        "top_sessions_by_credits": top[:8],
+        "transcripts_found": transcripts_found,
+        "accounts": len(parts),
+        "note": "已合并 %d 个账号的本机用量；积分消耗取自本地 session_usage，按会话最后更新时间归日，仅供参考。" % len(parts),
+    }
+
+
+def compute_usage_multi(uid_labels, days):
+    """uid_labels: {uid: 账号显示名}。返回 (by_uid, merged)。只遍历一次会话目录。"""
+    uids = [u for u in uid_labels if u]
+    if not uids:
+        return {}, _merge_usage([], days)
+    rows_by_uid, usage_rows, transcripts = _load_usage_inputs(uids)
+    by_uid = {}
+    for uid in uids:
+        rows = rows_by_uid.get(uid) or []
+        titles = {str(r[0]): (r[2] or r[1] or "(无标题)") for r in rows}
+        by_uid[uid] = _usage_from_rows(
+            [r[0] for r in rows], titles, usage_rows, transcripts, days, account=uid_labels.get(uid)
+        )
+    return by_uid, _merge_usage(list(by_uid.values()), days)
+
+
+def fetch_status_payload(ctx, with_usage=False, days=7):
+    endpoint = ctx["endpoint"]
+    code, body = call_with_token_retry(ctx, lambda h: fetch_checkin_status(h, endpoint))
+    if code in (401, 403):
+        raise ToolError("AUTH_REJECTED", "登录已失效（HTTP %s），请在 WorkBuddy 客户端重新登录" % code)
+    checkin_data = unwrap_data(body) if api_ok(code, body) else {}
+    checkin = {
+        "active": checkin_data.get("active"),
+        "today_checked_in": checkin_data.get("today_checked_in"),
+        "daily_credit": checkin_data.get("daily_credit"),
+        "today_credit": checkin_data.get("today_credit"),
+        "streak_days": checkin_data.get("streak_days"),
+        "total_credits": checkin_data.get("total_credits"),
+        "season": checkin_data.get("season"),
+        "end_time": checkin_data.get("end_time"),
+    }
+    credits = fetch_credits_snapshot(ctx)
+    payload = {
+        "ok": True,
+        "account": account_brief(ctx),
+        "credits": credits,
+        "checkin": checkin,
+    }
+    if with_usage:
+        try:
+            payload["usage"] = compute_usage(ctx["uid"], days)
+        except ToolError as e:
+            payload["usage_error"] = e.message
+    return payload
+
+
+def cmd_status(args):
+    ctx = resolve_account(args.account)
+    payload = fetch_status_payload(ctx, with_usage=args.with_usage, days=args.days)
+    return emit(payload)
+
+
+def cmd_usage(args):
+    ctx = resolve_account(args.account)
+    payload = {"ok": True, "account": account_brief(ctx), "usage": compute_usage(ctx["uid"], args.days)}
+    return emit(payload)
+
+
+# ---------------------------------------------------------------------------
+# 可视化面板（单文件 HTML，WorkBuddy 风格：品牌青绿 #00C29A / 深色 #4CF0CE）
+# ---------------------------------------------------------------------------
+def _dash_dates(days):
+    from datetime import date, timedelta
+
+    today = datetime.now().date()
+    return [today - timedelta(days=days - 1 - i) for i in range(days)]
+
+
+def _compact(v, digits=2):
+    try:
+        n = float(v)
+    except (TypeError, ValueError):
+        return "0"
+    a = abs(n)
+    if a >= 1e8:
+        return ("%." + str(digits) + "f亿") % (n / 1e8)
+    if a >= 1e4:
+        return ("%.1f万") % (n / 1e4)
+    if abs(n - round(n)) < 1e-6:
+        return "{:,}".format(int(round(n)))
+    return ("%." + str(digits) + "f") % n
+
+
+def _fmt_credit(v):
+    if v is None:
+        return "—"
+    try:
+        f = float(v)
+    except (TypeError, ValueError):
+        return str(v)
+    if abs(f - round(f)) < 1e-6:
+        return "{:,}".format(int(round(f)))
+    return "{:,.2f}".format(f)
+
+
+def _short_date(s):
+    return str(s or "").split(" ")[0]
+
+
+def _dash_chart_svg(dates, values, kind):
+    W, H, pl, pr, pt, pb = 520, 172, 4, 4, 22, 24
+    base = H - pb
+    plot = base - pt
+    n = max(1, len(values))
+    slot = (W - pl - pr) / float(n)
+    bw = min(32.0, slot * 0.5)
+    vals = [max(0.0, float(v or 0)) for v in values]
+    maxv = max(vals + [0.0]) or 1.0
+    parts = ['<svg class="chart" viewBox="0 0 %d %d" preserveAspectRatio="xMidYMax meet" role="img">' % (W, H)]
+    parts.append('<line x1="%d" y1="%d" x2="%d" y2="%d" stroke="var(--border)" stroke-width="1"/>' % (pl, base, W - pr, base))
+    for i, v in enumerate(vals):
+        h = (v / maxv) * plot if maxv > 0 else 0
+        if h < 2:
+            h = 2
+        x = pl + slot * i + (slot - bw) / 2
+        y = base - h
+        fill = "var(--brand)" if v > 0 else "var(--bar-zero)"
+        label_fmt = _compact(v, 2)
+        unit = " 积分" if kind == "credits" else " tokens"
+        tip = html_lib.escape("%s：%s%s" % (dates[i].strftime("%m-%d"), label_fmt, unit))
+        parts.append('<rect x="%.1f" y="%.1f" width="%.1f" height="%.1f" rx="6" fill="%s"><title>%s</title></rect>' % (x, y, bw, base - y, fill, tip))
+        if v > 0:
+            parts.append('<text x="%.1f" y="%.1f" text-anchor="middle" class="c-val">%s</text>' % (x + bw / 2, y - 7, html_lib.escape(label_fmt)))
+        parts.append('<text x="%.1f" y="%d" text-anchor="middle" class="c-x">%s</text>' % (pl + slot * i + slot / 2, base + 16, dates[i].strftime("%m-%d")))
+    parts.append("</svg>")
+    return "".join(parts)
+
+
+def _dash_usage_charts(usage, days):
+    if not usage:
+        return '<div class="empty">暂无用量数据（本机统计将在这里按天展示）。</div>'
+    by = {}
+    for d in usage.get("by_day") or []:
+        if isinstance(d, dict) and d.get("date"):
+            by[d["date"]] = d
+    dates = _dash_dates(days)
+    cred = []
+    tok = []
+    for dt in dates:
+        item = by.get(dt.strftime("%Y-%m-%d")) or {}
+        cred.append(item.get("credits_used") or 0)
+        tok.append(item.get("tokens_total") or 0)
+    totals = usage.get("totals") or {}
+    blocks = []
+    for title, vals, kind, total in (
+        ("积分消耗", cred, "credits", _compact(sum(float(x or 0) for x in cred), 2)),
+        ("Token 用量", tok, "tokens", _compact(sum(float(x or 0) for x in tok), 2)),
+    ):
+        blocks.append(
+            '<div class="chart-box"><h3><span>%s</span><span>%s</span></h3>%s</div>'
+            % (title, total, _dash_chart_svg(dates, vals, kind))
+        )
+    return '<div class="charts">%s</div>' % "".join(blocks)
+
+
+def _dash_packages_html(credits):
+    items = (credits or {}).get("packages") or []
+    if not items:
+        return '<div class="empty">暂无有剩余额度的积分批次。每日签到或活动领取后会显示在这里，并标出到期时间。</div>'
+    rows = []
+    for p in items[:6]:
+        try:
+            remain = float(p.get("remain") or 0)
+            size = float(p.get("size") or 0)
+        except (TypeError, ValueError):
+            continue
+        pct = max(0, min(100, (remain / size * 100.0) if size > 0 else 0))
+        exp = _short_date(p.get("expire_at") or p.get("expired_at"))
+        rows.append(
+            '<div class="pkg-row">'
+            '<div class="p-top"><span class="pkg-name">%s</span><span class="pkg-exp">%s</span></div>'
+            '<div class="bar"><i style="width:%.1f%%"></i></div>'
+            '<div class="pkg-num">剩余 %s / %s 积分%s</div>'
+            "</div>"
+            % (
+                html_lib.escape(str(p.get("name") or "积分批次")),
+                (html_lib.escape(exp) + " 到期") if exp else "",
+                pct,
+                _fmt_credit(remain),
+                _fmt_credit(size),
+                (" · " + "免费" if p.get("source") == "free" else " · 付费") if p.get("source") else "",
+            )
+        )
+    return '<div class="pkg">%s</div>' % "".join(rows)
+
+
+def _dash_accounts_html(accounts, pool=None):
+    if not accounts:
+        return (
+            '<div class="empty">还没有绑定账号。绑定后即可一句话切换账号、迁移对话与积分接力：</div>'
+            '<div class="steps">'
+            '<div class="st"><span class="n">1</span><span>登录要保存的账号，在对话中说「把这个账号绑定为主号」</span></div>'
+            '<div class="st"><span class="n">2</span><span>登录另一个账号，再说「把这个账号绑定为小号」</span></div>'
+            '<div class="st"><span class="n">3</span><span>之后说「切换到小号」「把对话迁移到小号」或「接力到下一个账号」</span></div>'
+            "</div>"
+        )
+    pool_map = {}
+    if isinstance(pool, dict):
+        for p in pool.get("accounts") or []:
+            if isinstance(p, dict) and p.get("name"):
+                pool_map[p["name"]] = p
+    rows = []
+    for a in accounts:
+        name = html_lib.escape(str(a.get("name") or ""))
+        nick = html_lib.escape(str(a.get("nickname") or ""))
+        initial = html_lib.escape((str(a.get("nickname") or a.get("name") or "W"))[:1].upper())
+        p = pool_map.get(a.get("name")) or {}
+        badge = ""
+        if a.get("active"):
+            badge = '<span class="badge">当前登录</span>'
+        elif p.get("next"):
+            badge = '<span class="badge">接力下一站</span>'
+        elif p.get("rank"):
+            badge = '<span class="badge">接力 #%d</span>' % int(p["rank"])
+        if p.get("ok") and p.get("total") is not None:
+            meta_bits = []
+            if nick:
+                meta_bits.append("昵称 " + nick)
+            meta_bits.append("余额 " + _fmt_credit(p.get("total")) + " 积分")
+            if p.get("earliest_expiry"):
+                meta_bits.append("最早 " + _short_date(p.get("earliest_expiry")) + " 到期")
+            meta = " · ".join(meta_bits)
+        elif p.get("error"):
+            meta = "积分读取失败"
+        else:
+            meta = (("昵称 " + nick + " · ") if nick else "") + "uid " + html_lib.escape(str(a.get("uid") or "")[:8]) + "…"
+        last = ""
+        if a.get("last_checkin_at"):
+            res = html_lib.escape(str(a.get("last_checkin_result") or ""))
+            last = str(a.get("last_checkin_at"))[5:16].replace("T", " ") + ((" · " + res) if res else "")
+        rows.append(
+            '<div class="row"><span class="av">%s</span>'
+            '<div class="rt"><div class="t">%s%s</div><div class="m">%s</div></div>'
+            '<div class="r">%s</div></div>'
+            % (initial, name, badge, html_lib.escape(meta), html_lib.escape(last))
+        )
+    if isinstance(pool, dict) and pool.get("recommended_next"):
+        note = '<div class="hint">接力顺序按临期优先：先消耗最早到期的积分。余额低于阈值时，在对话中说「接力到下一个账号」，即可把当前对话与记忆、连接器交接过去并切换，任务不中断。</div>'
+    else:
+        note = '<div class="hint">绑定至少两个账号后，可按「临期优先」自动排出接力顺序；积分不足时一句话交接到下一个账号（WorkBuddy 会重启）。</div>'
+    return '<div class="rows">%s</div>%s' % ("".join(rows), note)
+
+
+def _dash_sessions_html(sessions):
+    if not sessions:
+        return '<div class="empty">当前账号暂无本地对话记录。</div>'
+    rows = []
+    for s in sessions:
+        title = html_lib.escape(str(s.get("title") or "(无标题)"))
+        space = s.get("space") or ""
+        tag = '<span class="space-tag">%s</span>' % html_lib.escape(str(space)) if space else ""
+        upd = str(s.get("updated") or "")
+        upd_short = upd[5:16] if len(upd) >= 16 else upd
+        rows.append(
+            '<div class="row"><div class="rt"><div class="t">%s%s</div></div>'
+            '<div class="r">%s</div></div>'
+            % (title, tag, html_lib.escape(upd_short))
+        )
+    note = '<div class="hint">迁移：在对话中说「把对话迁移到小号」，可选全部或只选其中几条；迁移前自动备份，可随时回滚。</div>'
+    return '<div class="rows">%s</div>%s' % ("".join(rows), note)
+
+
+def collect_dashboard(days=7, with_pool=True, with_status=True):
+    days = max(1, min(int(days or 7), 30))
+    data = {
+        "generated_at": datetime.now().strftime("%Y-%m-%d %H:%M"),
+        "days": days,
+        "errors": [],
+        "account": None,
+        "credits": None,
+        "checkin": None,
+        "usage": None,
+        "accounts": [],
+        "pool": None,
+        "sessions": [],
+        "autostart": None,
+    }
+    ctx = None
+    uid = None
+    try:
+        ctx = resolve_account(None)
+        uid = ctx["uid"]
+        data["account"] = account_brief(ctx)
+    except ToolError as e:
+        data["errors"].append(e.message)
+    if ctx is not None and with_status:
+        try:
+            payload = fetch_status_payload(ctx, with_usage=True, days=days)
+            data["credits"] = payload.get("credits")
+            data["checkin"] = payload.get("checkin")
+            data["usage"] = payload.get("usage")
+        except ToolError as e:
+            data["errors"].append(e.message)
+            try:
+                data["usage"] = compute_usage(uid, days)
+            except ToolError:
+                pass
+        try:
+            data["sessions"] = _list_sessions(uid, 8)
+        except ToolError as e:
+            data["errors"].append(e.message)
+    try:
+        reg = load_registry()
+        for entry in reg.get("accounts", []):
+            data["accounts"].append({
+                "name": entry.get("name"),
+                "uid": entry.get("uid"),
+                "nickname": entry.get("nickname"),
+                "active": entry.get("uid") == uid,
+                "last_checkin_at": entry.get("last_checkin_at"),
+                "last_checkin_result": entry.get("last_checkin_result"),
+            })
+    except Exception:  # noqa: BLE001
+        pass
+    if with_pool and data["accounts"]:
+        try:
+            data["pool"] = _pool_public(_compute_pool(float(load_config().get("relay_threshold") or 0)))
+        except Exception:  # noqa: BLE001
+            data["pool"] = None
+    try:
+        data["autostart"] = _autostart_state()
+    except Exception:  # noqa: BLE001
+        data["autostart"] = {"installed": False, "backend": "none", "daemon_running": False}
+    return data
+
+
+DASHBOARD_TEMPLATE = Template(
+    r"""<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WorkBuddy 工具箱</title>
+<style>
+:root{color-scheme:light dark;--bg:#f7f7f7;--surface:#ffffff;--surface-2:#f7f7f7;--surface-3:#f2f2f2;
+--text:#000000;--text-2:rgba(0,0,0,.68);--text-3:rgba(0,0,0,.42);--border:rgba(0,0,0,.08);--border-2:#f2f2f2;
+--brand:#00c29a;--brand-deep:#087866;--brand-soft:rgba(0,194,154,.12);--bar-zero:#ebebeb;
+--danger:#e5484d;--danger-soft:rgba(229,72,77,.1);
+--shadow:0 1px 2px rgba(0,0,0,.04),0 6px 18px rgba(0,0,0,.03);--radius:16px}
+[data-theme=dark]{--bg:#1a1a1a;--surface:#242424;--surface-2:#2c2c2c;--surface-3:#333333;
+--text:#ffffff;--text-2:rgba(255,255,255,.68);--text-3:rgba(255,255,255,.42);--border:rgba(255,255,255,.12);--border-2:rgba(255,255,255,.07);
+--brand:#4cf0ce;--brand-deep:#4cf0ce;--brand-soft:rgba(76,240,206,.14);--bar-zero:#333333;--shadow:none}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0}
+body{background:var(--bg);color:var(--text);font-family:"PingFang SC","Microsoft YaHei","Segoe UI",-apple-system,BlinkMacSystemFont,"Helvetica Neue",Arial,sans-serif;font-size:14px;line-height:1.55;-webkit-font-smoothing:antialiased;font-variant-numeric:tabular-nums}
+.page{max-width:1040px;margin:0 auto;padding:28px 24px 40px}
+.topbar{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:22px}
+.brand{display:flex;align-items:center;gap:12px;min-width:0}
+.logo{width:44px;height:44px;border-radius:12px;flex:none;overflow:hidden}
+h1{font-size:20px;font-weight:600;margin:0;letter-spacing:.2px;line-height:1.3}
+.brand p{margin:2px 0 0;font-size:12.5px;color:var(--text-2)}
+.top-right{display:flex;align-items:center;gap:10px}
+.userchip{display:flex;align-items:center;gap:10px;background:var(--surface);border:1px solid var(--border);border-radius:999px;padding:5px 14px 5px 5px;box-shadow:var(--shadow);max-width:100%}
+.avatar{width:32px;height:32px;border-radius:50%;background:var(--brand-soft);color:var(--brand-deep);display:grid;place-items:center;font-weight:600;font-size:13px;flex:none}
+.u-name{font-size:13px;font-weight:600;line-height:1.25;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:160px}
+.u-meta{font-size:11px;color:var(--text-3);line-height:1.25;white-space:nowrap}
+.iconbtn{width:36px;height:36px;border-radius:10px;border:1px solid var(--border);background:var(--surface);color:var(--text-2);display:grid;place-items:center;cursor:pointer;flex:none;padding:0}
+.iconbtn:hover{background:var(--surface-2)}
+.alert{display:flex;gap:8px;align-items:flex-start;background:var(--danger-soft);border:1px solid rgba(229,72,77,.25);border-radius:12px;padding:10px 14px;font-size:12.5px;margin-bottom:14px;line-height:1.6}
+.alert b{flex:none}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-bottom:14px}
+.card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);box-shadow:var(--shadow);padding:18px 20px;min-width:0}
+.stat .s-head{display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--text-2);margin-bottom:10px}
+.stat .ic{width:26px;height:26px;border-radius:8px;background:var(--brand-soft);color:var(--brand-deep);display:grid;place-items:center;flex:none}
+.stat .s-val{font-size:28px;font-weight:600;letter-spacing:-.3px;line-height:1.15}
+.stat .s-val small{font-size:13px;font-weight:500;color:var(--text-2);margin-left:4px;letter-spacing:0}
+.stat .s-meta{margin-top:8px;font-size:12px;color:var(--text-3);line-height:1.55}
+.grid-2{display:grid;grid-template-columns:1.15fr .85fr;gap:14px;margin-bottom:14px}
+.grid-2b{display:grid;grid-template-columns:1fr 1fr;gap:14px;margin-bottom:14px}
+.card-h{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:14px}
+.card-h h2{font-size:14.5px;font-weight:600;margin:0}
+.pill{font-size:11.5px;color:var(--text-2);background:var(--surface-2);border-radius:999px;padding:3px 10px;white-space:nowrap}
+.pill.brand{color:var(--brand-deep);background:var(--brand-soft)}
+.charts{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.chart-box h3{font-size:12px;color:var(--text-2);font-weight:500;margin:0 0 6px;display:flex;justify-content:space-between;gap:8px}
+.chart-box h3 span:last-child{color:var(--text);font-weight:600}
+.chart{width:100%;height:auto;display:block}
+.c-val{font-size:11px;fill:var(--text-2)}
+.c-x{font-size:11px;fill:var(--text-3)}
+.pkg{display:flex;flex-direction:column;gap:14px}
+.p-top{display:flex;justify-content:space-between;gap:10px;font-size:12.5px;margin-bottom:6px}
+.pkg-name{font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pkg-exp{color:var(--text-3);white-space:nowrap;font-size:11.5px}
+.bar{height:6px;border-radius:99px;background:var(--surface-3);overflow:hidden}
+.bar i{display:block;height:100%;border-radius:99px;background:var(--brand)}
+.pkg-num{font-size:11.5px;color:var(--text-3);margin-top:5px}
+.rows{display:flex;flex-direction:column}
+.row{display:flex;align-items:center;gap:12px;padding:10px 2px;border-top:1px solid var(--border-2)}
+.row:first-child{border-top:none;padding-top:2px}
+.row .av{width:30px;height:30px;border-radius:50%;background:var(--brand-soft);color:var(--brand-deep);font-weight:600;font-size:12px;display:grid;place-items:center;flex:none}
+.row .rt{flex:1;min-width:0}
+.row .t{font-size:13px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.row .m{font-size:11.5px;color:var(--text-3);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.row .r{font-size:11.5px;color:var(--text-3);white-space:nowrap;text-align:right;flex:none}
+.badge{display:inline-block;font-size:11px;font-weight:500;padding:1px 7px;border-radius:6px;background:var(--brand-soft);color:var(--brand-deep);margin-left:6px;vertical-align:1px}
+.space-tag{font-size:11px;color:var(--text-2);background:var(--surface-2);padding:1px 7px;border-radius:6px;margin-left:6px;vertical-align:1px}
+.empty{font-size:12.5px;color:var(--text-3);line-height:1.75;padding:6px 0 2px}
+.steps{margin-top:12px;display:flex;flex-direction:column;gap:10px}
+.steps .st{display:flex;gap:9px;align-items:flex-start;color:var(--text-2);font-size:12.5px;line-height:1.6}
+.steps .n{width:18px;height:18px;border-radius:50%;background:var(--brand-soft);color:var(--brand-deep);font-size:11px;font-weight:600;display:grid;place-items:center;flex:none;margin-top:1px}
+.hint{font-size:11.5px;color:var(--text-3);margin-top:10px;line-height:1.65}
+.cmds{display:flex;flex-wrap:wrap;gap:8px}
+.cmd{display:inline-flex;align-items:center;gap:6px;font-size:12px;color:var(--text-2);background:var(--surface-2);border-radius:999px;padding:6px 12px}
+.cmd b{font-weight:600;color:var(--text)}
+.cmd i{font-style:normal;color:var(--text-3)}
+.foot{margin-top:18px;font-size:11px;color:var(--text-3);text-align:center;line-height:1.9}
+@media(max-width:900px){.stats{grid-template-columns:repeat(2,1fr)}.grid-2,.grid-2b{grid-template-columns:1fr}}
+@media(max-width:560px){.stats{grid-template-columns:1fr}.charts{grid-template-columns:1fr}.page{padding:18px 14px 32px}.s-val{font-size:25px}}
+</style>
+</head>
+<body>
+<div class="page">
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo">
+        <svg viewBox="0 0 128 128" width="44" height="44" xmlns="http://www.w3.org/2000/svg">
+          <defs><linearGradient id="wbtBg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#22cba8"/><stop offset="1" stop-color="#087866"/></linearGradient></defs>
+          <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#wbtBg)"/>
+          <circle cx="64" cy="58" r="30" fill="none" stroke="#ffffff" stroke-width="8" opacity=".95"/>
+          <path d="M50 58 l10 10 l20 -22" fill="none" stroke="#ffffff" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M40 98 h34" stroke="#ffffff" stroke-width="8" stroke-linecap="round" opacity=".55"/>
+        </svg>
+      </div>
+      <div>
+        <h1>WorkBuddy 工具箱</h1>
+        <p>签到 · 账号切换 · 用量与积分 · 对话迁移</p>
+      </div>
+    </div>
+    <div class="top-right">
+      <div class="userchip">
+        <span class="avatar">$acc_initial</span>
+        <div><div class="u-name">$acc_name</div><div class="u-meta">$acc_meta</div></div>
+      </div>
+      <button class="iconbtn" id="themeToggle" title="切换深浅色" aria-label="切换深浅色">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5v17" /><path d="M12 12h8.5a8.5 8.5 0 0 1-8.5 8.5z" fill="currentColor" stroke="none" opacity=".55"/></svg>
+      </button>
+    </div>
+  </header>
+
+  $alerts_html
+
+  <section class="stats">
+    <div class="card stat">
+      <div class="s-head"><span class="ic"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5v9"/><path d="M9.2 10.2h5.6M9.2 13.8h5.6"/></svg></span>积分余额</div>
+      <div class="s-val">$credit_total</div>
+      <div class="s-meta">$credit_meta</div>
+    </div>
+    <div class="card stat">
+      <div class="s-head"><span class="ic"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M8 12.2l2.7 2.7 5.3-5.6"/></svg></span>今日签到</div>
+      <div class="s-val">$checkin_value</div>
+      <div class="s-meta">$checkin_meta</div>
+    </div>
+    <div class="card stat">
+      <div class="s-head"><span class="ic"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19V5"/><path d="M5 19h14"/><path d="M8.5 15.5l3.2-4 2.6 2.2 4-5"/></svg></span>近 $days 天用量</div>
+      <div class="s-val">$usage_value</div>
+      <div class="s-meta">$usage_meta</div>
+    </div>
+    <div class="card stat">
+      <div class="s-head"><span class="ic"><svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg></span>开机自启</div>
+      <div class="s-val">$auto_value</div>
+      <div class="s-meta">$auto_meta</div>
+    </div>
+  </section>
+
+  <section class="grid-2">
+    <div class="card">
+      <div class="card-h"><h2>近 $days 天用量</h2><span class="pill">本机会话统计</span></div>
+      $usage_charts
+    </div>
+    <div class="card">
+      <div class="card-h"><h2>积分批次</h2><span class="pill">$packages_pill</span></div>
+      $packages_html
+    </div>
+  </section>
+
+  <section class="grid-2b">
+    <div class="card">
+      <div class="card-h"><h2>绑定账号</h2><span class="pill">$accounts_pill</span></div>
+      $accounts_html
+    </div>
+    <div class="card">
+      <div class="card-h"><h2>最近对话</h2><span class="pill">$sessions_pill</span></div>
+      $sessions_html
+    </div>
+  </section>
+
+  <section class="card">
+    <div class="card-h"><h2>快捷指令</h2><span class="pill">在 WorkBuddy 对话中直接说</span></div>
+    <div class="cmds">
+      <span class="cmd"><b>每日签到</b><i>· 帮我签到</i></span>
+      <span class="cmd"><b>查看面板</b><i>· 打开工具箱面板</i></span>
+      <span class="cmd"><b>查看用量</b><i>· 看看我的积分和用量</i></span>
+      <span class="cmd"><b>账号切换</b><i>· 切换到小号</i></span>
+      <span class="cmd"><b>积分接力</b><i>· 接力到下一个账号</i></span>
+      <span class="cmd"><b>完整迁移</b><i>· 把主号数据迁移到小号</i></span>
+      <span class="cmd"><b>对话迁移</b><i>· 把对话迁移到小号</i></span>
+      <span class="cmd"><b>开机自启</b><i>· 查看开机自启状态</i></span>
+    </div>
+  </section>
+
+  <footer class="foot">
+    数据在本机生成，凭据与 Token 不会写入本页面 · WorkBuddy 工具箱 v$version · 生成于 $generated_at<br>
+    非官方工具，签到与积分接口依赖客户端，升级后可能失效
+  </footer>
+</div>
+<script>
+(function(){
+  var root=document.documentElement,key='wbt-theme';
+  var saved=null;try{saved=localStorage.getItem(key);}catch(e){}
+  var mq=window.matchMedia('(prefers-color-scheme: dark)');
+  function apply(t){root.setAttribute('data-theme',t);}
+  apply(saved||(mq.matches?'dark':'light'));
+  var btn=document.getElementById('themeToggle');
+  if(btn){btn.addEventListener('click',function(){
+    var cur=root.getAttribute('data-theme')==='dark'?'light':'dark';
+    apply(cur);try{localStorage.setItem(key,cur);}catch(e){}
+  });}
+})();
+</script>
+</body>
+</html>
+"""
+)
+
+
+def render_dashboard_html(data):
+    days = data.get("days") or 7
+    acc = data.get("account") or {}
+    credits = data.get("credits") or {}
+    checkin = data.get("checkin") or {}
+    usage = data.get("usage") or {}
+    auto = data.get("autostart") or {}
+
+    nick = acc.get("nickname") or acc.get("name") or "未登录"
+    acc_initial = html_lib.escape(str(nick)[:1].upper() if nick else "W")
+    acc_name = html_lib.escape(str(nick))
+    acc_meta_bits = []
+    if credits.get("subscription"):
+        acc_meta_bits.append(str(credits["subscription"]))
+    if acc.get("uid"):
+        acc_meta_bits.append("uid " + str(acc["uid"])[:8] + "…")
+    acc_meta = html_lib.escape(" · ".join(acc_meta_bits) or "未获取到登录账号")
+
+    # 积分
+    if credits:
+        credit_total = "%s<small>积分</small>" % html_lib.escape(_fmt_credit(credits.get("total")))
+        exp = credits.get("expiring_soon") or {}
+        sub = credits.get("subscription") or "体验版"
+        if exp and exp.get("expire_at"):
+            credit_meta = html_lib.escape("%s · 最近批次 %s 到期" % (sub, _short_date(exp.get("expire_at"))))
+        else:
+            credit_meta = html_lib.escape("%s · 暂无到期批次" % sub)
+    else:
+        credit_total = "—"
+        credit_meta = "未获取到积分数据"
+
+    # 签到
+    if checkin:
+        checked = bool(checkin.get("today_checked_in"))
+        daily = checkin.get("daily_credit")
+        today = checkin.get("today_credit")
+        if checked:
+            small = " +%s" % html_lib.escape(_fmt_credit(today if today is not None else daily)) if (today or daily) else ""
+            checkin_value = "已签到<small>%s</small>" % small.strip()
+        else:
+            checkin_value = "未签到"
+        bits = []
+        if checkin.get("streak_days") is not None:
+            bits.append("连续 %s 天" % checkin.get("streak_days"))
+        if checkin.get("total_credits") is not None:
+            bits.append("累计 %s 积分" % _fmt_credit(checkin.get("total_credits")))
+        if not checked and daily:
+            bits.append("今日可领 %s 积分" % _fmt_credit(daily))
+        checkin_meta = " · ".join(bits) or "—"
+    else:
+        checkin_value = "—"
+        checkin_meta = "未获取到签到状态"
+
+    # 用量
+    totals = usage.get("totals") or {}
+    if usage:
+        usage_value = "%s<small>积分消耗</small>" % html_lib.escape(_compact(totals.get("credits_used"), 2))
+        usage_meta = "Tokens %s · %s 次模型调用" % (_compact(totals.get("tokens_total"), 2), totals.get("model_records") or 0)
+    else:
+        usage_value = "—"
+        usage_meta = "暂无本机用量数据"
+
+    # 自启
+    if auto.get("installed"):
+        auto_value = "已开启"
+        if auto.get("backend") == "task":
+            auto_meta = "Windows 计划任务 · 登录后与每日 00:05"
+        elif auto.get("daemon_running"):
+            auto_meta = "登录自动启动 · 守护进程运行中"
+        else:
+            auto_meta = "登录 Windows 后自动启动"
+    else:
+        auto_value = "未开启"
+        auto_meta = "在对话中说「安装开机自启签到」"
+
+    # 提示条
+    alerts = []
+    for err in data.get("errors") or []:
+        alerts.append(html_lib.escape(str(err)))
+    alerts_html = '<div class="alert"><b>提示</b><span>%s</span></div>' % "<br>".join(alerts) if alerts else ""
+
+    packages = credits.get("packages") or [] if credits else []
+    packages_pill = "共 %d 个" % len(packages) if packages else "暂无"
+    accounts = data.get("accounts") or []
+    pool = data.get("pool") if isinstance(data.get("pool"), dict) else None
+    if pool and pool.get("recommended_next"):
+        accounts_pill = "接力下一站：" + str(pool["recommended_next"])
+    else:
+        accounts_pill = ("共 %d 个" % len(accounts)) if accounts else "未绑定"
+    sessions = data.get("sessions") or []
+    sessions_pill = "最近 %d 条" % len(sessions) if sessions else "暂无"
+
+    values = {
+        "acc_initial": acc_initial,
+        "acc_name": acc_name,
+        "acc_meta": acc_meta,
+        "alerts_html": alerts_html,
+        "days": str(days),
+        "credit_total": credit_total,
+        "credit_meta": credit_meta,
+        "checkin_value": checkin_value,
+        "checkin_meta": html_lib.escape(checkin_meta),
+        "usage_value": usage_value,
+        "usage_meta": html_lib.escape(usage_meta),
+        "auto_value": auto_value,
+        "auto_meta": html_lib.escape(auto_meta),
+        "usage_charts": _dash_usage_charts(usage, days),
+        "packages_pill": html_lib.escape(packages_pill),
+        "packages_html": _dash_packages_html(credits),
+        "accounts_pill": html_lib.escape(accounts_pill),
+        "accounts_html": _dash_accounts_html(accounts, pool),
+        "sessions_pill": html_lib.escape(sessions_pill),
+        "sessions_html": _dash_sessions_html(sessions),
+        "version": VERSION,
+        "generated_at": html_lib.escape(str(data.get("generated_at") or "")),
+    }
+    return DASHBOARD_TEMPLATE.safe_substitute(values)
+
+
+def cmd_dashboard(args):
+    data = collect_dashboard(args.days)
+    html_text = render_dashboard_html(data)
+    out_path = os.path.join(data_dir(), "dashboard.html")
+    ensure_dir(data_dir())
+    fd, tmp = tempfile.mkstemp(dir=data_dir(), prefix=".dash-", suffix=".html")
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            f.write(html_text)
+        os.replace(tmp, out_path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+    acc = data.get("account") or {}
+    return emit({
+        "ok": True,
+        "path": out_path,
+        "report": "工具箱面板已生成：%s（WorkBuddy 风格，明暗主题自适应，只读快照）。下一步用文件预览打开它即可展示给用户。" % out_path,
+        "account": {"name": acc.get("name"), "nickname": acc.get("nickname"), "uid": acc.get("uid")},
+        "generated_at": data.get("generated_at"),
+        "errors": data.get("errors") or [],
+    })
+
+
+# ---------------------------------------------------------------------------
+# 账号管理
+# ---------------------------------------------------------------------------
+def cmd_accounts_list(args):
+    reg = load_registry()
+    cur_uid = current_uid()
+    items = []
+    active_name = None
+    for entry in reg["accounts"]:
+        item = {
+            "name": entry.get("name"),
+            "uid": entry.get("uid"),
+            "nickname": entry.get("nickname"),
+            "bound_at": entry.get("bound_at"),
+            "note": entry.get("note") or "",
+            "snapshot": os.path.isfile(snapshot_path(entry["uid"])),
+            "active": entry.get("uid") == cur_uid,
+            "last_checkin_at": entry.get("last_checkin_at"),
+            "last_checkin_result": entry.get("last_checkin_result"),
+            "last_checkin_report": entry.get("last_checkin_report"),
+            # 账号卡状态：上次已知状态 + 上次成功读数；凭据不在这里出现
+            "state": entry.get("state") or ACCOUNT_STATE_UNCHECKED,
+            "needs_relogin": bool(entry.get("needs_relogin")),
+            "auth_error": entry.get("auth_error"),
+            "checked_at": entry.get("checked_at"),
+            "last_ok_at": entry.get("last_ok_at"),
+            "last_credits": entry.get("last_credits"),
+        }
+        if item["active"]:
+            active_name = item["name"]
+        items.append(item)
+    current = None
+    if cur_uid:
+        current = {"uid": cur_uid, "nickname": None}
+        try:
+            current["nickname"] = decrypt_nickname(resolve_account(None))
+        except ToolError:
+            pass
+    return emit({"ok": True, "current": current, "active": active_name, "accounts": items})
+
+
+def _account_state_report(name, state, error, last_credits):
+    if state == ACCOUNT_STATE_OK:
+        return "已重新读取账号「%s」" % name
+    if state == ACCOUNT_STATE_UNAUTHORIZED:
+        return "账号「%s」已确认未授权：%s。可点「重新登录此账号」重新授权" % (name, error or "登录已失效")
+    tail = ""
+    if isinstance(last_credits, dict) and last_credits.get("total") is not None:
+        tail = "（上次成功读到 %s 分）" % _fmt_credit(last_credits.get("total"))
+    return "账号「%s」读取失败：%s%s" % (name, error or "网络或接口异常", tail)
+
+
+def cmd_accounts_probe(args):
+    """单账号重试：只重新检查一个绑定账号（或当前登录），不切换、不碰其他账号。"""
+    reg = load_registry()
+    name = getattr(args, "name", None)
+    entry = find_entry(reg, name) if name not in (None, "", "current", "client") else None
+    if name not in (None, "", "current", "client") and not entry:
+        raise ToolError("ACCOUNT_NOT_FOUND", "未找到账号「%s」，请先绑定该账号" % name)
+    target_uid = entry["uid"] if entry else current_uid()
+    if not target_uid:
+        raise ToolError("NO_AUTH", "未找到当前登录账号")
+    rec = (entry or get_account_record(target_uid) or {})
+    try:
+        ctx = resolve_account(entry["name"] if entry else None)
+    except ToolError as e:
+        state = ACCOUNT_STATE_UNAUTHORIZED if e.code in ("SNAPSHOT_MISSING", "SNAPSHOT_INVALID") else ACCOUNT_STATE_FAILED
+        if entry:
+            mark_account_auth(entry["uid"], state, error=e.message)
+        msg = _account_state_report(entry["name"] if entry else "当前登录", state, e.message, rec.get("last_credits"))
+        return emit({
+            "ok": True, "result": "PROBED", "state": state, "error_code": e.code,
+            "report": msg,
+            "account": {"name": entry["name"] if entry else None, "uid": target_uid, "state": state,
+                        "needs_relogin": state == ACCOUNT_STATE_UNAUTHORIZED, "error": e.message,
+                        "last_credits": rec.get("last_credits"), "last_ok_at": rec.get("last_ok_at"),
+                        "checked_at": now_iso()},
+        })
+    cur_uid = current_uid()
+    disp = (entry["name"] if entry else (decrypt_nickname(ctx) or "当前登录"))
+    item = _account_full(ctx, disp, ctx["uid"] == cur_uid, bool(entry))
+    if entry:
+        snap_ok = None
+        if item.get("state") == ACCOUNT_STATE_OK and isinstance(item.get("credits"), dict):
+            c = item["credits"]
+            pkgs = c.get("packages") or []
+            first = pkgs[0] if pkgs else {}
+            snap_ok = {
+                "total": c.get("total"), "subscription": c.get("subscription") or "",
+                "earliest_expiry": first.get("expire_at") or "", "earliest_remain": first.get("remain"),
+            }
+        mark_account_auth(entry["uid"], item.get("state") or ACCOUNT_STATE_FAILED,
+                          error=item.get("error"), ok_snapshot=snap_ok)
+        rec = get_account_record(entry["uid"]) or rec
+    state = item.get("state") or ACCOUNT_STATE_FAILED
+    msg = _account_state_report(disp, state, item.get("error"), rec.get("last_credits"))
+    account = {
+        "name": disp, "uid": ctx["uid"], "nickname": item.get("nickname"),
+        "state": state, "ok": state == ACCOUNT_STATE_OK, "error": item.get("error"),
+        "error_code": item.get("error_code"), "needs_relogin": state == ACCOUNT_STATE_UNAUTHORIZED,
+        "checked_at": item.get("checked_at"), "last_ok_at": rec.get("last_ok_at"),
+        "last_credits": rec.get("last_credits"), "credits": item.get("credits"),
+    }
+    return emit({"ok": True, "result": "PROBED", "state": state, "report": msg, "account": account})
+
+
+# ---------------------------------------------------------------------------
+# OAuth 重新登录（参考 zhujinrun/workbuddy-switch，MIT，从 Rust 重写为标准库实现）
+#
+# 流程：start 向 WorkBuddy 官方申请 state（记录发起档位：端点 / platform / state / 过期时间），
+# 用户在浏览器完成授权 → poll 用「发起时的版本」轮询换 token → 拉账号资料 → 核对档位与 UID
+# → 令牌重新封装成 $wbEncrypted 信封写入快照 → 才算入库。
+# 登录请求是一份可恢复的状态（data_dir/oauth-logins.json），每个请求有独立 loginId；
+# 浏览器授权只是发起方，本地轮询拿到结果并核对账号后才算登录成功。
+# ---------------------------------------------------------------------------
+OAUTH_TIMEOUT_SECONDS = 600
+OAUTH_LOGIN_KEEP = 12
+OAUTH_LOCK = threading.Lock()
+OAUTH_SPECS = {
+    "cn": {"endpoint": "https://www.codebuddy.cn", "prefix": "/v2/plugin", "platform": "workbuddy",
+           "label": "国内版", "default_domain": ""},
+    "ai": {"endpoint": "https://www.workbuddy.ai", "prefix": "/v2/plugin", "platform": "workbuddy-ai",
+           "label": "国际版", "default_domain": "www.workbuddy.ai"},
+}
+
+
+def oauth_logins_path():
+    return os.path.join(data_dir(), "oauth-logins.json")
+
+
+def _oauth_load():
+    obj = read_json(oauth_logins_path(), None)
+    if not isinstance(obj, dict) or not isinstance(obj.get("logins"), dict):
+        return {"version": 1, "logins": {}}
+    return obj
+
+
+def _oauth_save(obj):
+    logins = obj.get("logins") if isinstance(obj, dict) else None
+    if isinstance(logins, dict) and len(logins) > OAUTH_LOGIN_KEEP:
+        order = sorted(logins.items(), key=lambda kv: str(kv[1].get("created_at") or ""), reverse=True)
+        obj["logins"] = dict(order[:OAUTH_LOGIN_KEEP])
+    path = oauth_logins_path()
+    write_json_atomic(path, obj)
+    try:
+        os.chmod(path, 0o600)
+    except OSError:
+        pass
+
+
+def _oauth_variant(variant=None, domain="", endpoint="", raw_obj=None):
+    v = str(variant or "").strip().lower()
+    if v in ("ai", "intl", "global", "workbuddy-ai"):
+        return "ai"
+    if v in ("cn", "workbuddy", "china"):
+        return "cn"
+    dom = str(domain or "").strip().lower()
+    ep = str(endpoint or "").strip().lower()
+    if raw_obj and isinstance(raw_obj, dict):
+        auth = raw_obj.get("auth") if isinstance(raw_obj.get("auth"), dict) else {}
+        dom = dom or str(auth.get("domain") or "").strip().lower()
+        ep = ep or str(auth.get("endpoint") or "").strip().lower()
+    if dom.endswith(".workbuddy.ai") or "workbuddy.ai" in dom or "workbuddy.ai" in ep:
+        return "ai"
+    return "cn"
+
+
+def _oauth_domain_matches(variant, domain):
+    """档位一致性校验：国际版期望 .workbuddy.ai 后缀，国内版期望非该后缀；空域名视为相符。"""
+    d = str(domain or "").strip().lower()
+    if not d:
+        return True
+    is_ai = d.endswith(".workbuddy.ai") or d == "workbuddy.ai"
+    return is_ai if variant == "ai" else (not is_ai)
+
+
+def _oauth_http(url, method="GET", payload=None, headers=None, timeout=20):
+    h = {"Accept": "application/json", "Content-Type": "application/json", "User-Agent": "WorkBuddy"}
+    if headers:
+        h.update(headers)
+    return http_json(url, h, payload if method == "POST" else None, method=method, timeout=timeout)
+
+
+def oauth_state_url(spec):
+    return "%s%s/auth/state?platform=%s" % (spec["endpoint"], spec["prefix"], spec["platform"])
+
+
+def oauth_token_url(spec, state):
+    return "%s%s/auth/token?state=%s" % (spec["endpoint"], spec["prefix"], state)
+
+
+def oauth_account_url(spec, state):
+    return "%s%s/login/account?state=%s" % (spec["endpoint"], spec["prefix"], state)
+
+
+def _oauth_public(rec):
+    """给前台/CLI 看的登录请求状态（不含 state 等内部细节）。"""
+    if not isinstance(rec, dict):
+        return None
+    out = {
+        "loginId": rec.get("loginId"),
+        "variant": rec.get("variant"),
+        "variant_label": (OAUTH_SPECS.get(rec.get("variant")) or {}).get("label"),
+        "completed": bool(rec.get("done")),
+        "cancelled": bool(rec.get("cancelled")),
+        "ok": rec.get("ok"),
+        "error": rec.get("error"),
+        "verificationUri": rec.get("verificationUri"),
+        "expires_at": rec.get("expires_at"),
+        "expires_in": rec.get("expires_in"),
+        "created_at": rec.get("created_at"),
+        "account": rec.get("result") if rec.get("ok") else None,
+    }
+    return out
+
+
+def _oauth_fail(login_id, error, code="LOGIN_FAILED"):
+    with OAUTH_LOCK:
+        obj = _oauth_load()
+        rec = obj["logins"].get(login_id)
+        if rec:
+            rec["done"] = True
+            rec["ok"] = False
+            rec["error"] = error
+            rec["error_code"] = code
+            rec["updated_at"] = now_iso()
+            _oauth_save(obj)
+    return _oauth_public(rec) if rec else {"loginId": login_id, "completed": True, "ok": False, "error": error}
+
+
+def _oauth_snapshot_bytes(tokens, profile, variant, base_raw=None, encrypt_fn=None):
+    """用 OAuth 结果构造与客户端同格式的登录态快照字节。
+
+    - 保留已有快照的顶层结构（accounts / allAccounts 等），只替换 auth 与 account 基础信息；
+    - accessToken / refreshToken 一律封装成客户端可识别的 $wbEncrypted 信封，不落明文；
+    - 返回 (bytes, info)。
+    """
+    if encrypt_fn is None:
+        encrypt_fn = lambda t: run_helper({"operation": "encrypt", "value": t}).get("value")  # noqa: E731
+    spec = OAUTH_SPECS[variant]
+    now_ms = int(time.time() * 1000)
+    at = str(tokens.get("accessToken") or "")
+    rt = str(tokens.get("refreshToken") or "")
+    if not at or not rt:
+        raise ToolError("OAUTH_BAD_RESPONSE", "登录响应缺少令牌")
+    uid = str(profile.get("uid") or "")
+    if not uid:
+        raise ToolError("OAUTH_NO_UID", "登录响应缺少账号 UID，无法入库")
+    obj = {}
+    if base_raw:
+        try:
+            parsed = json.loads(base_raw.decode("utf-8"))
+            if isinstance(parsed, dict):
+                obj = parsed
+        except Exception:  # noqa: BLE001
+            obj = {}
+    domain = str(tokens.get("domain") or profile.get("domain") or spec["default_domain"] or "")
+    old_auth = obj.get("auth") if isinstance(obj.get("auth"), dict) else {}
+    endpoint = str(old_auth.get("endpoint") or (AI_ENDPOINT if variant == "ai" else DEFAULT_ENDPOINT))
+    auth = {
+        "accessToken": encrypt_fn(at),
+        "refreshToken": encrypt_fn(rt),
+        "tokenType": tokens.get("tokenType") or "Bearer",
+        "domain": domain,
+        "endpoint": endpoint,
+        "lastRefreshTime": now_ms,
+    }
+    exp = tokens.get("expiresAt")
+    if isinstance(exp, (int, float)) and exp > 0:
+        auth["expiresAt"] = int(exp if exp > 1e11 else exp * 1000)
+    elif isinstance(tokens.get("expiresIn"), (int, float)):
+        auth["expiresIn"] = int(tokens["expiresIn"])
+        auth["expiresAt"] = now_ms + int(tokens["expiresIn"]) * 1000
+    rexp = tokens.get("refreshExpiresAt")
+    if isinstance(rexp, (int, float)) and rexp > 0:
+        auth["refreshExpiresAt"] = int(rexp if rexp > 1e11 else rexp * 1000)
+    elif isinstance(tokens.get("refreshExpiresIn"), (int, float)):
+        auth["refreshExpiresIn"] = int(tokens["refreshExpiresIn"])
+        auth["refreshExpiresAt"] = now_ms + int(tokens["refreshExpiresIn"]) * 1000
+    obj["auth"] = auth
+    account = obj.get("account") if isinstance(obj.get("account"), dict) else {}
+    account["uid"] = uid
+    if profile.get("nickname"):
+        account["nickname"] = profile.get("nickname")
+    for k in ("email", "enterpriseId", "enterpriseName"):
+        if profile.get(k) and not account.get(k):
+            account[k] = profile.get(k)
+    obj["account"] = account
+    # accounts / allAccounts：保留原条目，确保目标 uid 存在且只有它 lastLogin=true
+    for key in ("accounts", "allAccounts"):
+        items = obj.get(key)
+        if not isinstance(items, list):
+            items = []
+            obj[key] = items
+        found = False
+        for it in items:
+            if isinstance(it, dict) and str(it.get("uid") or "") == uid:
+                found = True
+                if profile.get("nickname"):
+                    it["nickname"] = profile.get("nickname")
+                it["lastLogin"] = True
+            elif isinstance(it, dict):
+                it["lastLogin"] = False
+        if not found:
+            row = {"uid": uid, "lastLogin": True}
+            if profile.get("nickname"):
+                row["nickname"] = profile.get("nickname")
+            items.append(row)
+    payload, info = _build_switch_payload(json.dumps(obj, ensure_ascii=False).encode("utf-8"), uid)
+    return payload, info
+
+
+def _oauth_profile(raw):
+    if not isinstance(raw, dict):
+        return {}
+    return {
+        "uid": str(raw.get("uid") or ""),
+        "nickname": raw.get("nickname") if isinstance(raw.get("nickname"), str) else "",
+        "email": raw.get("email") if isinstance(raw.get("email"), str) else "",
+        "domain": raw.get("domain") if isinstance(raw.get("domain"), str) else "",
+        "enterpriseId": raw.get("enterpriseId"),
+        "enterpriseName": raw.get("enterpriseName"),
+    }
+
+
+def _oauth_apply_login(rec, tokens, profile):
+    """把一次成功登录写回账号库与快照。失败抛 ToolError；返回结果元数据（不含令牌）。"""
+    variant = rec.get("variant") or "cn"
+    uid = profile["uid"]
+    target_uid = rec.get("target_uid")
+    bind_name = rec.get("bind_name")
+    existing = None
+    reg = load_registry()
+    if rec.get("account_name"):
+        existing = find_entry(reg, rec.get("account_name"))
+    elif target_uid:
+        existing = next((e for e in reg.get("accounts", []) if str(e.get("uid")) == str(target_uid)), None)
+    if existing is not None and str(existing.get("uid")) != str(uid):
+        # 用「重新登录此账号」发起，但用户在浏览器里授权了另一个账号：不能覆盖原账号的登录态
+        raise ToolError("OAUTH_UID_MISMATCH",
+                        "本次授权登录的账号（uid %s）与要重新登录的账号「%s」（uid %s）不一致，已拒绝入库" % (
+                            short(uid, 12), existing.get("name"), short(str(existing.get("uid")), 12)))
+    if target_uid and str(uid) != str(target_uid):
+        raise ToolError("OAUTH_UID_MISMATCH",
+                        "本次授权登录的账号（uid %s）与要重新登录的账号不一致，已拒绝入库" % short(uid, 12))
+    if existing is not None and str(existing.get("uid")) != str(uid):
+        existing = None
+    snap_path = snapshot_path(uid)
+    base_raw = None
+    if existing is not None and str(existing.get("uid")) == str(uid) and os.path.isfile(snap_path):
+        try:
+            with open(snap_path, "rb") as f:
+                base_raw = f.read()
+        except OSError:
+            base_raw = None
+    try:
+        payload, _info = _oauth_snapshot_bytes(tokens, profile, variant, base_raw=base_raw)
+    except ToolError:
+        raise
+    except Exception as e:  # noqa: BLE001
+        raise ToolError("OAUTH_SAVE_FAILED", "新登录态无法封装保存：%s" % short(e))
+    ok, why = _verify_switch_payload_bytes(payload, uid)
+    if not ok:
+        raise ToolError("OAUTH_SAVE_FAILED", "新登录态写入前校验失败：%s" % why)
+    try:
+        write_bytes_atomic(snap_path, payload)
+    except Exception as e:  # noqa: BLE001
+        raise ToolError("OAUTH_SAVE_FAILED", "新登录态写入快照失败：%s" % short(e))
+    # 读回确认：磁盘上的快照确实属于该 uid，且令牌字段非空
+    try:
+        with open(snap_path, "rb") as f:
+            disk = f.read()
+        back = json.loads(disk.decode("utf-8"))
+        if str((back.get("account") or {}).get("uid") or "") != uid or not _auth_bytes_have_token(disk):
+            raise ValueError("readback mismatch")
+    except Exception as e:  # noqa: BLE001
+        raise ToolError("OAUTH_SAVE_FAILED", "新登录态写后校验失败：%s" % short(e))
+
+    now = now_iso()
+    nickname = profile.get("nickname") or ""
+    if existing is not None and str(existing.get("uid")) == str(uid):
+        name = existing.get("name")
+        update_account_record(uid, nickname=nickname or existing.get("nickname") or "",
+                              domain=profile.get("domain") or "",
+                              state=ACCOUNT_STATE_UNCHECKED, needs_relogin=False, auth_error=None,
+                              last_error=None, relogin_at=now)
+    else:
+        name = bind_name or ""
+        if not name:
+            raise ToolError("OAUTH_NEED_NAME", "登录成功但未指定要绑定的账号名，请用 --bind <名字> 重新发起")
+        validate_account_name(name)
+        with _REGISTRY_LOCK:
+            reg = load_registry()
+            same_name = find_entry(reg, name)
+            same_uid = next((e for e in reg.get("accounts", []) if str(e.get("uid")) == str(uid)), None)
+            if same_name is not None and str(same_name.get("uid")) != str(uid):
+                raise ToolError("NAME_TAKEN", "账号名「%s」已被其他账号占用，请换一个名字" % name)
+            if same_uid is not None:
+                same_uid.update({"name": name, "nickname": nickname or same_uid.get("nickname") or "",
+                                 "domain": profile.get("domain") or "",
+                                 "state": ACCOUNT_STATE_UNCHECKED, "needs_relogin": False, "auth_error": None,
+                                 "last_error": None, "relogin_at": now})
+            else:
+                reg.setdefault("accounts", []).append({
+                    "name": name, "uid": uid, "nickname": nickname or "",
+                    "domain": profile.get("domain") or "",
+                    "bound_at": now, "state": ACCOUNT_STATE_UNCHECKED,
+                    "needs_relogin": False, "relogin_at": now,
+                })
+            save_registry(reg)
+    return {"name": name, "uid": uid, "nickname": nickname}
+
+
+def _verify_switch_payload_bytes(payload, target_uid):
+    """对内存中的快照字节做与 _verify_switch_payload 相同的校验（不落临时文件）。"""
+    try:
+        obj = json.loads(payload.decode("utf-8"))
+    except Exception as e:  # noqa: BLE001
+        return False, "parse failed: %s" % short(e)
+    if not isinstance(obj, dict):
+        return False, "not an object"
+    if str((obj.get("account") or {}).get("uid") or "") != str(target_uid):
+        return False, "account.uid mismatch"
+    true_uids = set()
+    for key in ("accounts", "allAccounts"):
+        items = obj.get(key)
+        if not isinstance(items, list):
+            continue
+        for it in items:
+            if isinstance(it, dict) and it.get("lastLogin"):
+                true_uids.add(str(it.get("uid") or ""))
+    if true_uids != set([str(target_uid)]):
+        return False, "lastLogin uid set = %s" % sorted(true_uids)
+    auth = obj.get("auth") if isinstance(obj.get("auth"), dict) else {}
+    if not _auth_bytes_have_token(payload):
+        return False, "accessToken missing"
+    rt = auth.get("refreshToken")
+    if not (isinstance(rt, str) and rt.strip()) and not (isinstance(rt, dict) and rt.get("$wbEncrypted") == 1):
+        return False, "refreshToken missing"
+    return True, ""
+
+
+def oauth_start(variant="cn", account_name=None, bind_name=None, target_uid=None, http_fn=None):
+    """发起一次登录请求：申请 state，登记为可恢复的登录状态，返回 loginId 与授权链接。"""
+    http_fn = http_fn or _oauth_http
+    import uuid as _uuid
+    variant = _oauth_variant(variant)
+    spec = OAUTH_SPECS[variant]
+    code, body = http_fn(oauth_state_url(spec), method="POST", payload={})
+    if code != 200 or not isinstance(body, dict):
+        raise ToolError("OAUTH_START_FAILED", "向官方申请登录 state 失败（HTTP %s）：%s" % (code, body_detail(body) if isinstance(body, dict) else ""))
+    data = unwrap_data(body)
+    state = str(data.get("state") or "")
+    if not state:
+        raise ToolError("OAUTH_START_FAILED", "登录 state 响应缺少 state：%s" % short(body_detail(body), 160))
+    auth_url = str(data.get("authUrl") or data.get("auth_url") or data.get("url") or "") or ("%s/login?state=%s" % (spec["endpoint"], state))
+    login_id = "wb_" + _uuid.uuid4().hex[:20]
+    now = time.time()
+    expires_at = int(now) + OAUTH_TIMEOUT_SECONDS
+    rec = {
+        "loginId": login_id,
+        "variant": variant,
+        # 发起时的版本快照：轮询只用这里记录的端点 / platform / state，不跟随当前页面或其他请求
+        "endpoint": spec["endpoint"], "prefix": spec["prefix"], "platform": spec["platform"],
+        "state": state,
+        "verificationUri": auth_url,
+        "created_at": now_iso(),
+        "updated_at": now_iso(),
+        "expires_at": expires_at,
+        "expires_in": OAUTH_TIMEOUT_SECONDS,
+        "done": False, "cancelled": False, "ok": None, "error": None,
+        "account_name": account_name or None,
+        "bind_name": bind_name or None,
+        "target_uid": str(target_uid) if target_uid else None,
+        "result": None,
+    }
+    with OAUTH_LOCK:
+        obj = _oauth_load()
+        obj["logins"][login_id] = rec
+        _oauth_save(obj)
+    _switch_log("oauth start %s variant=%s account=%s" % (login_id, variant, account_name or bind_name or "-"))
+    return _oauth_public(rec)
+
+
+def oauth_poll(login_id, http_fn=None):
+    """轮询一次登录请求。并发轮询用每请求的命名互斥量串行，后到者直接读已完成结果。"""
+    http_fn = http_fn or _oauth_http
+    lock_name = "Local\\WorkBuddyToolboxLogin-%s" % re.sub(r"[^0-9A-Za-z]", "", str(login_id or ""))[:40]
+    with OAUTH_LOCK:
+        obj = _oauth_load()
+        rec = obj["logins"].get(login_id)
+    if not rec:
+        return {"loginId": login_id, "completed": True, "ok": False, "error": "登录请求不存在", "error_code": "OAUTH_NOT_FOUND"}
+    if rec.get("done"):
+        return _oauth_public(rec)
+    with _NamedMutex(lock_name, timeout_ms=5000) as _lk:
+        if os.name == "nt" and not _lk.acquired:
+            # 另一个轮询正拿着锁：读一次最新状态，已完成就直接返回，避免并发重复入库
+            with OAUTH_LOCK:
+                rec2 = _oauth_load()["logins"].get(login_id)
+            if rec2 and rec2.get("done"):
+                return _oauth_public(rec2)
+            return {"loginId": login_id, "completed": False, "ok": None, "pending": True}
+        # 拿到锁后重读：别的轮询可能已经完成入库
+        with OAUTH_LOCK:
+            obj = _oauth_load()
+            rec = obj["logins"].get(login_id)
+        if not rec:
+            return {"loginId": login_id, "completed": True, "ok": False, "error": "登录请求不存在", "error_code": "OAUTH_NOT_FOUND"}
+        if rec.get("done"):
+            return _oauth_public(rec)
+        if rec.get("cancelled"):
+            return _oauth_fail(login_id, "登录已取消", "OAUTH_CANCELLED")
+        if time.time() > float(rec.get("expires_at") or 0):
+            return _oauth_fail(login_id, "登录超时，请重新发起", "OAUTH_TIMEOUT")
+        spec = {"endpoint": rec.get("endpoint"), "prefix": rec.get("prefix"), "platform": rec.get("platform")}
+        variant = rec.get("variant") or "cn"
+        state = rec.get("state") or ""
+        code, body = http_fn(oauth_token_url(spec, state), method="GET")
+        if code == -1 or code >= 500:
+            return {"loginId": login_id, "completed": False, "ok": None, "pending": True,
+                    "error": "网络异常，继续等待授权（HTTP %s）" % code}
+        biz = body.get("code") if isinstance(body, dict) else None
+        if not isinstance(body, dict) or (biz not in (None, 0, 200, "0", "200")):
+            # 用户还没完成授权：保持未完成
+            return {"loginId": login_id, "completed": False, "ok": None, "pending": True}
+        data = unwrap_data(body)
+        access = str(data.get("accessToken") or data.get("access_token") or "")
+        if not access:
+            return {"loginId": login_id, "completed": False, "ok": None, "pending": True}
+        refresh = str(data.get("refreshToken") or data.get("refresh_token") or "")
+        domain = str(data.get("domain") or "")
+        if not _oauth_domain_matches(variant, domain):
+            return _oauth_fail(login_id, "登录响应的 domain（%s）与%s档位不符，已拒绝入库" % (domain, OAUTH_SPECS[variant]["label"]), "OAUTH_DOMAIN_MISMATCH")
+        headers = {"Authorization": "Bearer " + access}
+        if domain:
+            headers["X-Domain"] = domain
+        pcode, pbody = http_fn(oauth_account_url(spec, state), method="GET", headers=headers)
+        if pcode == -1 or pcode >= 500:
+            return {"loginId": login_id, "completed": False, "ok": None, "pending": True,
+                    "error": "读取账号资料网络异常，稍后重试（HTTP %s）" % pcode}
+        if pcode != 200 or not isinstance(pbody, dict) or (pbody.get("code") not in (None, 0, 200, "0", "200")):
+            return _oauth_fail(login_id, "读取账号资料失败（HTTP %s）：%s" % (pcode, body_detail(pbody) if isinstance(pbody, dict) else ""), "OAUTH_PROFILE_FAILED")
+        profile = _oauth_profile(unwrap_data(pbody))
+        if profile.get("domain") and not _oauth_domain_matches(variant, profile["domain"]):
+            return _oauth_fail(login_id, "账号资料的 domain（%s）与%s档位不符，已拒绝入库" % (profile["domain"], OAUTH_SPECS[variant]["label"]), "OAUTH_DOMAIN_MISMATCH")
+        if not profile.get("uid"):
+            return _oauth_fail(login_id, "账号资料缺少 UID，无法入库", "OAUTH_NO_UID")
+        if domain and not profile.get("domain"):
+            profile["domain"] = domain
+        tokens = {
+            "accessToken": access, "refreshToken": refresh,
+            "tokenType": data.get("tokenType") or data.get("token_type") or "Bearer",
+            "domain": domain, "expiresAt": data.get("expiresAt") or data.get("expires_at"),
+            "expiresIn": data.get("expiresIn") if isinstance(data.get("expiresIn"), (int, float)) else None,
+            "refreshExpiresAt": data.get("refreshExpiresAt") or data.get("refresh_expires_at"),
+            "refreshExpiresIn": data.get("refreshExpiresIn") if isinstance(data.get("refreshExpiresIn"), (int, float)) else None,
+        }
+        if not refresh:
+            return _oauth_fail(login_id, "登录响应缺少 refreshToken，无法保存可轮换的登录态", "OAUTH_BAD_RESPONSE")
+        try:
+            result = _oauth_apply_login(rec, tokens, profile)
+        except ToolError as e:
+            return _oauth_fail(login_id, e.message, e.code)
+        except Exception as e:  # noqa: BLE001
+            return _oauth_fail(login_id, "保存登录态失败：%s" % short(e), "OAUTH_SAVE_FAILED")
+        with OAUTH_LOCK:
+            obj = _oauth_load()
+            r2 = obj["logins"].get(login_id)
+            if r2:
+                r2.update({"done": True, "ok": True, "error": None, "result": result, "updated_at": now_iso()})
+                _oauth_save(obj)
+                rec = r2
+        _switch_log("oauth ok %s -> %s (uid=%s)" % (login_id, result.get("name"), str(result.get("uid"))[:8]))
+        out = _oauth_public(rec)
+        out["report"] = "已重新登录并更新「%s」的登录态" % result.get("name")
+        return out
+
+
+def oauth_cancel(login_id):
+    with OAUTH_LOCK:
+        obj = _oauth_load()
+        rec = obj["logins"].get(login_id)
+        if not rec:
+            raise ToolError("OAUTH_NOT_FOUND", "登录请求不存在或已过期")
+        if not rec.get("done"):
+            rec["cancelled"] = True
+            rec["done"] = True
+            rec["ok"] = False
+            rec["error"] = "登录已取消"
+            rec["error_code"] = "OAUTH_CANCELLED"
+            rec["updated_at"] = now_iso()
+            _oauth_save(obj)
+        return _oauth_public(rec)
+
+
+def oauth_latest(account_name=None):
+    with OAUTH_LOCK:
+        obj = _oauth_load()
+    items = list(obj["logins"].values())
+    if account_name:
+        items = [r for r in items if r.get("account_name") == account_name]
+    if not items:
+        return None
+    items.sort(key=lambda r: str(r.get("created_at") or ""), reverse=True)
+    return _oauth_public(items[0])
+
+
+def _login_emit(rec, result, report=None):
+    """CLI 输出：外层 ok 表示「请求本身是否成功」，登录结果在 login.ok / login.completed 里。"""
+    flat = dict(rec or {})
+    login_ok = flat.pop("ok", None)
+    flat.pop("login", None)
+    env = {"ok": True, "result": result}
+    env.update(flat)
+    env["login"] = rec
+    if report:
+        env["report"] = report
+    elif login_ok is None and not (rec or {}).get("completed"):
+        env["report"] = None
+    return emit(env)
+
+
+def cmd_accounts_login(args):
+    action = getattr(args, "login_action", None) or "status"
+    if action == "start":
+        name = getattr(args, "account", None)
+        bind = getattr(args, "bind", None)
+        variant = getattr(args, "variant", None)
+        target_uid = None
+        domain_hint = ""
+        endpoint_hint = ""
+        if name:
+            entry = find_entry(load_registry(), name)
+            if not entry:
+                raise ToolError("ACCOUNT_NOT_FOUND", "未找到账号「%s」，请先绑定该账号" % name)
+            target_uid = entry["uid"]
+            domain_hint = entry.get("domain") or ""
+            snap = snapshot_path(target_uid)
+            if os.path.isfile(snap):
+                try:
+                    with open(snap, "rb") as f:
+                        domain_hint, endpoint_hint = _oauth_hints_from_raw(f.read(), domain_hint)
+                except OSError:
+                    pass
+        if not variant:
+            variant = _oauth_variant(None, domain_hint, endpoint_hint)
+        rec = oauth_start(variant=variant, account_name=name, bind_name=bind, target_uid=target_uid)
+        report = "已发起%s重新登录：请在浏览器打开授权链接完成登录，完成后回到页面等待自动确认" % (
+            OAUTH_SPECS.get(rec.get("variant"), {}).get("label") or "")
+        return _login_emit(rec, "LOGIN_STARTED", report)
+    if action == "poll":
+        rec = oauth_poll(args.login_id)
+        result = "LOGIN_DONE" if rec.get("completed") else "LOGIN_PENDING"
+        report = rec.get("report") if rec.get("report") else None
+        return _login_emit(rec, result, report)
+    if action == "cancel":
+        rec = oauth_cancel(args.login_id)
+        return _login_emit(rec, "LOGIN_CANCELLED")
+    # status
+    rec = oauth_latest(getattr(args, "account", None))
+    return emit({"ok": True, "result": "LOGIN_STATUS", "login": rec})
+
+
+def _oauth_hints_from_raw(raw, domain_hint=""):
+    """从快照里读档位线索（domain / endpoint），不解密、不输出令牌。"""
+    try:
+        obj = json.loads(raw.decode("utf-8"))
+        auth = obj.get("auth") if isinstance(obj, dict) and isinstance(obj.get("auth"), dict) else {}
+        return (str(auth.get("domain") or domain_hint or ""), str(auth.get("endpoint") or ""))
+    except Exception:  # noqa: BLE001
+        return (domain_hint or "", "")
+
+
+def cmd_accounts_bind(args):
+    name = validate_account_name(args.name)
+    auth_file = find_auth_file()
+    if not auth_file:
+        raise ToolError("NO_AUTH", "未找到 WorkBuddy 登录凭据，请先登录要绑定的账号")
+    ctx = load_ctx(auth_file)
+    uid = ctx["uid"]
+    try:
+        with open(auth_file, "rb") as f:
+            raw = f.read()
+    except OSError as e:
+        raise ToolError("AUTH_READ", "读取登录凭据失败：%s" % short(e))
+    try:
+        parsed = json.loads(raw.decode("utf-8"))
+        if not isinstance(parsed, dict) or parsed.get("account", {}).get("uid") != uid:
+            raise ValueError()
+    except Exception:
+        raise ToolError("AUTH_FORMAT", "登录凭据内容校验失败，请重新登录后再绑定")
+    # 5.13.x 起：存在登出标记时客户端会忽略 .info 里的会话。此时绑定下来的快照是无效凭据，
+    # 切换过去客户端仍会显示未登录，必须直接拒绝绑定。
+    marker = auth_file + LOGOUT_MARKER_SUFFIX
+    if os.path.exists(marker):
+        raise ToolError(
+            "LOGGED_OUT",
+            "当前 WorkBuddy 处于已登出状态（存在登出标记），无法绑定。请先在客户端登录要绑定的账号，再执行绑定",
+        )
+    if not _auth_bytes_have_token(raw):
+        raise ToolError(
+            "NO_ACCESS_TOKEN",
+            "当前登录凭据中没有有效的访问令牌，无法绑定。请先在 WorkBuddy 客户端完成登录后重试",
+        )
+
+    reg = load_registry()
+    existing_same_name = find_entry(reg, name)
+    existing_same_uid = next((e for e in reg["accounts"] if e.get("uid") == uid), None)
+    if existing_same_name and existing_same_name.get("uid") != uid and not args.force:
+        raise ToolError("NAME_TAKEN", "账号名「%s」已被占用；请换一个名字，或加 --force 覆盖" % name)
+    if existing_same_uid and existing_same_uid.get("name") != name and not args.force:
+        raise ToolError(
+            "UID_BOUND",
+            "当前登录身份已绑定为「%s」；如需改名请加 --force（将替换旧名称）" % existing_same_uid.get("name"),
+        )
+    # 清理将被替换的条目
+    if existing_same_name and existing_same_name.get("uid") != uid:
+        reg["accounts"] = [e for e in reg["accounts"] if e is not existing_same_name]
+        # 旧 uid 的快照若无人引用则删除
+        old_uid = existing_same_name.get("uid")
+        if old_uid and old_uid != uid and not any(e.get("uid") == old_uid for e in reg["accounts"]):
+            try:
+                if os.path.isfile(snapshot_path(old_uid)):
+                    os.remove(snapshot_path(old_uid))
+            except OSError:
+                pass
+    if existing_same_uid is not None:
+        reg["accounts"] = [e for e in reg["accounts"] if e is not existing_same_uid]
+
+    nickname = decrypt_nickname(ctx)
+    entry = {
+        "name": name,
+        "uid": uid,
+        "nickname": nickname,
+        "domain": ctx.get("domain") or "",
+        "bound_at": now_iso(),
+        "last_checkin_at": (existing_same_uid or {}).get("last_checkin_at"),
+        "last_checkin_result": (existing_same_uid or {}).get("last_checkin_result"),
+        "last_checkin_report": (existing_same_uid or {}).get("last_checkin_report"),
+    }
+    write_bytes_atomic(snapshot_path(uid), raw)
+    reg["accounts"].append(entry)
+    save_registry(reg)
+    return emit({
+        "ok": True,
+        "result": "BOUND",
+        "report": "已将当前登录账号绑定为「%s」%s" % (name, "（昵称：%s）" % nickname if nickname else ""),
+        "account": {"name": name, "uid": uid, "nickname": nickname, "bound_at": entry["bound_at"]},
+    })
+
+
+def _external_backend_script():
+    """独立桌面版（冻结 exe）优先复用同目录的 wb_toolbox.py，让后台任务由真实 pythonw 承载。"""
+    env_script = os.environ.get("WORKBUDDY_TOOLBOX_BACKEND")
+    if env_script and os.path.isfile(env_script):
+        return os.path.abspath(env_script)
+    if getattr(sys, "frozen", False):
+        cand = os.path.join(os.path.dirname(sys.executable), "wb_toolbox.py")
+        if os.path.isfile(cand):
+            return cand
+        return None
+    return os.path.abspath(__file__)
+
+
+def _real_pythonw():
+    env_py = os.environ.get("WORKBUDDY_TOOLBOX_PYTHON")
+    if env_py and os.path.isfile(env_py):
+        return env_py
+    if not getattr(sys, "frozen", False):
+        return _pythonw_path()
+    root = os.path.join(home_dir(), ".workbuddy", "binaries", "python", "versions")
+    try:
+        names = sorted(os.listdir(root), reverse=True)
+    except OSError:
+        names = []
+    for name in names:
+        for exe in ("pythonw.exe", "python.exe"):
+            cand = os.path.join(root, name, exe)
+            if os.path.isfile(cand):
+                return cand
+    return None
+
+
+def _backend_command(argv):
+    argv = list(argv)
+    script = _external_backend_script()
+    py = _real_pythonw()
+    if script and py:
+        return [py, script] + argv
+    if getattr(sys, "frozen", False):
+        return [sys.executable, "--cli"] + argv
+    return [sys.executable, os.path.abspath(__file__)] + argv
+
+
+def _spawn_switch_worker(name, delay, launch=True, op_id=None, allow_unverified=False):
+    """拉起独立的切换 worker 进程。
+
+    在 DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP 之外优先追加
+    CREATE_BREAKAWAY_FROM_JOB，让 worker 脱离父进程可能所在的作业对象（Job Object），
+    避免客户端被终止时连带带走 worker / UI 服务。
+    若父进程所在 Job 未设置 JOB_OBJECT_LIMIT_BREAKAWAY_OK，带 BREAKAWAY 的
+    CreateProcess 会失败（OSError，WinError 87），此时降级为不带 BREAKAWAY 重试。
+    返回实际采用的方式：'breakaway' / 'detached' / 'session'。
+    """
+    argv = ["_switch-worker", name, "--delay", str(delay)]
+    if launch:
+        argv.append("--launch")
+    if op_id:
+        argv += ["--op", str(op_id)]
+    if allow_unverified:
+        argv.append("--allow-unverified")
+    kwargs = {
+        "stdin": subprocess.DEVNULL,
+        "stdout": subprocess.DEVNULL,
+        "stderr": subprocess.DEVNULL,
+        "close_fds": True,
+    }
+    cmd = _backend_command(argv)
+    if os.name != "nt":
+        kwargs["start_new_session"] = True
+        subprocess.Popen(cmd, **kwargs)
+        _switch_log("worker spawn: new session (posix)")
+        return "session"
+    base_flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    breakaway = getattr(subprocess, "CREATE_BREAKAWAY_FROM_JOB", 0x01000000)
+    try:
+        kw = dict(kwargs)
+        kw["creationflags"] = base_flags | breakaway
+        subprocess.Popen(cmd, **kw)
+        _switch_log("worker spawn: detached + CREATE_BREAKAWAY_FROM_JOB")
+        return "breakaway"
+    except OSError as e:
+        _switch_log("worker spawn: breakaway unavailable (%s), retrying without breakaway" % type(e).__name__)
+        kw = dict(kwargs)
+        kw["creationflags"] = base_flags
+        subprocess.Popen(cmd, **kw)
+        _switch_log("worker spawn: detached (no breakaway)")
+        return "detached"
+
+
+def _launch_client():
+    runtime = find_runtime()
+    if not runtime or not os.path.isfile(runtime["launcher"]):
+        return False
+    kwargs = {"cwd": runtime["root"], "stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "close_fds": True}
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        kwargs["start_new_session"] = True
+    subprocess.Popen([runtime["launcher"]], **kwargs)
+    return True
+
+
+_CLIENT_IMAGES = ("workbuddy-app.exe", "workbuddy.exe")
+
+
+def _process_snapshot():
+    """用 Toolhelp 快照枚举当前所有进程，返回 [(pid, ppid, exe_lower)]。
+
+    不依赖 PATH / 控制台，后台服务进程中同样可靠；失败时返回 None。
+    """
+    if os.name != "nt":
+        return None
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.c_size_t),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", wintypes.WCHAR * 260),
+            ]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+        k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        k32.Process32FirstW.argtypes = [ctypes.c_void_p, ctypes.POINTER(PROCESSENTRY32W)]
+        k32.Process32NextW.argtypes = [ctypes.c_void_p, ctypes.POINTER(PROCESSENTRY32W)]
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)
+        if not snap or snap == ctypes.c_void_p(-1).value or snap == -1:
+            return None
+        try:
+            rows = []
+            entry = PROCESSENTRY32W()
+            entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+            ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+            while ok:
+                rows.append((
+                    int(entry.th32ProcessID),
+                    int(entry.th32ParentProcessID),
+                    (entry.szExeFile or "").lower(),
+                ))
+                ok = k32.Process32NextW(snap, ctypes.byref(entry))
+            return rows
+        finally:
+            k32.CloseHandle(snap)
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _ancestor_pids(start_pid=None):
+    """沿 ParentProcessId 向上收集 start_pid（默认当前进程）的完整祖先链。
+
+    返回集合包含 start_pid 自身。向上遍历直到 PID 0 / System(4) / services.exe /
+    父进程已不在快照中（已退出）或出现环为止；最多向上 64 层防止异常快照死循环。
+    """
+    try:
+        cur = int(start_pid if start_pid is not None else os.getpid())
+    except (TypeError, ValueError):
+        cur = os.getpid()
+    chain = set([cur])
+    rows = _process_snapshot()
+    if not rows:
+        return chain
+    parent = {}
+    for pid, ppid, _exe in rows:
+        parent[pid] = ppid
+    for _ in range(64):
+        ppid = parent.get(cur)
+        if not ppid or ppid in chain or ppid in (0, 4):
+            break
+        if ppid not in parent:
+            # 父进程已退出：无需保护（它也不可能出现在待杀列表里）
+            break
+        chain.add(ppid)
+        cur = ppid
+    return chain
+
+
+def _killable_client_pids():
+    """返回当前可以被安全终止的客户端进程 PID 列表，以及被保护而跳过的 PID 列表。"""
+    protected = _ancestor_pids()
+    try:
+        protected.add(os.getpid())
+    except Exception:  # noqa: BLE001
+        pass
+    rows = _process_snapshot() or []
+    targets = []
+    skipped = []
+    for pid, _ppid, exe in rows:
+        if exe not in _CLIENT_IMAGES:
+            continue
+        if pid in protected:
+            skipped.append(pid)
+            continue
+        targets.append(pid)
+    return sorted(set(targets)), sorted(set(skipped))
+
+
+def _kill_client():
+    """逐个按 PID 精确终止 WorkBuddy 客户端进程。
+
+    - 绝不使用 `/T`（终止进程树）：那会连带杀死 UI 服务进程与切换 worker 自身。
+    - 仅针对 WorkBuddy-app.exe / WorkBuddy.exe 镜像，其它进程一律不碰。
+    - 跳过当前进程自身、worker 自身以及当前进程的全部祖先 PID（祖先链保护）。
+    返回 (已下发 taskkill 的 PID 列表, 因保护而跳过的 PID 列表)。
+    """
+    if os.name != "nt":
+        return [], []
+    targets, skipped = _killable_client_pids()
+    issued = []
+    for pid in targets:
+        try:
+            subprocess.run(
+                ["taskkill", "/F", "/PID", str(pid)],
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                check=False,
+            )
+            issued.append(pid)
+        except OSError:
+            pass
+    try:
+        _switch_log("kill_client: issued=%s skipped_protected=%s" % (
+            ",".join(str(p) for p in issued) or "-",
+            ",".join(str(p) for p in skipped) or "-",
+        ))
+    except Exception:  # noqa: BLE001
+        pass
+    return issued, skipped
+
+
+def _client_running():
+    if os.name != "nt":
+        return False
+    # 优先用 Toolhelp 快照枚举（不依赖 PATH / 控制台，后台服务进程中同样可靠）
+    try:
+        import ctypes
+        from ctypes import wintypes
+
+        class PROCESSENTRY32W(ctypes.Structure):
+            _fields_ = [
+                ("dwSize", wintypes.DWORD),
+                ("cntUsage", wintypes.DWORD),
+                ("th32ProcessID", wintypes.DWORD),
+                ("th32DefaultHeapID", ctypes.c_size_t),
+                ("th32ModuleID", wintypes.DWORD),
+                ("cntThreads", wintypes.DWORD),
+                ("th32ParentProcessID", wintypes.DWORD),
+                ("pcPriClassBase", ctypes.c_long),
+                ("dwFlags", wintypes.DWORD),
+                ("szExeFile", wintypes.WCHAR * 260),
+            ]
+
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        k32.CreateToolhelp32Snapshot.restype = ctypes.c_void_p
+        k32.CreateToolhelp32Snapshot.argtypes = [wintypes.DWORD, wintypes.DWORD]
+        k32.Process32FirstW.argtypes = [ctypes.c_void_p, ctypes.POINTER(PROCESSENTRY32W)]
+        k32.Process32NextW.argtypes = [ctypes.c_void_p, ctypes.POINTER(PROCESSENTRY32W)]
+        k32.CloseHandle.argtypes = [ctypes.c_void_p]
+        snap = k32.CreateToolhelp32Snapshot(0x00000002, 0)
+        if snap and snap != ctypes.c_void_p(-1).value and snap != -1:
+            try:
+                entry = PROCESSENTRY32W()
+                entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
+                ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+                while ok:
+                    exe = (entry.szExeFile or "").lower()
+                    if exe in ("workbuddy-app.exe", "workbuddy.exe"):
+                        return True
+                    ok = k32.Process32NextW(snap, ctypes.byref(entry))
+                return False
+            finally:
+                k32.CloseHandle(snap)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        tasklist = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "tasklist.exe")
+        proc = subprocess.run(
+            [tasklist if os.path.isfile(tasklist) else "tasklist", "/FI", "IMAGENAME eq WorkBuddy-app.exe", "/NH"],
+            capture_output=True,
+            text=True,
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            check=False,
+        )
+        return "WorkBuddy-app.exe" in (proc.stdout or "")
+    except OSError:
+        return False
+
+
+def _switch_log(msg):
+    try:
+        ensure_dir(logs_dir())
+        with open(os.path.join(logs_dir(), "switch.log"), "a", encoding="utf-8") as f:
+            f.write("[%s] %s\n" % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), redact(msg)))
+    except Exception:  # noqa: BLE001
+        pass
+
+
+# ---------------------------------------------------------------------------
+# 切换操作状态（前台可见的阶段与结果）
+#
+# 后台 worker 与主线程通过 <data_dir>/switch-state.json 交换进度：排队 → 关闭客户端 →
+# 写入登录态 → 启动客户端 → 等待确认 → 完成 / 失败。前端据此显示「正在做什么」，
+# 后台报错也能回传前台，而不是永远停在「切换中」。
+# ---------------------------------------------------------------------------
+SWITCH_STAGES = ("queued", "closing", "writing", "launching", "verifying", "done", "failed")
+SWITCH_STAGE_LABEL = {
+    "queued": "排队中",
+    "closing": "正在关闭 WorkBuddy",
+    "writing": "正在写入目标登录态",
+    "launching": "正在启动 WorkBuddy",
+    "verifying": "正在等待客户端确认登录态",
+    "done": "已完成",
+    "failed": "已失败",
+}
+
+
+def switch_state_path():
+    return os.path.join(data_dir(), "switch-state.json")
+
+
+def read_switch_state():
+    obj = read_json(switch_state_path(), None)
+    if not isinstance(obj, dict) or not obj.get("id"):
+        return None
+    obj.setdefault("stage", "queued")
+    obj["stage_label"] = SWITCH_STAGE_LABEL.get(obj.get("stage"), obj.get("stage"))
+    return obj
+
+
+def _write_switch_state(state):
+    try:
+        write_json_atomic(switch_state_path(), state)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def switch_state_begin(op_id, name, uid, launch, extra=None):
+    """登记一次新的切换操作（阶段 = queued）。接力时 extra 里带迁移结果，前台分开显示。"""
+    state = {
+        "id": op_id,
+        "name": name,
+        "uid": str(uid or ""),
+        "launch": bool(launch),
+        "stage": "queued",
+        "ok": None,
+        "code": None,
+        "message": None,
+        "cancelled": False,
+        "started_at": now_iso(),
+        "updated_at": now_iso(),
+        "finished_at": None,
+        "history": [{"stage": "queued", "at": now_iso()}],
+    }
+    if isinstance(extra, dict):
+        state.update(extra)
+    _write_switch_state(state)
+    return state
+
+
+def switch_state_set(op_id, stage=None, **fields):
+    """更新切换进度。另一个操作已接管状态文件时不覆盖（避免旧 worker 覆盖新操作）。"""
+    state = read_switch_state() or {}
+    if op_id and state.get("id") and str(state.get("id")) != str(op_id):
+        return state
+    if stage:
+        state["stage"] = stage
+        hist = state.get("history") if isinstance(state.get("history"), list) else []
+        hist.append({"stage": stage, "at": now_iso()})
+        state["history"] = hist[-24:]
+    for k, v in fields.items():
+        state[k] = v
+    state["updated_at"] = now_iso()
+    if stage in ("done", "failed"):
+        state["finished_at"] = state["updated_at"]
+    _write_switch_state(state)
+    return state
+
+
+def switch_state_cancel(op_id=None):
+    """取消只代表「前台停止等待」，不代表后台流程已回滚。"""
+    state = read_switch_state()
+    if not state:
+        return None
+    if op_id and str(state.get("id")) != str(op_id):
+        return state
+    if state.get("stage") in ("done", "failed"):
+        return state
+    state["cancelled"] = True
+    state["updated_at"] = now_iso()
+    _write_switch_state(state)
+    return state
+
+
+def _refresh_lock(uid):
+    """同一账号的刷新必须串行：refreshToken 一次性轮换，并发刷新会让后一个拿旧令牌失败。"""
+    key = re.sub(r"[^0-9A-Za-z]", "", str(uid or ""))[:32] or "unknown"
+    return _NamedMutex("Local\\WorkBuddyToolboxRefresh-%s" % key, timeout_ms=45000)
+
+
+def _auth_write_targets():
+    """返回 (primary, mirrors)。新位置（~/.workbuddy/auth）优先；旧位置若已存在则作为镜像目标。"""
+    override = os.environ.get("WORKBUDDY_TOOLBOX_AUTH") or os.environ.get("WORKBUDDY_AUTH_FILE")
+    cands = auth_candidates()
+    if override and os.path.isfile(override):
+        primary = override
+        mirrors = [c for c in cands if c != override and os.path.isfile(c)]
+    else:
+        primary = cands[0]
+        mirrors = [c for c in cands[1:] if os.path.isfile(c)]
+    return primary, mirrors
+
+
+# WorkBuddy 5.13.x 起在 auth 目录引入了若干旁路文件，切换登录态时必须一并处理，
+# 否则客户端会忽略我们写入的 .info（详见 _clear_auth_sidecars 说明）。
+LOGOUT_MARKER_SUFFIX = ".logged-out"
+LOGOUT_ORIGIN_SUFFIX = ".logout-origin.json"
+DEVICE_REPORT_SUFFIX = ".device-report"
+
+
+def _auth_sidecar_paths(auth_path):
+    """返回某个 auth 文件需要一并清理的旁路文件路径列表。
+
+    - `<auth>.logged-out`：登出标记。客户端 FileAuthenticationStorage.restore() 在读取
+      .info 之前先判断该文件是否存在，存在即 `logoutMarkerHit`，直接忽略存储的会话并
+      置为未登录。这是 5.13.x 之后「写入登录态但客户端仍显示已登出」的直接原因。
+    - `<auth>.logout-origin.json`：登出原因元数据；客户端 readLogoutOrigin() 会读取
+      marker 文件内容与其 marker 字段比对，残留会造成归因错乱。
+    - `<auth 去扩展名>.device-report`：会话在线上报指纹缓存（deviceId|deviceName|uid|
+      enterpriseId）。切换账号后不清理，SessionPresenceService 会因指纹命中而跳过上报。
+    """
+    base = auth_path
+    for ext in (".info",):
+        if base.lower().endswith(ext):
+            base = base[: -len(ext)]
+            break
+    return [
+        auth_path + LOGOUT_MARKER_SUFFIX,
+        auth_path + LOGOUT_ORIGIN_SUFFIX,
+        base + DEVICE_REPORT_SUFFIX,
+    ]
+
+
+def _clear_auth_sidecars(auth_path, stamp=None):
+    """备份并删除 auth 旁路文件。返回 (已删除列表, 备份失败列表)。"""
+    removed = []
+    failed = []
+    if stamp is None:
+        stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    for path in _auth_sidecar_paths(auth_path):
+        if not os.path.exists(path):
+            continue
+        try:
+            with open(path, "rb") as f:
+                old = f.read()
+            ensure_dir(backups_dir())
+            name = os.path.basename(path)
+            with open(os.path.join(backups_dir(), "pre-switch-%s-%s" % (stamp, name)), "wb") as f:
+                f.write(old)
+        except OSError:
+            pass
+        try:
+            os.remove(path)
+            removed.append(path)
+        except OSError as e:
+            failed.append((path, short(e)))
+    return removed, failed
+
+
+def _normalize_last_login(obj, target_uid):
+    """accounts[] 与 allAccounts[] 中所有条目统一设置 lastLogin = (uid == target_uid)。"""
+    for key in ("accounts", "allAccounts"):
+        items = obj.get(key)
+        if not isinstance(items, list):
+            continue
+        for it in items:
+            if not isinstance(it, dict):
+                continue
+            it["lastLogin"] = (str(it.get("uid") or "") == str(target_uid))
+
+
+def _build_switch_payload(raw_snapshot_bytes, target_uid, current_auth_bytes=None):
+    """纯函数：校验快照 → 归一化 lastLogin → 返回 (payload_bytes, info)。
+
+    - 顶层 account.uid 必须等于 target_uid，否则抛 ToolError("SNAPSHOT_MISMATCH")，不写盘；
+    - accounts[] / allAccounts[] 全部条目按 uid 归一化 lastLogin；
+    - 目标 uid 在 accounts[] 中缺失时，用顶层 account 补一条最小条目（lastLogin=true）；
+    - 不修改 auth 内任何令牌内容，其余字段与键顺序保持原样，UTF-8 编码。
+    """
+    try:
+        obj = json.loads(raw_snapshot_bytes.decode("utf-8"))
+    except Exception as e:  # noqa: BLE001
+        raise ToolError("SNAPSHOT_INVALID", "账号快照无法解析：%s" % short(e))
+    if not isinstance(obj, dict):
+        raise ToolError("SNAPSHOT_INVALID", "账号快照格式无效")
+    account = obj.get("account")
+    if not isinstance(account, dict) or str(account.get("uid") or "") != str(target_uid):
+        raise ToolError("SNAPSHOT_MISMATCH", "快照中的账号 uid 与目标账号不一致，已放弃写入")
+    _normalize_last_login(obj, target_uid)
+    accounts = obj.get("accounts")
+    if not isinstance(accounts, list):
+        accounts = []
+        obj["accounts"] = accounts
+    if not any(isinstance(it, dict) and str(it.get("uid") or "") == str(target_uid) for it in accounts):
+        entry = {"uid": target_uid}
+        for k in ("nickname", "type"):
+            if k in account:
+                entry[k] = account[k]
+        entry["lastLogin"] = True
+        accounts.append(entry)
+    for key in ("accounts", "allAccounts"):
+        items = obj.get(key)
+        if not isinstance(items, list):
+            continue
+        for it in items:
+            if isinstance(it, dict) and it.get("lastLogin") and str(it.get("uid") or "") != str(target_uid):
+                raise ToolError("SNAPSHOT_MISMATCH", "快照中存在其它账号的 lastLogin 标记，已放弃写入")
+    cur_uid = None
+    if current_auth_bytes:
+        try:
+            cur_obj = json.loads(current_auth_bytes.decode("utf-8"))
+            if isinstance(cur_obj, dict):
+                cur_uid = str((cur_obj.get("account") or {}).get("uid") or "") or None
+        except Exception:  # noqa: BLE001
+            cur_uid = None
+    payload = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+    return payload, {"uid": str(target_uid), "accounts": len(accounts), "current_uid": cur_uid}
+
+
+def _verify_switch_payload(path, target_uid):
+    """写后校验：account.uid == target_uid，且全文件只有目标 uid 的 lastLogin 为真。"""
+    try:
+        with open(path, "rb") as f:
+            obj = json.loads(f.read().decode("utf-8"))
+    except Exception as e:  # noqa: BLE001
+        return False, "readback failed: %s" % short(e)
+    if not isinstance(obj, dict):
+        return False, "readback is not an object"
+    if str((obj.get("account") or {}).get("uid") or "") != str(target_uid):
+        return False, "account.uid mismatch"
+    true_uids = set()
+    for key in ("accounts", "allAccounts"):
+        items = obj.get(key)
+        if not isinstance(items, list):
+            continue
+        for it in items:
+            if isinstance(it, dict) and it.get("lastLogin"):
+                true_uids.add(str(it.get("uid") or ""))
+    if true_uids != set([str(target_uid)]):
+        return False, "lastLogin uid set = %s" % sorted(true_uids)
+    return True, ""
+
+
+def _auth_bytes_have_token(raw):
+    """判断 auth 字节里是否确实带 accessToken（不解密、不打印任何令牌内容）。
+
+    用于 pre-switch sync：客户端处于已登出状态时，.info 可能只剩空壳，
+    把这样的字节回写进快照会污染该账号的绑定凭据。
+    """
+    if not raw:
+        return False
+    try:
+        obj = json.loads(raw.decode("utf-8"))
+    except Exception:  # noqa: BLE001
+        return False
+    if not isinstance(obj, dict):
+        return False
+    auth = obj.get("auth")
+    if not isinstance(auth, dict):
+        return False
+    token = auth.get("accessToken")
+    if isinstance(token, str):
+        return bool(token.strip())
+    # 加密态：{"$wbEncrypted": 1, "envelope": "..."}，只要 envelope 非空即视为有效
+    if isinstance(token, dict):
+        return bool(str(token.get("envelope") or "").strip())
+    return False
+
+
+def _snapshot_uid_of(obj):
+    acc = obj.get("account") if isinstance(obj, dict) else None
+    return str(acc.get("uid") or "") if isinstance(acc, dict) else ""
+
+
+def _refresh_token_plain(auth):
+    """取出快照里的 refreshToken 明文（加密信封走客户端助手解密）；取不到返回 None。"""
+    rt = auth.get("refreshToken")
+    if isinstance(rt, str):
+        t = rt.strip()
+        return t if t and ALLOWED_TOKEN_RE.match(t) else None
+    if isinstance(rt, dict) and rt.get("$wbEncrypted") == 1:
+        return run_helper({"operation": "decrypt", "value": rt}).get("text")
+    return None
+
+
+def _persist_rotated_snapshot(snap_path, payload):
+    """把轮换后的新令牌写回账号快照；失败时必须留下可恢复副本，绝不能让新令牌丢失。
+
+    返回 (ok, reason)。参考实现里「刷新成功但写回失败」只记错误就继续返回账号，
+    这里必须阻止后续切换：快照里留着已作废的旧令牌，下次切换必然失败且无从恢复。
+    """
+    try:
+        write_bytes_atomic(snap_path, payload)
+        return True, ""
+    except Exception as e:  # noqa: BLE001
+        err = "%s: %s" % (type(e).__name__, short(e))
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    rescue = "%s.rotated-%s" % (snap_path, stamp)
+    try:
+        write_bytes_atomic(rescue, payload)
+        _switch_log("rotated snapshot write FAILED (%s); recoverable copy kept at %s" % (
+            err, os.path.basename(rescue)))
+        return False, "新令牌写回快照失败（%s），已保留可恢复副本 %s" % (err, os.path.basename(rescue))
+    except Exception as e2:  # noqa: BLE001
+        err2 = "%s: %s" % (type(e2).__name__, short(e2))
+        _switch_log("rotated snapshot write FAILED (%s) and rescue copy failed (%s)" % (err, err2))
+        return False, "新令牌写回快照失败（%s），且无法保留副本（%s）" % (err, err2)
+
+
+def _probe_snapshot_refresh(raw_snapshot_bytes, name=None, uid=None, snap_path=None, allow_unverified=False):
+    """切换前向服务端验证目标快照的 refreshToken，并写回轮换后的新令牌。
+
+    这是本次失效的根因所在：WorkBuddy 的 refreshToken 是一次性轮换的，客户端在
+    10:48–11:10 间已多次刷新，快照里 10:25 的旧 refreshToken 早已被服务端撤销
+    （`session revoked`）。但 accessToken 仍然有效，所以本地任何校验都会通过；
+    只有真正发起 refresh 才能暴露。旧逻辑不检查就写入，客户端启动后 refresh 收到
+    401，随即主动登出并调用服务端 /v2/plugin/auth/logout —— 连带把原本可用的
+    会话也撤销掉。
+
+    串行范围：预检 → 换令牌 → 重新封装 → 落盘 全部在同一账号的刷新锁内完成，
+    拿到锁后先重读磁盘快照（等待期间别人可能已经轮换过），避免用旧字节覆盖新令牌。
+
+    返回 dict：{"status", "payload", "reason"}
+      - OK            刷新成功；给了 snap_path 时新令牌已在锁内写回该账号快照
+      - EXPIRED       服务端明确拒绝（401/403）：快照已失效，必须重新登录后重新绑定
+      - UNVERIFIED    结果不明（网络不可达 / 无法解密 / 拿不到锁 / 响应异常）：
+                      网络不可达不等于令牌有效，也不等于刷新没发生 —— 默认**不**继续
+                      切换；只有 allow_unverified=True 才按原快照继续
+      - WRITE_FAILED  轮换已发生但新令牌没能写回（或无法重新封装）：必须阻止切换
+    """
+    def _unverified(reason):
+        _switch_log("precheck UNVERIFIED for %s: %s" % (name or "target", reason))
+        return {"status": "UNVERIFIED", "payload": raw_snapshot_bytes, "reason": reason}
+
+    try:
+        obj = json.loads(raw_snapshot_bytes.decode("utf-8"))
+    except Exception:  # noqa: BLE001
+        return _unverified("快照无法解析")
+    if not isinstance(obj, dict) or not isinstance(obj.get("auth"), dict):
+        return _unverified("快照结构异常")
+    auth = obj["auth"]
+
+    lock = _refresh_lock(uid or _snapshot_uid_of(obj))
+    with lock:
+        if os.name == "nt" and not lock.acquired:
+            return _unverified("拿不到该账号的刷新锁（另有刷新正在进行）")
+        # 拿到锁后重读磁盘：等待期间别的写者可能已经轮换过令牌，必须用最新的字节。
+        if snap_path and os.path.isfile(snap_path):
+            try:
+                with open(snap_path, "rb") as f:
+                    disk = f.read()
+            except OSError:
+                disk = None
+            if disk and disk != raw_snapshot_bytes:
+                try:
+                    disk_obj = json.loads(disk.decode("utf-8"))
+                except Exception:  # noqa: BLE001
+                    disk_obj = None
+                if isinstance(disk_obj, dict) and isinstance(disk_obj.get("auth"), dict):
+                    raw_snapshot_bytes = disk
+                    obj = disk_obj
+                    auth = obj["auth"]
+                    _switch_log("precheck: snapshot changed on disk for %s, using latest bytes" % (
+                        name or "target"))
+        try:
+            rt_plain = _refresh_token_plain(auth)
+        except Exception as e:  # noqa: BLE001
+            return _unverified("refreshToken 无法解密（%s）" % type(e).__name__)
+        if not rt_plain:
+            return _unverified("快照里没有可用的 refreshToken")
+
+        domain = auth.get("domain") if isinstance(auth.get("domain"), str) else ""
+        endpoint = (auth.get("endpoint") or (AI_ENDPOINT if domain.casefold() == AI_DOMAIN else DEFAULT_ENDPOINT)).rstrip("/")
+        url = endpoint + "/v2/plugin/auth/token/refresh"
+        headers = {
+            "Accept": "application/json",
+            "Content-Type": "application/json",
+            "X-Refresh-Token": rt_plain,
+            "X-Auth-Refresh-Source": "plugin",
+        }
+        code, body = http_json(url, headers, {}, method="POST", timeout=20)
+        if code in (401, 403):
+            _switch_log("precheck REJECTED for %s: refresh token revoked by server (HTTP %s)" % (
+                name or "target", code))
+            return {"status": "EXPIRED", "payload": None, "reason": "服务端拒绝刷新（HTTP %s）" % code}
+        if code == -1 or code >= 500:
+            return _unverified("服务端不可达（HTTP %s）" % code)
+        data = unwrap_data(body) if isinstance(body, dict) else {}
+        new_at = data.get("accessToken")
+        new_rt = data.get("refreshToken")
+        if not new_at or not new_rt:
+            return _unverified("刷新响应缺少令牌")
+
+        # 轮换后的新令牌必须重新封装成客户端可识别的 $wbEncrypted 信封并写回，
+        # 否则下次切换又会用到已被撤销的旧 refreshToken。
+        try:
+            auth["accessToken"] = run_helper({"operation": "encrypt", "value": str(new_at)}).get("value")
+            auth["refreshToken"] = run_helper({"operation": "encrypt", "value": str(new_rt)}).get("value")
+        except Exception as e:  # noqa: BLE001
+            # 刷新已成功但无法封装：服务端旧令牌已作废，继续写入会让客户端必然失败。
+            _switch_log("precheck FAILED for %s: token rotated but re-seal unavailable (%s)" % (
+                name or "target", type(e).__name__))
+            return {"status": "WRITE_FAILED", "payload": None,
+                    "reason": "令牌已轮换但无法重新封装（%s），请重新登录该账号" % type(e).__name__}
+        for k in ("expiresIn", "refreshExpiresIn", "tokenType"):
+            if k in data:
+                auth[k] = data[k]
+        now_ms = int(time.time() * 1000)
+        auth["lastRefreshTime"] = now_ms
+        if isinstance(data.get("expiresIn"), (int, float)):
+            auth["expiresAt"] = now_ms + int(data["expiresIn"]) * 1000
+        if isinstance(data.get("refreshExpiresIn"), (int, float)):
+            auth["refreshExpiresAt"] = now_ms + int(data["refreshExpiresIn"]) * 1000
+        try:
+            payload = json.dumps(obj, ensure_ascii=False).encode("utf-8")
+        except Exception as e:  # noqa: BLE001
+            return {"status": "WRITE_FAILED", "payload": None,
+                    "reason": "新令牌无法序列化（%s）" % type(e).__name__}
+        if snap_path:
+            ok, why = _persist_rotated_snapshot(snap_path, payload)
+            if not ok:
+                return {"status": "WRITE_FAILED", "payload": None, "reason": why}
+        _switch_log("precheck ok for %s: tokens rotated, re-sealed and persisted" % (name or "target"))
+        return {"status": "OK", "payload": payload, "reason": ""}
+
+
+def _apply_switch(raw_snapshot_bytes, target_uid, name=None, allow_unverified=False):
+    """备份 → 切换前同步当前凭据 → 清理登出标记等旁路文件 → 写入新位置 + 镜像旧位置 → 写后校验。
+
+    返回 (ok, code, detail)；code 为 None 表示成功。detail 是给前台看的失败原因。
+    """
+    primary, mirrors = _auth_write_targets()
+    current_bytes = None
+    try:
+        if os.path.isfile(primary):
+            with open(primary, "rb") as f:
+                current_bytes = f.read()
+    except OSError:
+        current_bytes = None
+    # 关键前置：向服务端验证目标快照的 refreshToken 是否仍有效。
+    # 快照里的 refreshToken 可能早已被客户端的轮换撤销（accessToken 却仍然有效，
+    # 本地校验查不出来）。不预检就写入，客户端启动后会 refresh 401 → 主动登出 →
+    # 调用服务端 logout，连带撤销原本可用的会话。
+    # 预检、换令牌、重新封装、落盘都在同一账号的刷新锁内完成（见 _probe_snapshot_refresh）。
+    probe = _probe_snapshot_refresh(
+        raw_snapshot_bytes, name=name, uid=target_uid,
+        snap_path=snapshot_path(target_uid), allow_unverified=allow_unverified)
+    status = probe.get("status")
+    if status == "EXPIRED":
+        return False, "SNAPSHOT_EXPIRED", probe.get("reason") or ""
+    if status == "WRITE_FAILED":
+        return False, "SNAPSHOT_WRITE_FAILED", probe.get("reason") or ""
+    if status == "UNVERIFIED" and not allow_unverified:
+        # 网络不可达不等于令牌有效：默认停在这里，不消费旧令牌的切换路径。
+        return False, "PRECHECK_UNVERIFIED", probe.get("reason") or ""
+    if status == "UNVERIFIED":
+        _switch_log("precheck unverified but allowed for %s: %s" % (name or "target", probe.get("reason")))
+    if probe.get("payload"):
+        raw_snapshot_bytes = probe["payload"]
+    try:
+        payload, info = _build_switch_payload(raw_snapshot_bytes, target_uid, current_bytes)
+    except ToolError as e:
+        _switch_log("switch aborted: %s (%s)" % (e.code, e.message))
+        return False, e.code, e.message
+    # 预检若成功轮换了令牌，新令牌已在刷新锁内写回该账号自己的快照（见 _probe_snapshot_refresh）。
+    # 切换前把客户端刚刷新的当前凭据写回它自己的快照，避免被旧快照覆盖。
+    # 仅当当前凭据确实带 accessToken 时才回写：客户端处于「已登出」状态时 .info 可能
+    # 只剩空壳或被 marker 屏蔽，此时回写会用无效凭据污染该账号的快照。
+    try:
+        cur_uid = info.get("current_uid")
+        if cur_uid and cur_uid != str(target_uid) and _auth_bytes_have_token(current_bytes):
+            reg = load_registry()
+            if any(e.get("uid") == cur_uid for e in reg.get("accounts", [])):
+                write_bytes_atomic(snapshot_path(cur_uid), current_bytes)
+                _switch_log("pre-switch sync: current credentials saved back to snapshot uid=%s" % cur_uid[:8])
+        elif cur_uid and cur_uid != str(target_uid):
+            _switch_log("pre-switch sync skipped: current auth has no access token (uid=%s)" % cur_uid[:8])
+    except Exception as e:  # noqa: BLE001
+        _switch_log("pre-switch sync skipped: %s: %s" % (type(e).__name__, short(e)))
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+    for idx, path in enumerate([primary] + list(mirrors)):
+        try:
+            if not os.path.isfile(path):
+                continue
+            with open(path, "rb") as f:
+                old = f.read()
+            ensure_dir(backups_dir())
+            suffix = "" if idx == 0 else "-mirror%d" % idx
+            with open(os.path.join(backups_dir(), "pre-switch-%s%s.info" % (stamp, suffix)), "wb") as f:
+                f.write(old)
+        except OSError:
+            pass
+    # 关键：写入 .info 之前必须清掉登出标记。客户端 restore() 会先检查
+    # `<auth>.logged-out`，命中即忽略我们写入的会话并置为未登录。
+    for path in [primary] + list(mirrors):
+        removed, failed = _clear_auth_sidecars(path, stamp=stamp)
+        if removed:
+            _switch_log("sidecars cleared for %s: %s" % (
+                os.path.basename(path),
+                ",".join(os.path.basename(p) for p in removed),
+            ))
+        for fpath, err in failed:
+            _switch_log("sidecar remove failed: %s (%s)" % (os.path.basename(fpath), err))
+        if failed:
+            return False, "SIDECAR_CLEAR_FAILED", "无法清除登出标记等旁路文件：%s" % short(failed[0][1])
+    try:
+        ensure_dir(os.path.dirname(primary) or ".")
+        write_bytes_atomic(primary, payload)
+    except OSError as e:
+        _switch_log("switch write failed: %s" % short(e))
+        return False, "SWITCH_WRITE_FAILED", "写入登录态失败：%s" % short(e)
+    for path in mirrors:
+        try:
+            write_bytes_atomic(path, payload)
+        except Exception as e:  # noqa: BLE001
+            _switch_log("mirror write skipped: %s: %s" % (type(e).__name__, short(e)))
+    ok, why = _verify_switch_payload(primary, target_uid)
+    if not ok:
+        _switch_log("switch verify failed for %s: %s" % (name or target_uid, why))
+        return False, "SWITCH_VERIFY_FAILED", "写后校验失败：%s" % why
+    # 写后再确认一次：客户端在切换期间可能重新写出登出标记（例如它判定旧 token 失效）。
+    removed, failed = _clear_auth_sidecars(primary, stamp=stamp)
+    if removed:
+        _switch_log("sidecars re-cleared after write: %s" % ",".join(os.path.basename(p) for p in removed))
+    if failed:
+        _switch_log("sidecar re-clear failed: %s" % ",".join(os.path.basename(p) for p, _ in failed))
+        return False, "SIDECAR_CLEAR_FAILED", "写入后仍无法清除登出标记：%s" % short(failed[0][1])
+    return True, None, ""
+
+
+def _ui_port_listening(port=8765, timeout=0.5):
+    """用 TCP 连接探测 127.0.0.1:port 是否有监听（不发送任何数据）。"""
+    try:
+        import socket
+
+        s = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        try:
+            s.settimeout(timeout)
+            s.connect(("127.0.0.1", int(port)))
+            return True
+        finally:
+            try:
+                s.close()
+            except Exception:  # noqa: BLE001
+                pass
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _ensure_ui_service(port=8765):
+    """确保本地 UI 服务存活：端口无监听时在当前进程内拉起服务。
+
+    端口已被占用（服务正常）时不做任何事。返回 True 表示拉起了服务，False 表示无需/未能拉起。
+    """
+    port = int(port)
+    if _ui_port_listening(port):
+        return False
+    try:
+        _ui_start_detached(port)
+    except Exception as e:  # noqa: BLE001
+        _switch_log("ui self-heal failed on port %d: %s: %s" % (port, type(e).__name__, short(e)))
+        return False
+    _switch_log("ui self-heal: port %d had no listener, UI service restarted" % port)
+    return True
+
+
+def _switch_worker(name, delay, launch=True, op_id=None, allow_unverified=False):
+    """独立进程执行切换：关闭客户端 → 写入目标账号登录态 → 重新拉起客户端（launch=False 时仅写入登录态）。
+
+    每一步都写 switch.log（不含令牌），并把阶段写回 switch-state.json 供前台显示；
+    失败时把错误码与原因也写回，前台不会停在「切换中」。
+    """
+    log = _switch_log
+
+    def fail(code, message):
+        log("switch failed: %s (%s)" % (code, message))
+        if op_id:
+            switch_state_set(op_id, "failed", ok=False, code=code, message=message)
+
+    try:
+        log("worker spawned pid=%d name=%s launch=%s op=%s" % (os.getpid(), name, launch, op_id or "-"))
+    except Exception:  # noqa: BLE001
+        pass
+
+    try:
+        reg = load_registry()
+        entry = find_entry(reg, name)
+        if not entry:
+            fail("ACCOUNT_NOT_FOUND", "未找到账号「%s」" % name)
+            return 1
+        snap = snapshot_path(entry["uid"])
+        if not os.path.isfile(snap):
+            fail("SNAPSHOT_MISSING", "账号「%s」的登录态快照缺失" % name)
+            return 1
+        with open(snap, "rb") as f:
+            raw = f.read()
+        if delay > 0:
+            log("worker sleeping %.1fs before switch" % float(delay))
+            time.sleep(delay)
+        log("switch start -> %s (%s)" % (name, entry["uid"]))
+        if not launch:
+            log("step: before write credentials (no client kill)")
+            if op_id:
+                switch_state_set(op_id, "writing")
+            ok, code, detail = _apply_switch(raw, entry["uid"], name=name, allow_unverified=allow_unverified)
+            if not ok:
+                fail(code or "SWITCH_FAILED", detail or "")
+                return 1
+            log("step: after write credentials")
+            _ensure_ui_service()
+            log("switch done -> %s; credentials switched, WorkBuddy not launched" % name)
+            if op_id:
+                switch_state_set(op_id, "done", ok=True, code=None, message=None)
+            return 0
+        log("step: before kill client")
+        if op_id:
+            switch_state_set(op_id, "closing")
+        _kill_client()
+        log("step: after kill client; waiting for client exit")
+        for _ in range(30):
+            if not _client_running():
+                break
+            time.sleep(0.5)
+        if _client_running():
+            log("step: client still running after wait; issuing precise second pass")
+            _kill_client()
+        log("step: before write credentials")
+        if op_id:
+            switch_state_set(op_id, "writing")
+        ok, code, detail = _apply_switch(raw, entry["uid"], name=name, allow_unverified=allow_unverified)
+        if not ok:
+            fail(code or "SWITCH_FAILED", detail or "")
+            return 1
+        log("step: after write credentials")
+        _ensure_ui_service()
+        log("step: before launch client")
+        if op_id:
+            switch_state_set(op_id, "launching")
+        if not _launch_client():
+            log("switch done -> %s; WARNING: runtime not found, relaunch client manually" % name)
+            if op_id:
+                switch_state_set(op_id, "done", ok=True, code="RUNTIME_NOT_FOUND",
+                                 message="已写入登录态，但没找到 WorkBuddy 启动器，请手动打开客户端")
+            return 0
+        log("step: client launched; verifying login state")
+        if op_id:
+            switch_state_set(op_id, "verifying")
+        if _verify_client_login_state(entry["uid"], name, log):
+            log("switch done -> %s; client relaunched and verified" % name)
+            if op_id:
+                switch_state_set(op_id, "done", ok=True, code=None, message=None)
+            return 0
+        # 客户端判定会话失效并主动登出：必须如实记为失败，不能再报成功。
+        log("switch FAILED -> %s: client rejected the session; "
+            "re-login this account in WorkBuddy then run accounts bind --force" % name)
+        if op_id:
+            switch_state_set(op_id, "failed", ok=False, code="CLIENT_REJECTED",
+                             message="客户端未保持登录（可能判定会话失效），请重新登录该账号")
+        return 1
+    except Exception as e:  # noqa: BLE001
+        fail("UNEXPECTED", "%s: %s" % (type(e).__name__, short(e)))
+        return 1
+
+
+def _verify_client_login_state(target_uid, name, log, settle=14.0, interval=1.0, grace=40.0):
+    """客户端重启后复核实际登录态，结果写入 switch.log。
+
+    这里必须等够时间：实测客户端启动后约 2 秒发起 refresh、约 5 秒在 refresh 失败后
+    主动登出并写出登出标记。早期版本只等 1 秒就判定成功，于是把「客户端随后登出」
+    误报成 switch done。现在要求登录态连续稳定 settle 秒才算成功。
+
+    判定三件事：
+      1. 登出标记是否被客户端写出（说明客户端判定凭据失效）；
+      2. .info 里的 uid 是否仍是目标账号（说明没有被客户端回写覆盖）；
+      3. 客户端进程是否存活。
+    """
+    primary, _mirrors = _auth_write_targets()
+    marker = primary + LOGOUT_MARKER_SUFFIX
+    deadline = time.time() + max(1.0, float(grace))
+    stable_since = None
+    last_reason = "timeout"
+    while time.time() < deadline:
+        time.sleep(interval)
+        try:
+            if os.path.exists(marker):
+                log("verify FAILED -> %s: client published logout marker (session rejected)" % name)
+                return False
+            with open(primary, "rb") as f:
+                obj = json.loads(f.read().decode("utf-8"))
+            uid = str((obj.get("account") or {}).get("uid") or "")
+            if uid != str(target_uid):
+                last_reason = "auth file uid changed to %s" % (uid[:8] or "<none>")
+                stable_since = None
+                continue
+            if not _client_running():
+                last_reason = "client not running yet"
+                stable_since = None
+                continue
+            if stable_since is None:
+                stable_since = time.time()
+            elif (time.time() - stable_since) >= settle:
+                log("verify ok -> %s (uid=%s, stable %.0fs, no logout marker)" % (
+                    name, str(target_uid)[:8], time.time() - stable_since))
+                return True
+        except Exception as e:  # noqa: BLE001
+            last_reason = "%s: %s" % (type(e).__name__, short(e))
+            stable_since = None
+    log("verify FAILED -> %s: %s" % (name, last_reason))
+    return False
+
+
+
+def _switch_error(code, detail, entry_name):
+    """切换错误码 → 可读消息（给 CLI 与前台统一用）。"""
+    if code == "SNAPSHOT_EXPIRED":
+        return "账号「%s」的登录会话已被服务端撤销，无法切换。请重新登录该账号后执行 accounts bind %s --force%s" % (
+            entry_name, entry_name, ("（%s）" % detail) if detail else "")
+    if code == "PRECHECK_UNVERIFIED":
+        return "无法确认账号「%s」的快照是否仍有效（%s）；为避免用可能已作废的令牌切换，已暂停本次切换，" \
+               "原有登录态未改动。请稍后重试，或先打开 WorkBuddy 让客户端刷新登录态后再试；" % (
+                   entry_name, detail or "网络不可达") + "确需离线强制切换可加 --allow-unverified。"
+    if code == "SNAPSHOT_WRITE_FAILED":
+        return "账号「%s」的令牌已轮换但未能写回快照（%s）。为避免新令牌丢失，已阻止切换；请检查磁盘权限后重试，或重新登录该账号" % (
+            entry_name, detail or "写入失败")
+    if code == "SWITCH_VERIFY_FAILED":
+        return "写入登录态后校验失败（账号 uid 或 lastLogin 标记不符合预期），已放弃切换，请查看 switch.log" + (
+            "（%s）" % detail if detail else "")
+    if code == "SIDECAR_CLEAR_FAILED":
+        return "无法清除客户端的登出标记等旁路文件（文件被占用），已放弃切换。请关闭 WorkBuddy 后重试，或查看 switch.log" + (
+            "（%s）" % detail if detail else "")
+    if code == "SNAPSHOT_MISMATCH":
+        return "快照中的账号 uid 与目标账号不一致，已放弃写入" + ("（%s）" % detail if detail else "")
+    if code == "SNAPSHOT_INVALID":
+        return "账号快照格式无效，无法切换" + ("（%s）" % detail if detail else "")
+    if code == "SWITCH_WRITE_FAILED":
+        return "写入登录态失败，已放弃切换" + ("（%s）" % detail if detail else "")
+    return "切换失败（%s），已放弃写入，请查看 switch.log" % (code or detail or "UNKNOWN")
+
+
+def cmd_accounts_switch(args):
+    import uuid as _uuid
+    reg = load_registry()
+    entry = find_entry(reg, args.name)
+    if not entry:
+        raise ToolError("ACCOUNT_NOT_FOUND", "未找到账号「%s」，请先绑定该账号" % args.name)
+    snap = snapshot_path(entry["uid"])
+    if not os.path.isfile(snap):
+        raise ToolError("SNAPSHOT_MISSING", "账号「%s」的登录态快照缺失，请重新登录并绑定" % entry["name"])
+    cur_uid = current_uid()
+    if cur_uid == entry["uid"]:
+        return emit({
+            "ok": True,
+            "result": "ALREADY_ACTIVE",
+            "report": "「%s」已经是当前登录账号，无需切换" % entry["name"],
+            "account": {"name": entry["name"], "uid": entry["uid"], "nickname": entry.get("nickname")},
+        })
+    launch = not bool(getattr(args, "no_launch", False))
+    allow_unverified = bool(getattr(args, "allow_unverified", False))
+    # 关闭客户端之前先验证目标快照：refreshToken 可能已被服务端撤销（accessToken 却仍有效，
+    # 本地校验查不出）。先拦截可以避免「关掉客户端 → 写入 → 客户端 refresh 401 → 主动登出 →
+    # 调用服务端 logout 连带撤销当前可用会话」这条破坏链。
+    # 预检、换令牌、重新封装、落盘都在同一账号的刷新锁内完成（见 _probe_snapshot_refresh）。
+    with open(snap, "rb") as f:
+        probe_raw = f.read()
+    probe = _probe_snapshot_refresh(
+        probe_raw, name=entry["name"], uid=entry["uid"], snap_path=snap,
+        allow_unverified=allow_unverified)
+    status = probe.get("status")
+    if status in ("EXPIRED", "WRITE_FAILED"):
+        code = "SNAPSHOT_EXPIRED" if status == "EXPIRED" else "SNAPSHOT_WRITE_FAILED"
+        raise ToolError(code, _switch_error(code, probe.get("reason") or "", entry["name"]))
+    if status == "UNVERIFIED" and not allow_unverified:
+        raise ToolError("PRECHECK_UNVERIFIED", _switch_error("PRECHECK_UNVERIFIED", probe.get("reason") or "", entry["name"]))
+    if not launch and not _client_running():
+        # WorkBuddy 未运行：直接写入目标登录态（带备份 + lastLogin 归一化 + 写后校验），不需要关闭/重启客户端
+        with open(snap, "rb") as f:
+            raw = f.read()
+        ok, code, detail = _apply_switch(raw, entry["uid"], name=entry["name"], allow_unverified=allow_unverified)
+        if not ok:
+            raise ToolError(code or "SWITCH_FAILED", _switch_error(code, detail, entry["name"]))
+        return emit({
+            "ok": True,
+            "result": "SWITCHED",
+            "report": "已切换到「%s」：WorkBuddy 当前未运行，登录态已就绪，下次打开即以此账号登录" % entry["name"],
+            "account": {"name": entry["name"], "uid": entry["uid"], "nickname": entry.get("nickname")},
+            "allow_unverified": allow_unverified,
+        })
+    delay = max(0.5, float(args.delay))
+    op_id = "sw_" + _uuid.uuid4().hex[:12]
+    # 先登记状态（queued），前台可立刻看到「排队中」；worker 逐阶段写回，失败也写回。
+    switch_state_begin(op_id, entry["name"], entry["uid"], launch)
+    try:
+        _spawn_switch_worker(entry["name"], delay, launch=launch, op_id=op_id,
+                             allow_unverified=bool(getattr(args, "allow_unverified", False)))
+    except Exception as e:  # noqa: BLE001
+        _switch_log("switch failed: worker spawn failed: %s: %s" % (type(e).__name__, short(e)))
+        switch_state_set(op_id, "failed", ok=False, code="SWITCH_SPAWN_FAILED",
+                         message="启动切换进程失败：%s" % short(e))
+        raise ToolError("SWITCH_FAILED", "启动切换进程失败：%s，已放弃切换，请查看 switch.log" % short(e))
+    if launch:
+        report = "已安排切换到「%s」：WorkBuddy 将在约 %.1f 秒后自动关闭并以该账号重启，当前对话窗口会中断，请稍候重新打开客户端" % (entry["name"], delay)
+    else:
+        report = "已安排切换到「%s」：约 %.1f 秒后写入该账号登录态（不启动 WorkBuddy）" % (entry["name"], delay)
+    return emit({
+        "ok": True,
+        "result": "SWITCH_SCHEDULED",
+        "report": report,
+        "op_id": op_id,
+        "account": {"name": entry["name"], "uid": entry["uid"], "nickname": entry.get("nickname")},
+        "allow_unverified": allow_unverified,
+    })
+
+
+def cmd_accounts_remove(args):
+    reg = load_registry()
+    entry = find_entry(reg, args.name)
+    if not entry:
+        raise ToolError("ACCOUNT_NOT_FOUND", "未找到账号「%s」" % args.name)
+    reg["accounts"] = [e for e in reg["accounts"] if e is not entry]
+    save_registry(reg)
+    if not any(e.get("uid") == entry["uid"] for e in reg["accounts"]):
+        try:
+            p = snapshot_path(entry["uid"])
+            if os.path.isfile(p):
+                os.remove(p)
+        except OSError:
+            pass
+    return emit({"ok": True, "result": "REMOVED", "report": "已移除账号「%s」的绑定（不影响该账号本身）" % entry["name"]})
+
+
+# ---------------------------------------------------------------------------
+# 会话（对话）列表与迁移
+# ---------------------------------------------------------------------------
+LIVE_SQL = "(deleted_at IS NULL OR deleted_at IN ('', '-1'))"
+ELIGIBLE_SQL = "user_id = ? AND transport = 'local' AND " + LIVE_SQL
+
+
+def _open_db_readonly():
+    db = db_file()
+    if not os.path.isfile(db):
+        raise ToolError("NO_DB", "未找到本机数据库：%s" % db)
+    try:
+        con = sqlite3.connect("file:%s?mode=ro" % db.replace("?", "%3F"), uri=True)
+        return con
+    except sqlite3.Error as e:
+        raise ToolError("DB_ERROR", "无法打开数据库：%s" % e)
+
+
+def _transcript_brief(path, max_chars=160):
+    """从会话 jsonl 中提取消息条数与首条用户提问，用于列表预览。"""
+    user_msgs = 0
+    assistant_msgs = 0
+    first_user = ""
+    if not path or not os.path.isfile(path):
+        return {"messages": 0, "user_messages": 0, "assistant_messages": 0, "preview": ""}
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            for line in f:
+                if '"message"' not in line:
+                    continue
+                try:
+                    obj = json.loads(line)
+                except ValueError:
+                    continue
+                if obj.get("type") != "message":
+                    continue
+                role = obj.get("role")
+                if role == "user":
+                    user_msgs += 1
+                elif role == "assistant":
+                    assistant_msgs += 1
+                else:
+                    continue
+                if role == "user" and not first_user:
+                    text = _user_visible_text(obj.get("content"))
+                    if text and not _looks_like_noise(text):
+                        first_user = text[:max_chars]
+    except OSError:
+        pass
+    return {
+        "messages": user_msgs + assistant_msgs,
+        "user_messages": user_msgs,
+        "assistant_messages": assistant_msgs,
+        "preview": first_user,
+    }
+
+
+_USER_QUERY_RE = re.compile(r"<user_query\b[^>]*>(.*?)</user_query\s*>", re.IGNORECASE | re.DOTALL)
+
+
+def _message_text(content):
+    if isinstance(content, str):
+        return content.strip()
+    if isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, dict):
+                if item.get("type") not in (None, "input_text", "output_text", "text"):
+                    continue
+                t = item.get("text")
+                if isinstance(t, str) and t.strip():
+                    parts.append(t.strip())
+            elif isinstance(item, str) and item.strip():
+                parts.append(item.strip())
+        return " ".join(parts).strip()
+    return ""
+
+
+def _user_visible_text(content):
+    """提取用户真实输入：优先取 <user_query> 内容，其次剥离注入块。"""
+    raw = _message_text(content)
+    if not raw:
+        return ""
+    m = _USER_QUERY_RE.search(raw)
+    if m:
+        inner = _TAG_RE.sub(" ", m.group(1))
+        inner = " ".join(x.strip() for x in inner.splitlines() if x.strip())
+        if inner:
+            return inner
+    return _strip_injected_context(raw)
+
+
+_INJECTED_BLOCK_RE = re.compile(
+    r"<(system-reminder|user_info|identity_context|project_context|memory|additional-data|"
+    r"wb-browser-comments|available_deferred_tools|connector-status|visualizer_theme_contract|"
+    r"personal_files_safety|regional_conventions|working_modes|agent_loop|result_presentation|"
+    r"final_answer_instructions|automations|tool_use|search_routing|agent_mail|instructions_for_visualizer|"
+    r"tone_and_style|content_policy|response_language|task_management|asking_questions|"
+    r"tool_usage_policy|app_development_routing|office_skill_routing|workbuddy_html_routing|"
+    r"library_routing|mcp_configuration|plugin_management|expert_management|browser_and_computer_use|"
+    r"html_validation|agent_skills|compact-summary|user_query|skill)\b[^>]*>.*?</\1\s*>",
+    re.IGNORECASE | re.DOTALL,
+)
+_TAG_RE = re.compile(r"<[^>]{1,200}>")
+_TIME_LIKE_RE = re.compile(
+    r"^\s*(?:(?:Monday|Tuesday|Wednesday|Thursday|Friday|Saturday|Sunday),?\s+)?"
+    r"(?:January|February|March|April|May|June|July|August|September|October|November|December)\s+\d{1,2},\s+\d{4}"
+    r"(?:\s+at\s+\d{1,2}:\d{2}(?::\d{2})?(?:\s*[A-Z+-]+)?)?\s*$",
+    re.IGNORECASE,
+)
+
+
+def _strip_injected_context(text):
+    """去掉随消息注入的上下文块与标签，只保留用户真实输入。"""
+    if not text:
+        return ""
+    out = _INJECTED_BLOCK_RE.sub(" ", text)
+    out = _TAG_RE.sub(" ", out)
+    lines = [ln.strip() for ln in out.splitlines()]
+    lines = [ln for ln in lines if ln and not _TIME_LIKE_RE.match(ln)]
+    return " ".join(lines).strip()
+
+
+def _looks_like_noise(text):
+    if not text:
+        return True
+    if len(text) < 2:
+        return True
+    if _TIME_LIKE_RE.match(text):
+        return True
+    lowered = text.lower()
+    for marker in ("system-reminder", "user_info", "current_time", "workspace folder", "ide theme"):
+        if marker in lowered:
+            return True
+    return False
+
+
+def _discover_local_accounts():
+    """扫描本机数据库，找出所有留有本地会话的账号（含未绑定的）。"""
+    reg = load_registry()
+    by_uid = {}
+    for entry in reg.get("accounts", []):
+        uid = str(entry.get("uid") or "")
+        if uid:
+            by_uid[uid] = entry
+    cur = current_uid()
+    rows = []
+    try:
+        con = _open_db_readonly()
+    except ToolError:
+        con = None
+    if con is not None:
+        try:
+            rows = con.execute(
+                "SELECT user_id, COUNT(*), MAX(updated_at) FROM sessions "
+                "WHERE transport = 'local' AND (deleted_at IS NULL OR deleted_at IN ('', '-1')) "
+                "GROUP BY user_id"
+            ).fetchall()
+        except sqlite3.Error:
+            rows = []
+        finally:
+            con.close()
+    items = []
+    seen = set()
+    for uid, count, last in rows:
+        uid = str(uid or "")
+        if not uid:
+            continue
+        seen.add(uid)
+        entry = by_uid.get(uid)
+        items.append({
+            "uid": uid,
+            "name": entry.get("name") if entry else None,
+            "nickname": entry.get("nickname") if entry else None,
+            "bound": bool(entry),
+            "active": uid == cur,
+            "session_count": int(count or 0),
+            "last_updated": last,
+            "last_updated_text": fmt_ms(last) if last else "",
+        })
+    # 注册表里有、但本机没有会话的账号也列出来，便于作为迁移目标
+    for uid, entry in by_uid.items():
+        if uid in seen:
+            continue
+        items.append({
+            "uid": uid,
+            "name": entry.get("name"),
+            "nickname": entry.get("nickname"),
+            "bound": True,
+            "active": uid == cur,
+            "session_count": 0,
+            "last_updated": 0,
+            "last_updated_text": "",
+        })
+    items.sort(key=lambda x: (not x["active"], not x["bound"], -(x["last_updated"] or 0)))
+    for it in items:
+        it["label"] = _account_label(it)
+    return items
+
+
+def _account_label(item):
+    name = item.get("name")
+    nick = item.get("nickname")
+    if name and nick:
+        return "%s（%s）" % (name, nick)
+    if name:
+        return name
+    if nick:
+        return "%s" % nick
+    return "未绑定账号 %s" % str(item.get("uid") or "")[:8]
+
+
+def _list_sessions(uid, limit=None, with_brief=False):
+    con = _open_db_readonly()
+    try:
+        sql = (
+            "SELECT s.id, s.title, s.custom_title, s.updated_at, s.created_at, s.cwd, s.space_id, sp.name AS space_name "
+            "FROM sessions s LEFT JOIN spaces sp ON s.space_id = sp.id "
+            "WHERE s.user_id = ? AND s.transport = 'local' "
+            "AND (s.deleted_at IS NULL OR s.deleted_at IN ('', '-1')) "
+            "ORDER BY s.updated_at DESC"
+        )
+        rows = con.execute(sql, (uid,)).fetchall()
+    except sqlite3.Error as e:
+        raise ToolError("DB_ERROR", "查询会话失败：%s" % e)
+    finally:
+        con.close()
+    if limit:
+        rows = rows[:limit]
+    transcripts = _find_transcripts([r[0] for r in rows])
+    items = []
+    for idx, r in enumerate(rows, 1):
+        sid, title, custom_title, updated_at, created_at, cwd, space_id, space_name = r
+        item = {
+            "index": idx,
+            "id": sid,
+            "title": custom_title or title or "(无标题)",
+            "updated_at": updated_at,
+            "updated": fmt_ms(updated_at),
+            "created": fmt_ms(created_at),
+            "cwd": cwd or "",
+            "space": space_name or "",
+            "has_transcript": sid in transcripts,
+            "uid": uid,
+        }
+        if with_brief:
+            item.update(_transcript_brief(transcripts.get(sid)))
+        items.append(item)
+    return items
+
+
+def _target_uid_for_account(name):
+    reg = load_registry()
+    entry = find_entry(reg, name)
+    if not entry:
+        raise ToolError("ACCOUNT_NOT_FOUND", "未找到目标账号「%s」，请先用 accounts bind 绑定" % name)
+    return entry
+
+
+def cmd_sessions_list(args):
+    if args.account:
+        ctx = resolve_account(args.account)
+    else:
+        ctx = resolve_account(None)
+    items = _list_sessions(ctx["uid"], args.limit)
+    return emit({
+        "ok": True,
+        "account": account_brief(ctx),
+        "total": len(items),
+        "sessions": items,
+        "usage_hint": "迁移时使用 sessions migrate --to <目标账号> --ids <id1,id2> 或 --all；可用 --dry-run 预览",
+    })
+
+
+def _backup_db(dst_path):
+    db = db_file()
+    ensure_dir(os.path.dirname(dst_path))
+    src = sqlite3.connect("file:%s?mode=ro" % db.replace("?", "%3F"), uri=True)
+    dst = sqlite3.connect(dst_path)
+    try:
+        with dst:
+            src.backup(dst)
+    finally:
+        dst.close()
+        src.close()
+
+
+RAW_JSON_RE = re.compile(r"<!--\s*RAW_JSON_START(.*?)RAW_JSON_END\s*-->", re.DOTALL)
+SPACE_LIVE_SQL = "(deleted_at IS NULL OR deleted_at IN ('', '-1'))"
+
+
+def memory_dir():
+    return os.path.join(workbuddy_root(), "memory")
+
+
+def connectors_dir():
+    return os.path.join(workbuddy_root(), "connectors")
+
+
+def _new_stamp():
+    now = datetime.now()
+    return "%s-%03d" % (now.strftime("%Y%m%d-%H%M%S"), now.microsecond // 1000)
+
+
+def write_text_atomic(path, text, encoding="utf-8", errors="surrogateescape"):
+    ensure_dir(os.path.dirname(path) or ".")
+    fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=".tmp-", suffix=".txt")
+    try:
+        with os.fdopen(fd, "w", encoding=encoding, errors=errors, newline="") as f:
+            f.write(text)
+        os.replace(tmp, path)
+    finally:
+        if os.path.exists(tmp):
+            try:
+                os.remove(tmp)
+            except OSError:
+                pass
+
+
+def _backup_file(path, stamp, tag):
+    if not os.path.isfile(path):
+        return None
+    ensure_dir(backups_dir())
+    dst = os.path.join(backups_dir(), "%s-%s%s" % (tag, stamp, os.path.splitext(path)[1] or ".bak"))
+    shutil.copy2(path, dst)
+    return dst
+
+
+def _deep_merge_dict(source, target, path="", stats=None):
+    """目标已有配置保留不动；目标缺失或为空壳时从源补齐；真冲突只记录。"""
+    if stats is None:
+        stats = {"added": [], "conflicts": []}
+    for k, v in source.items():
+        here = "%s.%s" % (path, k) if path else str(k)
+        cur = target.get(k) if k in target else None
+        if k not in target or cur is None or cur == "" or cur == [] or cur == {}:
+            target[k] = v
+            stats["added"].append(here)
+        elif isinstance(v, dict) and isinstance(cur, dict):
+            _deep_merge_dict(v, cur, here, stats)
+        elif v != cur:
+            stats["conflicts"].append(here)
+    return stats
+
+
+def _memory_blocks(content):
+    blocks = []
+    for m in RAW_JSON_RE.finditer(content or ""):
+        try:
+            data = json.loads(m.group(1).strip())
+        except ValueError:
+            continue
+        blk = data.get("memoryBlock", "") if isinstance(data, dict) else ""
+        if blk:
+            blocks.append(blk)
+    return blocks
+
+
+def _merge_memory(source_uid, target_uid, stamp):
+    """长期记忆追加去重合并（RAW_JSON memoryBlock 语义块；无块时按行去重）。"""
+    src_file = os.path.join(memory_dir(), "%s_memory.md" % source_uid)
+    if not os.path.isfile(src_file):
+        return None
+    dst_file = os.path.join(memory_dir(), "%s_memory.md" % target_uid)
+    rec = {
+        "source_file": src_file, "target_file": dst_file, "backup": None,
+        "existed_before": os.path.isfile(dst_file), "status": "skipped", "appended_blocks": 0,
+    }
+    try:
+        with open(src_file, "r", encoding="utf-8", errors="surrogateescape") as f:
+            src_content = f.read().strip()
+    except OSError as e:
+        rec["status"] = "error"
+        rec["warning"] = "读取源账号记忆失败：%s" % short(e)
+        return rec
+    if not src_content:
+        return rec
+    ensure_dir(memory_dir())
+    if not rec["existed_before"]:
+        try:
+            write_text_atomic(dst_file, src_content)
+            rec["status"] = "copied"
+        except OSError as e:
+            rec["status"] = "error"
+            rec["warning"] = "写入目标记忆失败：%s" % short(e)
+        return rec
+    rec["backup"] = _backup_file(dst_file, stamp, "memory")
+    try:
+        with open(dst_file, "r", encoding="utf-8", errors="surrogateescape") as f:
+            dst_content = f.read().strip()
+    except OSError as e:
+        rec["status"] = "error"
+        rec["warning"] = "读取目标记忆失败：%s" % short(e)
+        return rec
+    src_blocks = _memory_blocks(src_content)
+    dst_blocks = _memory_blocks(dst_content)
+    if src_blocks and dst_blocks:
+        pending = [b for b in src_blocks if b.strip() and b not in dst_blocks]
+        if not pending:
+            rec["status"] = "duplicate"
+            return rec
+        pending_set = set(pending)
+        chunks = []
+        for m in RAW_JSON_RE.finditer(src_content):
+            try:
+                data = json.loads(m.group(1).strip())
+            except ValueError:
+                continue
+            if isinstance(data, dict) and data.get("memoryBlock", "") in pending_set:
+                chunks.append(m.group(0))
+        if not chunks:
+            rec["status"] = "duplicate"
+            return rec
+        new_content = dst_content + "\n\n---\n## 迁移自 %s\n\n" % source_uid[:12] + "\n\n".join(chunks) + "\n"
+        rec["appended_blocks"] = len(chunks)
+    else:
+        src_lines = src_content.split("\n")
+        dst_lines = set(dst_content.split("\n"))
+        new_lines = [x for x in src_lines if x.strip() and x not in dst_lines]
+        if not new_lines:
+            rec["status"] = "duplicate"
+            return rec
+        new_content = dst_content + "\n\n---\n## 迁移自 %s\n\n" % source_uid[:12] + "\n".join(new_lines) + "\n"
+        rec["appended_blocks"] = len(new_lines)
+    try:
+        write_text_atomic(dst_file, new_content)
+        rec["status"] = "appended"
+    except OSError as e:
+        rec["status"] = "error"
+        rec["warning"] = "写入目标记忆失败：%s" % short(e)
+    return rec
+
+
+CONNECTOR_FILES = ("mcp.json", "connector-states.json", "connector-states.v3.json")
+
+
+def _merge_connectors(source_uid, target_uid, stamp):
+    """连接器状态深度合并（目标已有项保留，只补目标没有/为空的项）。"""
+    src_dir = os.path.join(connectors_dir(), source_uid)
+    if not os.path.isdir(src_dir):
+        return None
+    dst_dir = os.path.join(connectors_dir(), target_uid)
+    rec = {"files": [], "added": 0, "copied_files": 0, "conflicts": [], "warnings": []}
+    for fname in CONNECTOR_FILES:
+        sp = os.path.join(src_dir, fname)
+        if not os.path.isfile(sp):
+            continue
+        dp = os.path.join(dst_dir, fname)
+        src_data = read_json(sp)
+        if not isinstance(src_data, dict):
+            rec["warnings"].append("源账号 %s 解析失败，已跳过" % fname)
+            continue
+        item = {
+            "file": fname, "backup": None, "existed_before": os.path.isfile(dp),
+            "copied": False, "added": 0, "conflicts": [],
+        }
+        if not item["existed_before"]:
+            try:
+                write_json_atomic(dp, src_data)
+                item["copied"] = True
+                rec["copied_files"] += 1
+            except OSError as e:
+                rec["warnings"].append("写入 %s 失败：%s" % (fname, short(e)))
+                continue
+            rec["files"].append(item)
+            continue
+        dst_data = read_json(dp)
+        if not isinstance(dst_data, dict):
+            rec["warnings"].append("目标账号 %s 解析失败，未改动" % fname)
+            continue
+        before = json.dumps(dst_data, sort_keys=True, ensure_ascii=False)
+        stats = _deep_merge_dict(src_data, dst_data)
+        after = json.dumps(dst_data, sort_keys=True, ensure_ascii=False)
+        item["conflicts"] = stats["conflicts"][:20]
+        if after != before:
+            try:
+                item["backup"] = _backup_file(dp, stamp, "connectors-" + fname.replace(".", "_"))
+                write_json_atomic(dp, dst_data)
+                item["added"] = len(stats["added"])
+                rec["added"] += len(stats["added"])
+            except OSError as e:
+                rec["warnings"].append("写入 %s 失败：%s" % (fname, short(e)))
+        if stats["conflicts"]:
+            rec["conflicts"].extend(stats["conflicts"][:20])
+        rec["files"].append(item)
+    return rec
+
+
+def _reset_cloud_mapping(selected, source_uid, stamp):
+    """删除所选会话在 edge-sync 映射表中的旧账号通道记录，让云端按新账号重传。"""
+    results = {"dbs": [], "deleted_mapping": 0, "deleted_image": 0, "backup_dir": None, "warnings": []}
+    files = sorted(glob.glob(os.path.join(workbuddy_root(), "edge-sync-mapping*.db")))
+    if not files or not selected:
+        return results
+    ph = ",".join("?" * len(selected))
+    channel = "convmsg:%s" % source_uid
+    for dbp in files:
+        if not os.path.isfile(dbp):
+            continue
+        name = os.path.basename(dbp)
+        con = None
+        try:
+            con = sqlite3.connect(dbp, timeout=8, isolation_level=None)
+            con.execute("PRAGMA busy_timeout=8000")
+            tabs = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+            if "edge_sync_mapping" not in tabs:
+                continue
+            map_rows = [list(r) for r in con.execute(
+                "SELECT session_id, conversation_id, msg_channel, created_at FROM edge_sync_mapping "
+                "WHERE session_id IN (%s) AND msg_channel = ?" % ph, list(selected) + [channel]).fetchall()]
+            img_rows = []
+            has_image = "edge_sync_image_mapping" in tabs
+            if has_image:
+                img_rows = [list(r) for r in con.execute(
+                    "SELECT blob_id, cos_uri, session_id, created_at FROM edge_sync_image_mapping "
+                    "WHERE session_id IN (%s)" % ph, list(selected)).fetchall()]
+            if not map_rows and not img_rows:
+                continue
+            if results["backup_dir"] is None:
+                results["backup_dir"] = os.path.join(backups_dir(), "edge-sync-%s" % stamp)
+            ensure_dir(results["backup_dir"])
+            for suffix in ("", "-wal", "-shm"):
+                src = dbp + suffix
+                if os.path.isfile(src):
+                    try:
+                        shutil.copy2(src, os.path.join(results["backup_dir"], name + suffix))
+                    except OSError as e:
+                        results["warnings"].append("%s 备份失败：%s" % (name, short(e)))
+            if map_rows:
+                con.execute("BEGIN IMMEDIATE")
+                cur = con.execute(
+                    "DELETE FROM edge_sync_mapping WHERE session_id IN (%s) AND msg_channel = ?" % ph,
+                    list(selected) + [channel])
+                results["deleted_mapping"] += cur.rowcount
+                con.execute("COMMIT")
+            if img_rows:
+                con.execute("BEGIN IMMEDIATE")
+                cur = con.execute(
+                    "DELETE FROM edge_sync_image_mapping WHERE session_id IN (%s)" % ph, list(selected))
+                results["deleted_image"] += cur.rowcount
+                con.execute("COMMIT")
+            try:
+                con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
+            except sqlite3.Error:
+                pass
+            results["dbs"].append({
+                "name": name, "mapping_rows": map_rows, "image_rows": img_rows,
+                "has_image_table": has_image,
+            })
+        except sqlite3.Error as e:
+            try:
+                con.execute("ROLLBACK")
+            except Exception:  # noqa: BLE001
+                pass
+            results["warnings"].append("%s 处理失败：%s" % (name, short(e)))
+        finally:
+            if con is not None:
+                try:
+                    con.close()
+                except Exception:  # noqa: BLE001
+                    pass
+    return results
+
+
+def _space_plan_apply(con, source_uid, target_uid, selected, membership, now_ms):
+    """在事务内处理空间归属：独占空间改归属；与目标同名则合并（会话改指、文件夹并入、源软删）。"""
+    tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+    has_folders = "space_folders" in tables
+    has_activity = "last_activity_at" in [r[1] for r in con.execute("PRAGMA table_info(spaces)").fetchall()]
+    moved, merged, skipped = [], [], []
+    for sid, member_ids in membership.items():
+        if not member_ids or any(x not in selected for x in member_ids):
+            skipped.append(sid)
+            continue
+        srow = con.execute("SELECT id, name, deleted_at FROM spaces WHERE id = ? AND user_id = ?", (sid, source_uid)).fetchone()
+        if not srow:
+            continue
+        same = None
+        if srow[1] is not None:
+            same = con.execute(
+                "SELECT id FROM spaces WHERE user_id = ? AND name = ? AND " + SPACE_LIVE_SQL + " LIMIT 1",
+                (target_uid, srow[1])).fetchone()
+        if same:
+            tid = same[0]
+            folders_before = []
+            target_paths = []
+            if has_folders:
+                folders_before = [list(r) for r in con.execute(
+                    "SELECT path, sort_order, type, display_name FROM space_folders WHERE space_id = ?", (sid,)).fetchall()]
+                target_paths = [r[0] for r in con.execute(
+                    "SELECT path FROM space_folders WHERE space_id = ?", (tid,)).fetchall()]
+                for path, _so, _ftype, _dname in folders_before:
+                    if path in target_paths:
+                        con.execute("DELETE FROM space_folders WHERE space_id = ? AND path = ?", (sid, path))
+                    else:
+                        con.execute("UPDATE space_folders SET space_id = ? WHERE space_id = ? AND path = ?", (tid, sid, path))
+            con.execute("UPDATE sessions SET space_id = ? WHERE space_id = ? AND user_id = ?", (tid, sid, target_uid))
+            if has_activity:
+                a = con.execute(
+                    "SELECT MAX(v) FROM (SELECT last_activity_at AS v FROM spaces WHERE id = ? "
+                    "UNION ALL SELECT last_activity_at FROM spaces WHERE id = ?)", (tid, sid)).fetchone()[0]
+                if a is not None:
+                    con.execute("UPDATE spaces SET last_activity_at = MAX(COALESCE(last_activity_at, 0), ?) WHERE id = ?", (a, tid))
+            con.execute("UPDATE spaces SET deleted_at = ?, updated_at = ? WHERE id = ?", (now_ms, now_ms, sid))
+            merged.append({
+                "source_space": sid, "target_space": tid, "name": srow[1] or "",
+                "session_ids": member_ids, "folders_before": folders_before,
+                "target_paths_before": target_paths, "deleted_at_before": srow[2],
+            })
+        else:
+            con.execute("UPDATE spaces SET user_id = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+                        (target_uid, now_ms, sid, source_uid))
+            moved.append(sid)
+    return moved, merged, skipped
+
+
+def perform_migration(source_uid, source_name, target_uid, target_name, selected, preview, opts):
+    """执行一次迁移（带备份）。opts: spaces/memory/connectors/automations/cloud_mapping 布尔开关。"""
+    stamp = _new_stamp()
+    ensure_dir(backups_dir())
+    backup_path = os.path.join(backups_dir(), "workbuddy-%s.db" % stamp)
+    try:
+        _backup_db(backup_path)
+    except (sqlite3.Error, OSError) as e:
+        raise ToolError("BACKUP_FAILED", "数据库备份失败，已取消迁移：%s" % e)
+
+    selected = list(selected)
+    moved = 0
+    switch_ids = []
+    auto_ids = []
+    moved_spaces, merged_spaces, skipped_spaces = [], [], []
+    con = sqlite3.connect(db_file(), timeout=10, isolation_level=None)
+    try:
+        con.execute("PRAGMA busy_timeout=10000")
+        ph = ",".join("?" * len(selected))
+        rows = con.execute(
+            "SELECT id, title, custom_title, updated_at, space_id FROM sessions "
+            "WHERE id IN (%s) AND user_id = ? AND transport = 'local' AND " % ph + LIVE_SQL,
+            selected + [source_uid]).fetchall()
+        if len(rows) != len(selected):
+            found = {r[0] for r in rows}
+            missing = [x for x in selected if x not in found]
+            raise ToolError("SESSION_CHANGED", "以下对话已不属于来源账号或已被删除，已取消迁移：%s" % ", ".join(short(x, 40) for x in missing[:8]))
+        space_ids = sorted({r[4] for r in rows if r[4]})
+        membership = {}
+        for sid in space_ids:
+            membership[sid] = [x[0] for x in con.execute(
+                "SELECT id FROM sessions WHERE space_id = ? AND user_id = ? AND transport = 'local' AND " + LIVE_SQL,
+                (sid, source_uid)).fetchall()]
+        tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        has_switch = "session_model_switch_events" in tables
+        has_auto = False
+        if "automations" in tables:
+            has_auto = "owner_user_id" in [r[1] for r in con.execute("PRAGMA table_info(automations)").fetchall()]
+        now_ms = int(time.time() * 1000)
+        con.execute("BEGIN IMMEDIATE")
+        cur = con.execute("UPDATE sessions SET user_id = ? WHERE id IN (%s) AND user_id = ?" % ph, [target_uid] + selected + [source_uid])
+        moved = cur.rowcount
+        if has_switch:
+            ev_ids = [r[0] for r in con.execute(
+                "SELECT id FROM session_model_switch_events WHERE user_id = ? AND session_id IN (%s)" % ph,
+                [source_uid] + selected).fetchall()]
+            if ev_ids:
+                con.execute("UPDATE session_model_switch_events SET user_id = ? WHERE id IN (%s)" % ",".join("?" * len(ev_ids)),
+                            [target_uid] + ev_ids)
+                switch_ids = ev_ids
+        if opts.get("spaces"):
+            moved_spaces, merged_spaces, skipped_spaces = _space_plan_apply(
+                con, source_uid, target_uid, selected, membership, now_ms)
+        if opts.get("automations") and has_auto:
+            auto_ids = [r[0] for r in con.execute("SELECT id FROM automations WHERE owner_user_id = ?", (source_uid,)).fetchall()]
+            if auto_ids:
+                con.execute("UPDATE automations SET owner_user_id = ? WHERE owner_user_id = ?", (target_uid, source_uid))
+        con.execute("COMMIT")
+    except sqlite3.OperationalError as e:
+        try:
+            con.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        raise ToolError(
+            "DB_LOCKED",
+            "写入数据库失败（%s）。请稍后重试；数据库已先备份到 %s" % (e, backup_path),
+        )
+    except sqlite3.Error as e:
+        try:
+            con.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        raise ToolError("DB_ERROR", "迁移失败已回滚：%s" % e)
+    except ToolError:
+        try:
+            con.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        raise
+    finally:
+        con.close()
+
+    warnings = []
+    memory_rec = None
+    conn_rec = None
+    map_rec = None
+    if opts.get("memory"):
+        try:
+            memory_rec = _merge_memory(source_uid, target_uid, stamp)
+        except Exception as e:  # noqa: BLE001
+            warnings.append("记忆合并失败：%s" % short(e))
+    if opts.get("connectors"):
+        try:
+            conn_rec = _merge_connectors(source_uid, target_uid, stamp)
+        except Exception as e:  # noqa: BLE001
+            warnings.append("连接器合并失败：%s" % short(e))
+    if opts.get("cloud_mapping"):
+        try:
+            map_rec = _reset_cloud_mapping(selected, source_uid, stamp)
+        except Exception as e:  # noqa: BLE001
+            warnings.append("云端映射重置失败：%s" % short(e))
+
+    manifest = {
+        "version": 2,
+        "created_at": now_iso(),
+        "from": {"uid": source_uid, "name": source_name},
+        "to": {"uid": target_uid, "name": target_name},
+        "session_ids": selected,
+        "sessions": preview,
+        "moved": moved,
+        "switch_event_ids": switch_ids,
+        "moved_spaces": moved_spaces,
+        "merged_spaces": merged_spaces,
+        "skipped_spaces": skipped_spaces,
+        "automation_ids": auto_ids,
+        "memory": memory_rec,
+        "connectors": conn_rec,
+        "cloud_mapping": map_rec,
+        "options": {k: bool(opts.get(k)) for k in ("spaces", "memory", "connectors", "automations", "cloud_mapping")},
+        "db_backup": backup_path,
+        "warnings": warnings,
+        "rolled_back_at": None,
+    }
+    manifest_path = os.path.join(backups_dir(), "migrate-%s.json" % stamp)
+    write_json_atomic(manifest_path, manifest)
+    return manifest, manifest_path
+
+
+def _migration_report(m):
+    bits = ["已迁移 %d 个对话" % m.get("moved", 0)]
+    if m.get("moved_spaces"):
+        bits.append("空间归属 %d 个" % len(m["moved_spaces"]))
+    if m.get("merged_spaces"):
+        bits.append("同名空间合并 %d 个" % len(m["merged_spaces"]))
+    if m.get("skipped_spaces"):
+        bits.append("跳过含未选会话的空间 %d 个" % len(m["skipped_spaces"]))
+    mem = m.get("memory")
+    if isinstance(mem, dict) and mem.get("status") in ("appended", "copied"):
+        bits.append("记忆%s %d 块" % ("复制" if mem["status"] == "copied" else "追加", mem.get("appended_blocks") or 0))
+    elif isinstance(mem, dict) and mem.get("status") == "duplicate":
+        bits.append("记忆无新增")
+    conn = m.get("connectors")
+    if isinstance(conn, dict):
+        if conn.get("copied_files"):
+            bits.append("连接器文件复制 %d 个" % conn["copied_files"])
+        if conn.get("added"):
+            bits.append("连接器配置补充 %d 项" % conn["added"])
+        if conn.get("conflicts"):
+            bits.append("连接器冲突 %d 处（保留目标）" % len(conn["conflicts"]))
+    if m.get("automation_ids"):
+        bits.append("自动化任务归属 %d 个" % len(m["automation_ids"]))
+    cm = m.get("cloud_mapping")
+    if isinstance(cm, dict) and (cm.get("deleted_mapping") or cm.get("deleted_image")):
+        bits.append("云端映射重置 %d 条" % ((cm.get("deleted_mapping") or 0) + (cm.get("deleted_image") or 0)))
+    return "；".join(bits)
+
+
+def _rollback_manifest(m, manifest_path):
+    from_uid = (m.get("from") or {}).get("uid")
+    to_uid = (m.get("to") or {}).get("uid")
+    ids = m.get("session_ids") or []
+    if not from_uid or not to_uid or not ids:
+        raise ToolError("BAD_MANIFEST", "迁移记录缺少必要字段：%s" % manifest_path)
+    warnings = []
+    reverted = 0
+    spaces_reverted = 0
+    merged_reverted = 0
+    con = sqlite3.connect(db_file(), timeout=10, isolation_level=None)
+    try:
+        con.execute("PRAGMA busy_timeout=10000")
+        tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+        ph = ",".join("?" * len(ids))
+        con.execute("BEGIN IMMEDIATE")
+        cur = con.execute("UPDATE sessions SET user_id = ? WHERE id IN (%s) AND user_id = ?" % ph, [from_uid] + ids + [to_uid])
+        reverted = cur.rowcount
+        ev_ids = m.get("switch_event_ids") or []
+        if ev_ids and "session_model_switch_events" in tables:
+            con.execute("UPDATE session_model_switch_events SET user_id = ? WHERE id IN (%s) AND user_id = ?" % ",".join("?" * len(ev_ids)),
+                        [from_uid] + ev_ids + [to_uid])
+        auto_ids = m.get("automation_ids") or []
+        if auto_ids and "automations" in tables:
+            con.execute("UPDATE automations SET owner_user_id = ? WHERE id IN (%s) AND owner_user_id = ?" % ",".join("?" * len(auto_ids)),
+                        [from_uid] + auto_ids + [to_uid])
+        for sid in m.get("moved_spaces") or []:
+            sc = con.execute("UPDATE spaces SET user_id = ? WHERE id = ? AND user_id = ?", (from_uid, sid, to_uid))
+            spaces_reverted += sc.rowcount
+        for item in m.get("merged_spaces") or []:
+            src_sp = item.get("source_space")
+            dst_sp = item.get("target_space")
+            sids = item.get("session_ids") or []
+            if sids and src_sp and dst_sp:
+                ph2 = ",".join("?" * len(sids))
+                con.execute("UPDATE sessions SET space_id = ? WHERE space_id = ? AND id IN (%s)" % ph2, [src_sp, dst_sp] + sids)
+            con.execute("UPDATE spaces SET deleted_at = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+                        (item.get("deleted_at_before"), int(time.time() * 1000), src_sp, from_uid))
+            if "space_folders" in tables:
+                tbefore = set(item.get("target_paths_before") or [])
+                for path, so, ftype, dname in (item.get("folders_before") or []):
+                    if path in tbefore:
+                        con.execute("INSERT INTO space_folders (space_id, path, sort_order, type, display_name) VALUES (?,?,?,?,?)",
+                                    (src_sp, path, so, ftype, dname))
+                    else:
+                        con.execute("DELETE FROM space_folders WHERE space_id = ? AND path = ?", (dst_sp, path))
+                        con.execute("INSERT INTO space_folders (space_id, path, sort_order, type, display_name) VALUES (?,?,?,?,?)",
+                                    (src_sp, path, so, ftype, dname))
+            merged_reverted += 1
+        con.execute("COMMIT")
+    except sqlite3.Error as e:
+        try:
+            con.execute("ROLLBACK")
+        except sqlite3.Error:
+            pass
+        raise ToolError("DB_ERROR", "回滚数据库失败：%s" % e)
+    finally:
+        con.close()
+
+    mem = m.get("memory")
+    if isinstance(mem, dict) and mem.get("target_file"):
+        try:
+            if mem.get("backup") and os.path.isfile(mem["backup"]):
+                shutil.copy2(mem["backup"], mem["target_file"])
+            elif not mem.get("existed_before") and os.path.isfile(mem["target_file"]):
+                os.remove(mem["target_file"])
+        except OSError as e:
+            warnings.append("恢复目标记忆失败：%s" % short(e))
+    conn_rec = m.get("connectors")
+    if isinstance(conn_rec, dict):
+        for item in conn_rec.get("files") or []:
+            fname = item.get("file")
+            if not fname:
+                continue
+            dp = os.path.join(connectors_dir(), to_uid, fname)
+            try:
+                if item.get("backup") and os.path.isfile(item["backup"]):
+                    shutil.copy2(item["backup"], dp)
+                elif not item.get("existed_before") and os.path.isfile(dp):
+                    os.remove(dp)
+            except OSError as e:
+                warnings.append("恢复连接器 %s 失败：%s" % (fname, short(e)))
+    cm = m.get("cloud_mapping")
+    if isinstance(cm, dict):
+        for db_rec in cm.get("dbs") or []:
+            name = db_rec.get("name") or ""
+            dbp = os.path.join(workbuddy_root(), name)
+            if not name or not os.path.isfile(dbp):
+                continue
+            c = None
+            try:
+                c = sqlite3.connect(dbp, timeout=8, isolation_level=None)
+                c.execute("PRAGMA busy_timeout=8000")
+                tabs = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                if db_rec.get("mapping_rows") and "edge_sync_mapping" in tabs:
+                    for r in db_rec["mapping_rows"]:
+                        c.execute(
+                            "INSERT INTO edge_sync_mapping (session_id, conversation_id, msg_channel, created_at) "
+                            "SELECT ?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM edge_sync_mapping "
+                            "WHERE session_id IS ? AND conversation_id IS ? AND msg_channel IS ? AND created_at IS ?)",
+                            list(r) + list(r))
+                if db_rec.get("image_rows") and "edge_sync_image_mapping" in tabs:
+                    for r in db_rec["image_rows"]:
+                        c.execute(
+                            "INSERT INTO edge_sync_image_mapping (blob_id, cos_uri, session_id, created_at) "
+                            "SELECT ?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM edge_sync_image_mapping "
+                            "WHERE blob_id IS ? AND cos_uri IS ? AND session_id IS ? AND created_at IS ?)",
+                            list(r) + list(r))
+            except sqlite3.Error as e:
+                warnings.append("恢复云端映射 %s 失败：%s" % (name, short(e)))
+            finally:
+                if c is not None:
+                    try:
+                        c.close()
+                    except Exception:  # noqa: BLE001
+                        pass
+    m["rolled_back_at"] = now_iso()
+    m["rollback_warnings"] = warnings
+    write_json_atomic(manifest_path, m)
+    return {
+        "reverted": reverted,
+        "spaces_reverted": spaces_reverted + merged_reverted,
+        "merged_spaces_reverted": merged_reverted,
+        "warnings": warnings,
+    }
+
+
+def _source_brief(ctx):
+    """来源账号摘要；对没有登录凭据的未绑定账号也能安全返回。"""
+    if isinstance(ctx, dict) and "account" not in ctx:
+        return {
+            "name": ctx.get("name"),
+            "uid": ctx.get("uid"),
+            "nickname": ctx.get("nickname"),
+            "bound": bool(ctx.get("bound")),
+        }
+    brief = account_brief(ctx)
+    brief["bound"] = True
+    return brief
+
+
+def _resolve_source(args):
+    """解析迁移来源：优先 --from-uid（本机任意账号），其次 --from 绑定账号名，缺省当前登录。"""
+    from_uid = str(getattr(args, "from_uid", "") or "").strip()
+    if from_uid:
+        known = {a["uid"]: a for a in _discover_local_accounts()}
+        info = known.get(from_uid)
+        if not info:
+            raise ToolError("ACCOUNT_NOT_FOUND", "本机没有 uid 为 %s 的账号会话记录" % short(from_uid, 40))
+        return {
+            "uid": from_uid,
+            "name": info.get("name") or _account_label(info),
+            "nickname": info.get("nickname"),
+            "bound": bool(info.get("bound")),
+            "active": bool(info.get("active")),
+        }
+    if getattr(args, "from_account", None):
+        return resolve_account(args.from_account)
+    return resolve_account(None)
+
+
+def cmd_sessions_migrate(args):
+    to_entry = _target_uid_for_account(args.to)
+    target_uid = to_entry["uid"]
+    from_ctx = _resolve_source(args)
+    source_uid = from_ctx["uid"]
+    if target_uid == source_uid:
+        raise ToolError("SAME_ACCOUNT", "来源账号与目标账号是同一个登录身份，无需迁移")
+
+    full = bool(getattr(args, "full", False))
+    opts = {
+        "spaces": bool(args.with_spaces or full),
+        "memory": bool(args.with_memory or full),
+        "connectors": bool(args.with_connectors or full),
+        "automations": bool(args.with_automations or full),
+        "cloud_mapping": bool(args.reset_cloud_mapping or full),
+    }
+
+    con = sqlite3.connect(db_file(), timeout=10, isolation_level=None)
+    try:
+        con.execute("PRAGMA busy_timeout=10000")
+        eligible = [r[0] for r in con.execute("SELECT id FROM sessions WHERE " + ELIGIBLE_SQL + " ORDER BY updated_at DESC", (source_uid,)).fetchall()]
+        title_rows = con.execute("SELECT id, title, custom_title, updated_at, space_id FROM sessions WHERE " + ELIGIBLE_SQL + " ORDER BY updated_at DESC", (source_uid,)).fetchall()
+    except sqlite3.Error as e:
+        con.close()
+        raise ToolError("DB_ERROR", "读取会话失败：%s" % e)
+    con.close()
+
+    title_map = {r[0]: (r[2] or r[1] or "(无标题)") for r in title_rows}
+    updated_map = {r[0]: r[3] for r in title_rows}
+    if args.all:
+        selected = list(eligible)
+    elif args.ids:
+        raw_ids = [x.strip() for chunk in args.ids for x in chunk.split(",") if x.strip()]
+        resolved = []
+        for val in raw_ids:
+            if val.isdigit() and int(val) <= len(eligible) and val not in eligible:
+                resolved.append(eligible[int(val) - 1])
+            else:
+                resolved.append(val)
+        selected = list(dict.fromkeys(resolved))
+        invalid = [s for s in selected if s not in eligible]
+        if invalid:
+            raise ToolError(
+                "INVALID_SESSION",
+                "以下会话不在可迁移范围（需属于来源账号且为本地未删除会话）：%s" % ", ".join(short(i, 40) for i in invalid[:10]),
+            )
+    else:
+        raise ToolError("NO_SELECTION", "请指定 --all（全部迁移）或 --ids <会话id/序号,...>（选择迁移）；先用 sessions list 查看")
+    if not selected:
+        raise ToolError("NO_SESSION", "来源账号没有可迁移的本地对话")
+
+    preview = [{"id": sid, "title": title_map.get(sid, ""), "updated": fmt_ms(updated_map.get(sid, 0))} for sid in selected]
+    extras = [k for k, v in opts.items() if v]
+    if args.dry_run:
+        return emit({
+            "ok": True,
+            "dry_run": True,
+            "from": _source_brief(from_ctx),
+            "to": {"name": to_entry["name"], "uid": target_uid, "nickname": to_entry.get("nickname")},
+            "count": len(selected),
+            "extras": extras,
+            "sessions": preview,
+            "report": "预览：将把 %d 个对话从「%s」迁移到「%s」%s（未执行）" % (
+                len(selected), from_ctx.get("name"), to_entry["name"],
+                ("，并携带：" + "、".join(extras)) if extras else ""),
+        })
+
+    manifest, manifest_path = perform_migration(
+        source_uid, from_ctx.get("name"), target_uid, to_entry["name"], selected, preview, opts)
+    report = "已将 %d 个对话从「%s」迁移到「%s」（%s）；原账号不再显示这些对话；备份：%s" % (
+        manifest["moved"], from_ctx.get("name"), to_entry["name"], _migration_report(manifest), manifest_path,
+    )
+    if manifest.get("warnings"):
+        report += "；注意：" + "；".join(manifest["warnings"])
+    return emit({
+        "ok": True,
+        "result": "MIGRATED",
+        "report": report,
+        "from": _source_brief(from_ctx),
+        "to": {"name": to_entry["name"], "uid": target_uid, "nickname": to_entry.get("nickname")},
+        "moved": manifest["moved"],
+        "sessions": preview,
+        "extras": {
+            "options": manifest["options"],
+            "spaces": {"moved": len(manifest.get("moved_spaces") or []), "merged": len(manifest.get("merged_spaces") or []), "skipped": len(manifest.get("skipped_spaces") or [])},
+            "memory": manifest.get("memory"),
+            "connectors": {k: v for k, v in (manifest.get("connectors") or {}).items() if k != "files"} if manifest.get("connectors") else None,
+            "automations": len(manifest.get("automation_ids") or []),
+            "cloud_mapping": {k: v for k, v in (manifest.get("cloud_mapping") or {}).items() if k != "dbs"} if manifest.get("cloud_mapping") else None,
+        },
+        "warnings": manifest.get("warnings") or [],
+        "manifest": manifest_path,
+        "db_backup": manifest["db_backup"],
+        "rollback_hint": "如需回滚：sessions rollback --manifest %s" % manifest_path,
+    })
+
+
+def cmd_sessions_rollback(args):
+    manifest_path = args.manifest
+    if not manifest_path:
+        ensure_dir(backups_dir())
+        files = sorted(
+            (os.path.join(backups_dir(), n) for n in os.listdir(backups_dir()) if n.startswith("migrate-") and n.endswith(".json")),
+            reverse=True,
+        )
+        for f in files:
+            m = read_json(f, None)
+            if isinstance(m, dict) and not m.get("rolled_back_at"):
+                manifest_path = f
+                break
+        if not manifest_path:
+            raise ToolError("NO_MANIFEST", "没有可回滚的迁移记录")
+    m = read_json(manifest_path, None)
+    if not isinstance(m, dict) or not m.get("session_ids") or not m.get("from") or not m.get("to"):
+        raise ToolError("BAD_MANIFEST", "迁移记录无效：%s" % manifest_path)
+    if m.get("rolled_back_at"):
+        raise ToolError("ALREADY_ROLLED_BACK", "该迁移记录已于 %s 回滚过：%s" % (m.get("rolled_back_at"), manifest_path))
+    res = _rollback_manifest(m, manifest_path)
+    report = "已回滚 %d 个对话到原账号「%s」" % (res["reverted"], (m.get("from") or {}).get("name"))
+    if res.get("merged_spaces_reverted"):
+        report += "，并还原 %d 个同名空间合并" % res["merged_spaces_reverted"]
+    if res.get("warnings"):
+        report += "；注意：" + "；".join(res["warnings"])
+    return emit({
+        "ok": True,
+        "result": "ROLLED_BACK",
+        "report": report,
+        "reverted": res["reverted"],
+        "spaces_reverted": res["spaces_reverted"],
+        "merged_spaces_reverted": res.get("merged_spaces_reverted", 0),
+        "warnings": res.get("warnings") or [],
+        "manifest": manifest_path,
+    })
+
+
+# ---------------------------------------------------------------------------
+# 积分池与接力（临期优先排序；余额不足时交接对话与上下文到下一个账号）
+# ---------------------------------------------------------------------------
+DEFAULT_CONFIG = {"relay_auto": False, "relay_threshold": 30.0, "relay_every_min": 5.0}
+
+
+def config_path():
+    return os.path.join(data_dir(), "config.json")
+
+
+def load_config():
+    cfg = dict(DEFAULT_CONFIG)
+    raw = read_json(config_path(), None)
+    if isinstance(raw, dict):
+        if isinstance(raw.get("relay_auto"), bool):
+            cfg["relay_auto"] = raw["relay_auto"]
+        for k in ("relay_threshold", "relay_every_min"):
+            v = raw.get(k)
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                cfg[k] = float(v)
+    return cfg
+
+
+def save_config(cfg):
+    write_json_atomic(config_path(), cfg)
+
+
+def _pool_entry(ctx, name, active, bound):
+    rec = get_account_record(ctx["uid"]) or {}
+    entry = {
+        "name": name, "uid": ctx["uid"], "nickname": None, "active": bool(active), "bound": bool(bound),
+        "total": None, "subscription": "", "earliest_expiry": "", "earliest_remain": None,
+        "today_checked_in": None, "streak_days": None, "ok": False, "error": None,
+        "state": ACCOUNT_STATE_UNCHECKED, "error_code": None,
+        "needs_relogin": bool(rec.get("needs_relogin")),
+        "last_ok_at": rec.get("last_ok_at"), "last_credits": rec.get("last_credits"),
+    }
+    try:
+        entry["nickname"] = decrypt_nickname(ctx)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        credits = fetch_credits_snapshot(ctx)
+        entry["total"] = credits.get("total")
+        entry["subscription"] = credits.get("subscription") or ""
+        pkgs = credits.get("packages") or []
+        if pkgs:
+            first = pkgs[0]
+            entry["earliest_expiry"] = first.get("expire_at") or ""
+            entry["earliest_remain"] = first.get("remain")
+        entry["ok"] = True
+        entry["state"] = ACCOUNT_STATE_OK
+        if bound:
+            mark_account_auth(ctx["uid"], ACCOUNT_STATE_OK, ok_snapshot={
+                "total": credits.get("total"), "subscription": credits.get("subscription") or "",
+                "earliest_expiry": entry["earliest_expiry"], "earliest_remain": entry["earliest_remain"],
+            })
+    except ToolError as e:
+        entry["error"] = e.message
+        entry["error_code"] = e.code
+        if e.code == "AUTH_REJECTED":
+            entry["state"] = ACCOUNT_STATE_UNAUTHORIZED
+            entry["needs_relogin"] = True
+            if bound:
+                mark_account_auth(ctx["uid"], ACCOUNT_STATE_UNAUTHORIZED, error=e.message)
+        else:
+            entry["state"] = ACCOUNT_STATE_FAILED
+        return entry
+    try:
+        code, body = _checkin_status(build_headers(ctx), ctx["endpoint"])
+        if api_ok(code, body):
+            d = unwrap_data(body)
+            entry["today_checked_in"] = d.get("today_checked_in")
+            entry["streak_days"] = d.get("streak_days")
+    except ToolError:
+        pass
+    return entry
+
+
+def _pool_rank_key(e):
+    exp = e.get("earliest_expiry") or ""
+    return (0 if exp else 1, exp, -(float(e.get("total") or 0)))
+
+
+def _compute_pool(threshold=None):
+    """汇总当前登录 + 绑定账号的积分与到期，按「临期优先、余额其次」排序。"""
+    reg = load_registry()
+    cur_uid = current_uid()
+    entries = []
+    seen = set()
+    for entry in reg.get("accounts", []):
+        name = entry.get("name")
+        uid = entry.get("uid")
+        if uid in seen:
+            continue
+        try:
+            ctx = resolve_account(name)
+        except ToolError as e:
+            unauth = e.code in ("SNAPSHOT_MISSING", "SNAPSHOT_INVALID")
+            entries.append({
+                "name": name, "uid": uid, "nickname": entry.get("nickname"), "active": uid == cur_uid,
+                "bound": True, "total": None, "subscription": "", "earliest_expiry": "",
+                "earliest_remain": None, "today_checked_in": None, "streak_days": None,
+                "ok": False, "error": e.message, "error_code": e.code,
+                "state": ACCOUNT_STATE_UNAUTHORIZED if unauth else ACCOUNT_STATE_FAILED,
+                "needs_relogin": unauth,
+                "last_ok_at": entry.get("last_ok_at"), "last_credits": entry.get("last_credits"),
+            })
+            seen.add(uid)
+            continue
+        seen.add(uid)
+        entries.append(_pool_entry(ctx, name, ctx["uid"] == cur_uid, True))
+    if cur_uid and cur_uid not in seen:
+        try:
+            ctx = resolve_account(None)
+            ent = _pool_entry(ctx, (decrypt_nickname(ctx) or "当前登录"), True, False)
+            ent["is_current_login"] = True
+            entries.append(ent)
+        except ToolError as e:
+            entries.append({
+                "name": "当前登录", "uid": cur_uid, "nickname": None, "active": True, "bound": False,
+                "total": None, "subscription": "", "earliest_expiry": "", "earliest_remain": None,
+                "today_checked_in": None, "streak_days": None, "ok": False, "error": e.message,
+            })
+    return _pool_finalize(entries, threshold, cur_uid)
+
+
+def _pool_finalize(entries, threshold=None, cur_uid=None):
+    """对账号条目排序、标出接力顺位与下一站。"""
+    if cur_uid is None:
+        cur_uid = current_uid()
+    usable = [e for e in entries if e.get("ok") and e.get("total") is not None]
+    unusable = [e for e in entries if not (e.get("ok") and e.get("total") is not None)]
+    usable.sort(key=_pool_rank_key)
+    ranked = usable + unusable
+    for i, e in enumerate(usable, 1):
+        e["rank"] = i
+    if threshold is None:
+        threshold = float(load_config().get("relay_threshold") or 0)
+    next_entry = None
+    for e in usable:
+        if e.get("bound") and not e.get("active") and float(e.get("total") or 0) > threshold:
+            next_entry = e
+            break
+    if next_entry is not None:
+        next_entry["next"] = True
+    return {
+        "accounts": ranked,
+        "threshold": threshold,
+        "current_uid": cur_uid,
+        "relay_order": [e["name"] for e in usable if float(e.get("total") or 0) > 0],
+        "recommended_next": next_entry["name"] if next_entry else None,
+        "next_entry": next_entry,
+    }
+
+
+def _account_full(ctx, name, active, bound):
+    """读取单个账号的完整积分快照与签到状态（只查一次接口，供总览与账号池共用）。
+
+    状态四态（互斥）：
+      - ok            本轮成功读到积分
+      - unauthorized  已确认未授权（服务端 401/403），需要重新登录该账号
+      - failed        读取失败（网络、解密、接口异常等），不代表账号失效
+      - unchecked     本轮未发起检查（保留到发起前）
+    「上次读到过积分」（last_credits / last_ok_at）单独保留，与「本轮是否成功」不混用。
+    """
+    rec = get_account_record(ctx["uid"]) or {}
+    item = {
+        "name": name, "uid": ctx["uid"], "nickname": None,
+        "active": bool(active), "bound": bool(bound),
+        "ok": False, "error": None, "error_code": None,
+        "state": ACCOUNT_STATE_UNCHECKED, "checked_at": None,
+        "last_ok_at": rec.get("last_ok_at"), "last_credits": rec.get("last_credits"),
+        "needs_relogin": bool(rec.get("needs_relogin")),
+        "credits": None, "checkin": None,
+        "last_checkin_at": None, "last_checkin_result": None,
+    }
+    try:
+        item["nickname"] = decrypt_nickname(ctx)
+    except Exception:  # noqa: BLE001
+        pass
+    try:
+        build_headers(ctx)
+    except ToolError as e:
+        item["error"] = e.message
+        item["error_code"] = e.code
+        item["state"] = ACCOUNT_STATE_FAILED
+        item["checked_at"] = now_iso()
+        return item
+    try:
+        code, body = call_with_token_retry(ctx, lambda h: _checkin_status(h, ctx["endpoint"]))
+        if code in (401, 403):
+            raise ToolError("AUTH_REJECTED", "登录已失效（HTTP %s），请在 WorkBuddy 客户端重新登录" % code)
+        d = unwrap_data(body) if api_ok(code, body) else {}
+        item["checkin"] = {
+            "active": d.get("active"),
+            "today_checked_in": d.get("today_checked_in"),
+            "daily_credit": d.get("daily_credit"),
+            "today_credit": d.get("today_credit"),
+            "streak_days": d.get("streak_days"),
+            "total_credits": d.get("total_credits"),
+            "season": d.get("season"),
+            "end_time": d.get("end_time"),
+        }
+    except ToolError as e:
+        item["checkin_error"] = e.message
+    try:
+        item["credits"] = fetch_credits_snapshot(ctx)
+        item["ok"] = True
+        item["error"] = None
+        item["error_code"] = None
+        item["state"] = ACCOUNT_STATE_OK
+        item["needs_relogin"] = False
+        item["checked_at"] = now_iso()
+    except ToolError as e:
+        item["error"] = e.message
+        item["error_code"] = e.code
+        item["checked_at"] = now_iso()
+        if e.code == "AUTH_REJECTED":
+            item["state"] = ACCOUNT_STATE_UNAUTHORIZED
+            item["needs_relogin"] = True
+        else:
+            item["state"] = ACCOUNT_STATE_FAILED
+    return item
+
+
+def _collect_accounts_full(days=7):
+    """一次性读取「当前登录 + 全部绑定账号」的积分、签到与本机用量。
+
+    返回 (items, merged_usage, usage_error)。items 每项含 credits / checkin / usage。
+    """
+    reg = load_registry()
+    cur_uid = current_uid()
+    targets = []
+    seen = set()
+    for entry in reg.get("accounts", []):
+        uid = entry.get("uid")
+        if not uid or uid in seen:
+            continue
+        seen.add(uid)
+        targets.append({"name": entry.get("name"), "uid": uid, "bound": True, "entry": entry})
+    if cur_uid and cur_uid not in seen:
+        seen.add(cur_uid)
+        targets.append({"name": None, "uid": cur_uid, "bound": False, "entry": None})
+
+    items = []
+    for t in targets:
+        entry = t.get("entry") or {}
+        item = {
+            "name": t["name"], "uid": t["uid"], "nickname": entry.get("nickname"),
+            "active": t["uid"] == cur_uid, "bound": t["bound"],
+            "ok": False, "error": None, "credits": None, "checkin": None, "usage": None,
+            "last_checkin_at": entry.get("last_checkin_at"),
+            "last_checkin_result": entry.get("last_checkin_result"),
+            "last_checkin_report": entry.get("last_checkin_report"),
+        }
+        try:
+            ctx = resolve_account(t["name"])
+        except ToolError as e:
+            item["error"] = e.message
+            item["error_code"] = e.code
+            item["checked_at"] = now_iso()
+            item["state"] = ACCOUNT_STATE_UNAUTHORIZED if e.code in ("SNAPSHOT_MISSING", "SNAPSHOT_INVALID") else ACCOUNT_STATE_FAILED
+            item["needs_relogin"] = item["state"] == ACCOUNT_STATE_UNAUTHORIZED
+            if item["state"] == ACCOUNT_STATE_UNAUTHORIZED:
+                mark_account_auth(t["uid"], ACCOUNT_STATE_UNAUTHORIZED, error=e.message)
+            if not item["name"]:
+                item["name"] = entry.get("nickname") or "当前登录"
+            items.append(item)
+            continue
+        item["uid"] = ctx["uid"]
+        full = _account_full(ctx, t["name"] or (decrypt_nickname(ctx) or "当前登录"), t["uid"] == cur_uid, t["bound"])
+        full["last_checkin_at"] = item["last_checkin_at"]
+        full["last_checkin_result"] = item["last_checkin_result"]
+        full["last_checkin_report"] = item["last_checkin_report"]
+        if not t["bound"]:
+            full["is_current_login"] = True
+        if not full.get("nickname"):
+            full["nickname"] = item["nickname"]
+        # 把本轮检查结果写回账号库（只写状态与汇总数字，不写任何令牌）
+        if t["bound"]:
+            snap_ok = None
+            if full.get("state") == ACCOUNT_STATE_OK and isinstance(full.get("credits"), dict):
+                c = full["credits"]
+                pkgs = c.get("packages") or []
+                first = pkgs[0] if pkgs else {}
+                snap_ok = {
+                    "total": c.get("total"),
+                    "subscription": c.get("subscription") or "",
+                    "earliest_expiry": first.get("expire_at") or "",
+                    "earliest_remain": first.get("remain"),
+                }
+            try:
+                mark_account_auth(t["uid"], full.get("state") or ACCOUNT_STATE_FAILED,
+                                  error=full.get("error"), ok_snapshot=snap_ok)
+            except Exception:  # noqa: BLE001
+                pass
+        items.append(full)
+
+    labels = {}
+    for i in items:
+        if i.get("uid"):
+            labels[i["uid"]] = i.get("nickname") or i.get("name") or "未知账号"
+    usage_error = None
+    merged = None
+    try:
+        by_uid, merged = compute_usage_multi(labels, days)
+        for i in items:
+            i["usage"] = by_uid.get(i.get("uid"))
+    except ToolError as e:
+        usage_error = e.message
+    return items, merged, usage_error
+
+
+def _aggregate_accounts(items):
+    """把所有账号的积分与签到合并成总览用的合计数据。"""
+    ok_items = [i for i in items if i.get("ok") and i.get("credits")]
+    total = round(sum(float((i["credits"] or {}).get("total") or 0) for i in ok_items), 2)
+    groups = {}
+    packages = []
+    for i in ok_items:
+        c = i.get("credits") or {}
+        label = i.get("nickname") or i.get("name") or "未知账号"
+        for g in c.get("groups") or []:
+            key = str(g.get("name") or "其他")
+            cur = groups.setdefault(key, {"name": key, "remain": 0.0, "total": 0.0})
+            cur["remain"] = round(cur["remain"] + float(g.get("remain") or 0), 2)
+            cur["total"] = round(cur["total"] + float(g.get("total") or 0), 2)
+        for p in c.get("packages") or []:
+            packages.append(dict(p, account=label, account_uid=i.get("uid")))
+    packages.sort(key=lambda x: str(x.get("expire_at") or "9999"))
+
+    checked, pending, unknown = [], [], []
+    for i in items:
+        ck = i.get("checkin") or {}
+        label = i.get("nickname") or i.get("name") or "未知账号"
+        if ck.get("today_checked_in") is True:
+            checked.append(label)
+        elif ck.get("today_checked_in") is False:
+            pending.append(label)
+        else:
+            unknown.append(label)
+    streak = sum(int((i.get("checkin") or {}).get("streak_days") or 0) for i in items)
+    daily = sum(float((i.get("checkin") or {}).get("daily_credit") or 0) for i in items)
+    return {
+        "total": total,
+        "groups": list(groups.values()),
+        "packages": packages,
+        "account_count": len(items),
+        "ok_count": len(ok_items),
+        "subscriptions": [i.get("credits", {}).get("subscription") for i in ok_items if (i.get("credits") or {}).get("subscription")],
+        "checkin": {
+            "total": len(items),
+            "checked": len(checked),
+            "pending": len(pending),
+            "unknown": len(unknown),
+            "checked_names": checked,
+            "pending_names": pending,
+            "unknown_names": unknown,
+            "streak_days_sum": streak,
+            "daily_credit_sum": round(daily, 2),
+        },
+    }
+
+
+def _pool_from_full(items, threshold=None):
+    """用已采集的完整账号数据构造账号池，避免重复请求接口。"""
+    entries = []
+    for i in items:
+        c = i.get("credits") or {}
+        pkgs = c.get("packages") or []
+        first = pkgs[0] if pkgs else {}
+        ck = i.get("checkin") or {}
+        entries.append({
+            "name": i.get("name"), "uid": i.get("uid"), "nickname": i.get("nickname"),
+            "active": bool(i.get("active")), "bound": bool(i.get("bound")),
+            "total": c.get("total") if i.get("ok") else None,
+            "subscription": c.get("subscription") or "",
+            "earliest_expiry": first.get("expire_at") or "",
+            "earliest_remain": first.get("remain"),
+            "today_checked_in": ck.get("today_checked_in"),
+            "streak_days": ck.get("streak_days"),
+            "ok": bool(i.get("ok")),
+            "error": i.get("error"),
+            "error_code": i.get("error_code"),
+            "state": i.get("state") or (ACCOUNT_STATE_OK if i.get("ok") else ACCOUNT_STATE_FAILED),
+            "needs_relogin": bool(i.get("needs_relogin")),
+            "checked_at": i.get("checked_at"),
+            "last_ok_at": i.get("last_ok_at"),
+            "last_credits": i.get("last_credits"),
+        })
+        if i.get("is_current_login"):
+            entries[-1]["is_current_login"] = True
+    return _pool_finalize(entries, threshold)
+
+
+def _pool_public(pool):
+    out = dict(pool)
+    out.pop("next_entry", None)
+    return out
+
+
+def _pool_report(pool, prefix="接力顺序"):
+    parts = []
+    for e in pool["accounts"]:
+        if not e.get("ok"):
+            parts.append("%s（读取失败）" % e["name"])
+            continue
+        seg = "%s（余额 %s" % (e["name"], _fmt_credit(e.get("total")))
+        if e.get("earliest_expiry"):
+            seg += "，最早 %s 到期剩余 %s" % (_short_date(e["earliest_expiry"]), _fmt_credit(e.get("earliest_remain")))
+        seg += "）"
+        parts.append(seg)
+    text = prefix + "：" + " → ".join(parts) if parts else prefix + "：暂无可用账号"
+    if pool.get("recommended_next"):
+        text += "；建议下一站：" + pool["recommended_next"]
+    return text
+
+
+def _live_local_rows(uid):
+    con = sqlite3.connect(db_file(), timeout=10, isolation_level=None)
+    try:
+        con.execute("PRAGMA busy_timeout=10000")
+        return con.execute(
+            "SELECT id, title, custom_title, updated_at FROM sessions WHERE " + ELIGIBLE_SQL + " ORDER BY updated_at DESC",
+            (uid,)).fetchall()
+    finally:
+        con.close()
+
+
+def _live_local_ids(uid):
+    return [r[0] for r in _live_local_rows(uid)]
+
+
+def _start_daemon_detached(delay=0.0):
+    kwargs = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "close_fds": True}
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        kwargs["start_new_session"] = True
+    try:
+        subprocess.Popen(_backend_command(["daemon", "--silent", "--delay", str(delay)]), **kwargs)
+        return True
+    except OSError:
+        return False
+
+
+def cmd_pool(args):
+    threshold = args.threshold if getattr(args, "threshold", None) is not None else float(load_config().get("relay_threshold") or 0)
+    pool = _compute_pool(threshold)
+    cur = next((e for e in pool["accounts"] if e.get("active")), None)
+    return emit({
+        "ok": True,
+        "strategy": "临期优先：先消耗最早到期的积分，其次按余额从高到低；当前账号之外的已绑定账号可接力。",
+        "threshold": threshold,
+        "current": {"name": cur["name"], "uid": cur["uid"], "total": cur.get("total"), "nickname": cur.get("nickname")} if cur else None,
+        "recommended_next": pool["recommended_next"],
+        "relay_order": pool["relay_order"],
+        "accounts": pool["accounts"],
+        "report": _pool_report(pool),
+    })
+
+
+def cmd_relay_plan(args):
+    threshold = args.threshold if getattr(args, "threshold", None) is not None else float(load_config().get("relay_threshold") or 0)
+    pool = _compute_pool(threshold)
+    cur = next((e for e in pool["accounts"] if e.get("active")), None)
+    if cur is None:
+        raise ToolError("NO_AUTH", "未检测到当前登录账号，请先登录 WorkBuddy")
+    cur_total = cur.get("total")
+    if cur.get("error"):
+        need = True
+        reason = "无法读取当前账号积分（%s），可考虑接力" % cur.get("error")
+    elif cur_total is not None and float(cur_total) <= threshold:
+        need = True
+        reason = "当前账号余额 %s ≤ 阈值 %g，建议立即接力" % (_fmt_credit(cur_total), threshold)
+    else:
+        need = False
+        reason = "当前账号余额 %s > 阈值 %g，暂不需要接力" % (_fmt_credit(cur_total), threshold)
+    nxt = pool.get("next_entry")
+    if need and nxt is None:
+        reason += "；但没有可用目标（需先绑定其他账号且其余额高于阈值）"
+    report = reason
+    if nxt is not None:
+        report += "；下一站：%s（余额 %s）" % (nxt["name"], _fmt_credit(nxt.get("total")))
+    return emit({
+        "ok": True,
+        "threshold": threshold,
+        "current": {"name": cur["name"], "uid": cur["uid"], "nickname": cur.get("nickname"), "total": cur_total},
+        "handoff_needed": need,
+        "recommended_next": pool["recommended_next"],
+        "relay_order": pool["relay_order"],
+        "accounts": pool["accounts"],
+        "report": report,
+    })
+
+
+def cmd_relay_now(args):
+    cfg = load_config()
+    threshold = args.threshold if getattr(args, "threshold", None) is not None else float(cfg.get("relay_threshold") or 0)
+    ctx = resolve_account(None)
+    source_uid = ctx["uid"]
+    source_name = decrypt_nickname(ctx) or "当前登录"
+
+    target_name = args.to
+    if target_name:
+        entry = _target_uid_for_account(target_name)
+        target_ctx = resolve_account(target_name)
+        target_uid = entry["uid"]
+        target_nick = entry.get("nickname")
+        try:
+            tcredits = fetch_credits_snapshot(target_ctx)
+            ttotal = tcredits.get("total")
+        except ToolError as e:
+            raise ToolError("TARGET_ERROR", "读取目标账号「%s」积分失败：%s" % (target_name, e.message))
+        if float(ttotal or 0) <= threshold:
+            raise ToolError("TARGET_LOW", "目标账号「%s」余额 %s ≤ 阈值 %g，请换一个账号或降低阈值" % (target_name, _fmt_credit(ttotal), threshold))
+    else:
+        pool = _compute_pool(threshold)
+        nxt = pool.get("next_entry")
+        if not nxt:
+            raise ToolError(
+                "NO_TARGET",
+                "没有可接力的账号：请先用 accounts bind 绑定至少一个其他账号，并确保其余额高于阈值 %g" % threshold,
+            )
+        target_name = nxt["name"]
+        target_uid = nxt["uid"]
+        target_nick = nxt.get("nickname")
+        ttotal = nxt.get("total")
+
+    if target_uid == source_uid:
+        raise ToolError("SAME_ACCOUNT", "目标账号与当前账号是同一个登录身份，无需接力")
+
+    selected = None
+    raw_ids = getattr(args, "ids", None)
+    if raw_ids:
+        raw = [x.strip() for chunk in raw_ids for x in chunk.split(",") if x.strip()]
+        eligible = set(_live_local_ids(source_uid))
+        bad = [x for x in raw if x not in eligible]
+        if bad:
+            raise ToolError("INVALID_SESSION", "以下对话不在可接力范围（需属于来源账号且为本地未删除对话）：%s" % ", ".join(short(x, 40) for x in bad[:8]))
+        selected = list(dict.fromkeys(raw))
+    elif args.all:
+        selected = _live_local_ids(source_uid)
+    else:
+        sid = args.session_id or os.environ.get("CODEBUDDY_SESSION_ID")
+        if sid:
+            eligible = set(_live_local_ids(source_uid))
+            if sid in eligible:
+                selected = [sid]
+            elif args.session_id:
+                raise ToolError("INVALID_SESSION", "指定的会话不在当前账号的可迁移范围内：%s" % sid)
+    if selected is None:
+        raise ToolError(
+            "NO_SESSION",
+            "无法识别要接力的当前对话：请在 WorkBuddy 对话中执行接力（自动读取当前会话），或加 --all 携带来源账号全部本地对话",
+        )
+    if not selected:
+        raise ToolError("NO_SESSION", "当前账号没有可承载的本地对话；可改用 --all 或在对话中执行")
+
+    rows = _live_local_rows(source_uid)
+    preview = [{"id": r[0], "title": r[2] or r[1] or "(无标题)", "updated": fmt_ms(r[3])} for r in rows if r[0] in set(selected)]
+    opts = {
+        "spaces": True, "memory": True, "connectors": True,
+        "automations": bool(args.all), "cloud_mapping": True,
+    }
+    manifest, manifest_path = perform_migration(
+        source_uid, source_name, target_uid, target_name, selected, preview, opts)
+
+    delay = max(0.5, float(getattr(args, "delay", 2.5)))
+    import uuid as _uuid
+    op_id = "rl_" + _uuid.uuid4().hex[:12]
+    # 接力由两件事组成：① 对话/上下文已迁移 ② 账号已切换。两者分开记录与显示，
+    # 不让一个成功盖掉另一个失败。
+    migration = {
+        "done": True,
+        "ok": True,
+        "count": len(selected),
+        "manifest": manifest_path,
+        "report": _migration_report(manifest),
+        "warnings": list(manifest.get("warnings") or []),
+    }
+    switch_state_begin(op_id, target_name, target_uid, True,
+                       extra={"kind": "relay", "migration": migration})
+    try:
+        _spawn_switch_worker(target_name, delay, launch=True, op_id=op_id)
+    except Exception as e:  # noqa: BLE001
+        msg = "数据已迁移（备份 %s），但启动切换进程失败：%s。请用 accounts switch %s 重试" % (
+            manifest_path, short(e), target_name)
+        switch_state_set(op_id, "failed", ok=False, code="SWITCH_SPAWN_FAILED", message=msg)
+        return emit({
+            "ok": False,
+            "result": "RELAY_PARTIAL",
+            "error": {"code": "SWITCH_SPAWN_FAILED", "message": msg},
+            "op_id": op_id,
+            "migration": migration,
+            "switch": {"stage": "failed", "ok": False, "code": "SWITCH_SPAWN_FAILED", "message": msg},
+        }, 1)
+    info = {
+        "at": now_iso(), "from": {"uid": source_uid, "name": source_name},
+        "to": {"uid": target_uid, "name": target_name, "nickname": target_nick},
+        "session_ids": selected, "sessions": preview, "manifest": manifest_path,
+    }
+    try:
+        write_json_atomic(os.path.join(data_dir(), "relay-last.json"), info)
+    except OSError:
+        pass
+    title = preview[0]["title"] if len(preview) == 1 else ("%d 个对话" % len(preview))
+    report = "对话已迁移到「%s」：%s。WorkBuddy 将在约 %.1f 秒后自动切换到「%s」，重启后打开%s即可继续任务。备份：%s" % (
+        target_name, _migration_report(manifest), delay, target_name,
+        ("对话「%s」" % title) if len(preview) == 1 else ("这 %d 个对话" % len(preview)), manifest_path,
+    )
+    if manifest.get("warnings"):
+        report += "；注意：" + "；".join(manifest["warnings"])
+    return emit({
+        "ok": True,
+        "result": "RELAY_SCHEDULED",
+        "report": report,
+        "op_id": op_id,
+        "migration": migration,
+        "target": {"name": target_name, "uid": target_uid, "nickname": target_nick, "total": ttotal},
+        "carried_sessions": len(selected),
+        "sessions": preview,
+        "manifest": manifest_path,
+        "db_backup": manifest["db_backup"],
+    })
+
+
+def cmd_relay_auto(args):
+    cfg = load_config()
+    state = args.state
+    if state == "status":
+        st = _autostart_state()
+        return emit({
+            "ok": True,
+            "relay_auto": bool(cfg.get("relay_auto")),
+            "threshold": cfg.get("relay_threshold"),
+            "every_min": cfg.get("relay_every_min"),
+            "daemon_running": bool(st.get("daemon_running")),
+            "autostart_installed": bool(st.get("installed")),
+            "report": "自动接力：%s（阈值 %s 分，每 %s 分钟检查一次）；守护进程%s" % (
+                "已开启" if cfg.get("relay_auto") else "未开启",
+                _fmt_credit(cfg.get("relay_threshold")), cfg.get("relay_every_min"),
+                "运行中" if st.get("daemon_running") else "未运行"),
+        })
+    if state == "off":
+        cfg["relay_auto"] = False
+        save_config(cfg)
+        return emit({"ok": True, "relay_auto": False, "report": "已关闭自动接力（守护进程仍在负责每日签到）"})
+    # on
+    if args.threshold is not None:
+        cfg["relay_threshold"] = max(0.0, float(args.threshold))
+    if args.every is not None:
+        cfg["relay_every_min"] = max(1.0, float(args.every))
+    cfg["relay_auto"] = True
+    save_config(cfg)
+    st = _autostart_state()
+    # 重启守护进程以确保加载到带自动接力能力的最新脚本
+    was_running = bool(st.get("daemon_running"))
+    if was_running:
+        _stop_daemon()
+        time.sleep(0.6)
+    started = _start_daemon_detached(0.0)
+    report = "已开启自动接力：守护进程每 %g 分钟检查当前账号积分，余额 ≤ %g 分时，自动把本地对话、记忆、连接器迁移到临期优先的下一账号并切换（WorkBuddy 会重启，任务在迁移后的对话里继续）。%s" % (
+        cfg["relay_every_min"], cfg["relay_threshold"],
+        "守护进程已按新配置重启。" if was_running and started else ("已启动守护进程。" if started else ""))
+    if not st.get("installed"):
+        report += " 注意：尚未安装开机自启，下次登录不会自动运行；建议说「安装开机自启签到」。"
+    return emit({
+        "ok": True,
+        "relay_auto": True,
+        "threshold": cfg["relay_threshold"],
+        "every_min": cfg["relay_every_min"],
+        "daemon_started": started,
+        "daemon_restarted": was_running and started,
+        "daemon_running": bool(started or was_running),
+        "autostart_installed": bool(st.get("installed")),
+        "report": report,
+    })
+
+
+def _auto_relay_step(threshold):
+    """守护进程自动接力：当前账号余额 ≤ 阈值时交接全部本地对话并切换。返回日志文本或 None。"""
+    ctx = resolve_account(None)
+    cur_uid = ctx["uid"]
+    credits = fetch_credits_snapshot(ctx)
+    total = float(credits.get("total") or 0)
+    if total > threshold:
+        return None
+    pool = _compute_pool(threshold)
+    target = None
+    for e in pool["accounts"]:
+        if e.get("bound") and e.get("ok") and not e.get("active") and float(e.get("total") or 0) > threshold:
+            target = e
+            break
+    if not target:
+        return "自动接力待命：当前余额 %.2f ≤ 阈值 %g，但没有可接力的绑定账号（需余额 > 阈值）" % (total, threshold)
+    target_name = target["name"]
+    rows = _live_local_rows(cur_uid)
+    ids = [r[0] for r in rows]
+    preview = [{"id": r[0], "title": r[2] or r[1] or "(无标题)", "updated": fmt_ms(r[3])} for r in rows]
+    opts = {"spaces": True, "memory": True, "connectors": True, "automations": True, "cloud_mapping": True}
+    manifest_path = None
+    if ids:
+        manifest, manifest_path = perform_migration(
+            cur_uid, decrypt_nickname(ctx) or ctx.get("name"), target["uid"], target_name, ids, preview, opts)
+        summary = _migration_report(manifest)
+    else:
+        manifest = {}
+        summary = "无本地对话需迁移"
+    import uuid as _uuid
+    op_id = "rl_" + _uuid.uuid4().hex[:12]
+    migration = {
+        "done": True, "ok": True, "count": len(ids),
+        "manifest": manifest_path, "report": summary,
+        "warnings": list(manifest.get("warnings") or []),
+    }
+    switch_state_begin(op_id, target_name, target["uid"], True,
+                       extra={"kind": "relay", "migration": migration, "auto": True})
+    try:
+        _spawn_switch_worker(target_name, 2.0, launch=True, op_id=op_id)
+    except Exception as e:  # noqa: BLE001
+        switch_state_set(op_id, "failed", ok=False, code="SWITCH_SPAWN_FAILED",
+                         message="启动切换进程失败：%s" % short(e))
+        return "自动接力 → %s：%s；但启动切换进程失败（%s），manifest=%s" % (
+            target_name, summary, short(e), manifest_path or "-")
+    return "自动接力 → %s（当前余额 %.2f ≤ 阈值 %g）：%s；manifest=%s" % (
+        target_name, total, threshold, summary, manifest_path or "-")
+
+
+# ---------------------------------------------------------------------------
+# 开机自启（Windows 计划任务）
+# ---------------------------------------------------------------------------
+def _pythonw_path():
+    exe = sys.executable
+    base = os.path.basename(exe).lower()
+    if base == "python.exe":
+        cand = os.path.join(os.path.dirname(exe), "pythonw.exe")
+        if os.path.isfile(cand):
+            return cand
+    if base == "pythonw.exe":
+        return exe
+    return exe
+
+
+def _task_xml():
+    user = "%s\\%s" % (os.environ.get("USERDOMAIN", ""), os.environ.get("USERNAME", ""))
+    if user.startswith("\\"):
+        user = os.environ.get("USERNAME", "")
+    script = os.path.abspath(__file__)
+    pythonw = _pythonw_path()
+    start = datetime.now().strftime("%Y-%m-%d") + "T00:05:00"
+    xml = """<?xml version="1.0" encoding="UTF-16"?>
+<Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
+  <RegistrationInfo>
+    <Description>WorkBuddy Toolbox: daily auto check-in for bound accounts</Description>
+    <Author>workbuddy-toolbox</Author>
+  </RegistrationInfo>
+  <Triggers>
+    <LogonTrigger>
+      <Enabled>true</Enabled>
+      <Delay>PT1M</Delay>
+      <UserId>{user}</UserId>
+    </LogonTrigger>
+    <CalendarTrigger>
+      <StartBoundary>{start}</StartBoundary>
+      <Enabled>true</Enabled>
+      <ScheduleByDay>
+        <DaysInterval>1</DaysInterval>
+      </ScheduleByDay>
+    </CalendarTrigger>
+  </Triggers>
+  <Principals>
+    <Principal id="Author">
+      <UserId>{user}</UserId>
+      <LogonType>InteractiveToken</LogonType>
+      <RunLevel>LeastPrivilege</RunLevel>
+    </Principal>
+  </Principals>
+  <Settings>
+    <MultipleInstancesPolicy>IgnoreNew</MultipleInstancesPolicy>
+    <DisallowStartIfOnBatteries>false</DisallowStartIfOnBatteries>
+    <StopIfGoingOnBatteries>false</StopIfGoingOnBatteries>
+    <AllowHardTerminate>true</AllowHardTerminate>
+    <StartWhenAvailable>true</StartWhenAvailable>
+    <RunOnlyIfNetworkAvailable>false</RunOnlyIfNetworkAvailable>
+    <IdleSettings>
+      <StopOnIdleEnd>false</StopOnIdleEnd>
+      <RestartOnIdle>false</RestartOnIdle>
+    </IdleSettings>
+    <AllowStartOnDemand>true</AllowStartOnDemand>
+    <Enabled>true</Enabled>
+    <Hidden>false</Hidden>
+    <RunOnlyIfIdle>false</RunOnlyIfIdle>
+    <WakeToRun>false</WakeToRun>
+    <ExecutionTimeLimit>PT5M</ExecutionTimeLimit>
+    <Priority>7</Priority>
+  </Settings>
+  <Actions Context="Author">
+    <Exec>
+      <Command>{pythonw}</Command>
+      <Arguments>"{script}" checkin --all --silent</Arguments>
+      <WorkingDirectory>{workdir}</WorkingDirectory>
+    </Exec>
+  </Actions>
+</Task>
+""".format(
+        user=xml_escape(user),
+        start=xml_escape(start),
+        pythonw=xml_escape(pythonw),
+        script=xml_escape(script),
+        workdir=xml_escape(os.path.dirname(script)),
+    )
+    return xml
+
+
+class _Proc:
+    def __init__(self, returncode=1, stdout="", stderr=""):
+        self.returncode = returncode
+        self.stdout = stdout
+        self.stderr = stderr
+
+
+def _schtasks(args_list):
+    """调用 schtasks；在受限环境下被安全策略拒绝时返回失败而不是抛出。"""
+    try:
+        return subprocess.run(
+            ["schtasks"] + args_list,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+            check=False,
+        )
+    except OSError as e:
+        return _Proc(1, "", str(e))
+
+
+def _startup_dir():
+    appdata = os.environ.get("APPDATA") or os.path.join(home_dir(), "AppData", "Roaming")
+    return os.path.join(appdata, "Microsoft", "Windows", "Start Menu", "Programs", "Startup")
+
+
+def _startup_script_path():
+    return os.path.join(_startup_dir(), "WorkBuddyToolbox.vbs")
+
+
+def _daemon_pid():
+    path = os.path.join(logs_dir(), "daemon.pid")
+    try:
+        with open(path, "r", encoding="utf-8", errors="replace") as f:
+            text = f.read().strip()
+        return int(text) if text.isdigit() else None
+    except (OSError, ValueError):
+        return None
+
+
+def _win_kernel32():
+    import ctypes
+    from ctypes import wintypes
+
+    k32 = ctypes.windll.kernel32
+    k32.OpenProcess.argtypes = [wintypes.DWORD, wintypes.BOOL, wintypes.DWORD]
+    k32.OpenProcess.restype = wintypes.HANDLE
+    k32.CloseHandle.argtypes = [wintypes.HANDLE]
+    k32.CloseHandle.restype = wintypes.BOOL
+    k32.GetExitCodeProcess.argtypes = [wintypes.HANDLE, ctypes.POINTER(wintypes.DWORD)]
+    k32.GetExitCodeProcess.restype = wintypes.BOOL
+    k32.TerminateProcess.argtypes = [wintypes.HANDLE, wintypes.UINT]
+    k32.TerminateProcess.restype = wintypes.BOOL
+    return k32, ctypes, wintypes
+
+
+def _pid_alive(pid):
+    if pid is None:
+        return False
+    if os.name == "nt":
+        try:
+            k32, ctypes, wintypes = _win_kernel32()
+            PROCESS_QUERY_LIMITED_INFORMATION = 0x1000
+            handle = k32.OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, False, int(pid))
+            if not handle:
+                return False
+            code = wintypes.DWORD()
+            ok = k32.GetExitCodeProcess(handle, ctypes.byref(code))
+            k32.CloseHandle(handle)
+            return bool(ok) and code.value == 259  # STILL_ACTIVE
+        except Exception:  # noqa: BLE001
+            return False
+    try:
+        os.kill(int(pid), 0)
+        return True
+    except OSError:
+        return False
+
+
+def _terminate_pid(pid):
+    if not pid:
+        return False
+    try:
+        if os.name == "nt":
+            k32, _ctypes, _wintypes = _win_kernel32()
+            PROCESS_TERMINATE = 0x0001
+            handle = k32.OpenProcess(PROCESS_TERMINATE, False, int(pid))
+            if not handle:
+                return False
+            ok = k32.TerminateProcess(handle, 1)
+            k32.CloseHandle(handle)
+            return bool(ok)
+        os.kill(int(pid), 15)
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _stop_daemon():
+    pid = _daemon_pid()
+    if pid and _pid_alive(pid):
+        return _terminate_pid(pid)
+    return False
+
+
+def _startup_script_content():
+    pythonw = _pythonw_path()
+    script = os.path.abspath(__file__)
+    return (
+        "' WorkBuddy Toolbox: auto check-in at Windows logon\n"
+        'Set sh = CreateObject("WScript.Shell")\n'
+        'sh.Run """' + pythonw + '"" ""' + script + '"" daemon --silent --delay 45", 0, False\n'
+    )
+
+
+def _autostart_state():
+    if os.name != "nt":
+        return {
+            "installed": False, "backend": "none", "task": TASK_NAME, "task_detail": {},
+            "startup_script": None, "daemon_running": False, "daemon_pid": None,
+        }
+    proc = _schtasks(["/Query", "/TN", TASK_NAME, "/FO", "LIST", "/V"])
+    task_installed = proc.returncode == 0
+    detail = {}
+    if task_installed:
+        for line in (proc.stdout or "").splitlines():
+            m = re.match(r"^\s*([^:：]+?)\s*[:：]\s*(.*)$", line)
+            if not m:
+                continue
+            k, v = m.group(1).strip(), m.group(2).strip()
+            for key in ("Status", "Next Run Time", "Last Run Time", "Last Result", "状态", "下次运行时间", "上次运行时间", "上次结果"):
+                if k.casefold() == key.casefold():
+                    detail[key] = v
+    startup_exists = os.path.isfile(_startup_script_path())
+    pid = _daemon_pid()
+    daemon_running = bool(pid and _pid_alive(pid))
+    backend = "task" if task_installed else ("startup" if startup_exists else "none")
+    return {
+        "installed": task_installed or startup_exists,
+        "backend": backend,
+        "task": TASK_NAME,
+        "task_detail": detail,
+        "startup_script": _startup_script_path() if startup_exists else None,
+        "daemon_running": daemon_running,
+        "daemon_pid": pid if daemon_running else None,
+    }
+
+
+def cmd_autostart(args):
+    if os.name != "nt":
+        raise ToolError("UNSUPPORTED", "开机自启安装目前仅支持 Windows")
+    if args.action == "status":
+        state = _autostart_state()
+        state["ok"] = True
+        state["pythonw"] = _pythonw_path()
+        return emit(state)
+    if args.action == "uninstall":
+        removed = []
+        proc = _schtasks(["/Delete", "/TN", TASK_NAME, "/F"])
+        if proc.returncode == 0:
+            removed.append("task")
+        startup = _startup_script_path()
+        if os.path.isfile(startup):
+            try:
+                os.remove(startup)
+                removed.append("startup")
+            except OSError:
+                pass
+        if _stop_daemon():
+            removed.append("daemon")
+        report = "已移除开机自启：" + "、".join(removed) if removed else "未发现已安装的开机自启项"
+        return emit({"ok": True, "result": "UNINSTALLED", "report": report, "removed": removed})
+    # install
+    ensure_dir(logs_dir())
+    backend = getattr(args, "backend", "auto") or "auto"
+    task_error = ""
+    if backend in ("auto", "task"):
+        fd, xml_path = tempfile.mkstemp(prefix="wbtask-", suffix=".xml")
+        try:
+            with os.fdopen(fd, "w", encoding="utf-16") as f:
+                f.write(_task_xml())
+            proc = _schtasks(["/Create", "/TN", TASK_NAME, "/XML", xml_path, "/F"])
+            verify = _schtasks(["/Query", "/TN", TASK_NAME, "/FO", "LIST"]) if proc.returncode == 0 else _Proc()
+            if proc.returncode == 0 and verify.returncode == 0:
+                if os.path.isfile(_startup_script_path()):
+                    try:
+                        os.remove(_startup_script_path())
+                    except OSError:
+                        pass
+                _stop_daemon()
+                return emit({
+                    "ok": True,
+                    "backend": "task",
+                    "result": "INSTALLED",
+                    "report": "已安装 Windows 计划任务：登录 Windows 后延迟 1 分钟自动签到 + 每天 00:05 自动签到（绑定账号与当前登录账号都会签，重复运行幂等，错过会在下次开机补跑）",
+                    "task": TASK_NAME,
+                    "command": '"%s" "%s" checkin --all --silent' % (_pythonw_path(), os.path.abspath(__file__)),
+                    "log": os.path.join(logs_dir(), "checkin.log"),
+                    "user": "%s\\%s" % (os.environ.get("USERDOMAIN", ""), os.environ.get("USERNAME", "")),
+                })
+            task_error = (proc.stderr or proc.stdout or getattr(proc, "stderr", "") or "").strip()
+        finally:
+            try:
+                os.remove(xml_path)
+            except OSError:
+                pass
+        if backend == "task":
+            raise ToolError("TASK_CREATE_FAILED", "创建计划任务失败：%s" % (short(task_error) or "当前环境不允许 schtasks"))
+
+    # 用户启动文件夹方案：登录后由无窗口守护进程完成启动时签到 + 每日 00:05 前后签到
+    script = _startup_script_path()
+    try:
+        ensure_dir(_startup_dir())
+        content = _startup_script_content()
+        try:
+            with open(script, "w", encoding="mbcs", errors="replace") as f:
+                f.write(content)
+        except LookupError:
+            with open(script, "w", encoding="ascii", errors="replace") as f:
+                f.write(content)
+    except OSError as e:
+        raise ToolError("STARTUP_INSTALL_FAILED", "写入启动项失败：%s" % short(e))
+    return emit({
+        "ok": True,
+        "backend": "startup",
+        "result": "INSTALLED",
+        "report": "已安装开机自启（用户启动文件夹）：登录 Windows 后约 45 秒自动签到；并由轻量守护进程在每天 00:05 前后自动签到（无窗口、零 Token、无需管理员权限）",
+        "startup_script": script,
+        "daemon_command": '"%s" "%s" daemon --silent --delay 45' % (_pythonw_path(), os.path.abspath(__file__)),
+        "log": os.path.join(logs_dir(), "checkin.log"),
+        "daemon_log": os.path.join(logs_dir(), "daemon.log"),
+    })
+
+
+def _acquire_daemon_lock():
+    ensure_dir(logs_dir())
+    path = os.path.join(logs_dir(), "daemon.lock")
+    handle = open(path, "a+", encoding="utf-8")
+    try:
+        if os.name == "nt":
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_NBLCK, 1)
+    except OSError:
+        try:
+            handle.close()
+        except OSError:
+            pass
+        return None
+    try:
+        with open(os.path.join(logs_dir(), "daemon.pid"), "w", encoding="utf-8") as f:
+            f.write(str(os.getpid()))
+    except OSError:
+        pass
+    return handle
+
+
+def _daemon_log(msg):
+    try:
+        ensure_dir(logs_dir())
+        with open(os.path.join(logs_dir(), "daemon.log"), "a", encoding="utf-8") as f:
+            f.write("[%s] %s\n" % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), msg))
+    except OSError:
+        pass
+
+
+def cmd_daemon(args):
+    """登录后常驻的轻量守护：启动时签到一次；此后每天（本地日期变化后）自动签到一次。"""
+    lock = _acquire_daemon_lock()
+    if lock is None:
+        return 0  # 已有实例在运行
+    _daemon_log("daemon started pid=%s" % os.getpid())
+    delay = max(0.0, float(getattr(args, "delay", 45.0)))
+    if delay:
+        time.sleep(delay)
+    last_done_day = None
+    fail_count = 0
+    next_try = 0.0
+    next_auto_check = 0.0
+    while True:
+        try:
+            today = datetime.now().strftime("%Y-%m-%d")
+            if last_done_day != today and time.time() >= next_try:
+                rc = main(["checkin", "--all", "--silent"])
+                if rc == 0:
+                    last_done_day = today
+                    fail_count = 0
+                    _daemon_log("checkin ok for %s" % today)
+                else:
+                    fail_count += 1
+                    wait_min = min(60, 10 * (2 ** min(fail_count - 1, 3)))
+                    next_try = time.time() + wait_min * 60
+                    _daemon_log("checkin needs attention (rc=%s); retry in %d min" % (rc, wait_min))
+            cfg = load_config()
+            if cfg.get("relay_auto") and time.time() >= next_auto_check:
+                every = max(1.0, float(cfg.get("relay_every_min") or 5.0))
+                threshold = max(0.0, float(cfg.get("relay_threshold") or 0.0))
+                next_auto_check = time.time() + every * 60
+                try:
+                    msg = _auto_relay_step(threshold)
+                    if msg:
+                        _daemon_log(msg)
+                        if msg.startswith("自动接力 →"):
+                            # 接力后延长冷却，等客户端重启并稳定
+                            next_auto_check = time.time() + max(1800.0, every * 120)
+                except ToolError as e:
+                    _daemon_log("auto relay skipped: %s" % e.message)
+                except Exception as e:  # noqa: BLE001
+                    _daemon_log("auto relay error: %s: %s" % (type(e).__name__, e))
+        except Exception as e:  # noqa: BLE001
+            _daemon_log("daemon loop error: %s: %s" % (type(e).__name__, e))
+        time.sleep(20)
+
+
+# ---------------------------------------------------------------------------
+# 交互式界面（本地服务 127.0.0.1；按钮直接执行签到 / 绑定 / 切换 / 迁移 / 接力）
+# ---------------------------------------------------------------------------
+UI_DEFAULT_PORT = 8765
+UI_SERVER = {}
+UI_HTTP_SERVER = {}
+UI_CLI_LOCK = None
+UI_TEMPLATE = r"""<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WorkBuddy 工具箱</title>
+<style>
+:root{color-scheme:light dark;--bg:#f7f7f7;--surface:#ffffff;--surface-2:#f7f7f7;--surface-3:#f2f2f2;
+--text:#000000;--text-2:rgba(0,0,0,.68);--text-3:rgba(0,0,0,.44);--border:rgba(0,0,0,.08);--border-2:#f2f2f2;
+--brand:#00c29a;--brand-deep:#087866;--brand-soft:rgba(0,194,154,.12);--bar-zero:#ebebeb;
+--btn-bg:#087866;--btn-fg:#ffffff;--danger:#e5484d;--danger-soft:rgba(229,72,77,.1);
+--shadow:0 1px 2px rgba(0,0,0,.04),0 6px 18px rgba(0,0,0,.03);--radius:16px}
+[data-theme=dark]{--bg:#1a1a1a;--surface:#242424;--surface-2:#2c2c2c;--surface-3:#333333;
+--text:#ffffff;--text-2:rgba(255,255,255,.68);--text-3:rgba(255,255,255,.44);--border:rgba(255,255,255,.12);--border-2:rgba(255,255,255,.07);
+--brand:#4cf0ce;--brand-deep:#4cf0ce;--brand-soft:rgba(76,240,206,.14);--bar-zero:#333333;
+--btn-bg:#4cf0ce;--btn-fg:#062a23;--shadow:none}
+*{box-sizing:border-box}
+html,body{margin:0;padding:0}
+body{background:var(--bg);color:var(--text);font-family:"PingFang SC","Microsoft YaHei","Segoe UI",-apple-system,BlinkMacSystemFont,"Helvetica Neue",Arial,sans-serif;font-size:14px;line-height:1.55;-webkit-font-smoothing:antialiased;font-variant-numeric:tabular-nums}
+.page{max-width:1040px;margin:0 auto;padding:28px 24px 40px}
+.topbar{display:flex;align-items:center;justify-content:space-between;gap:16px;flex-wrap:wrap;margin-bottom:18px}
+.brand{display:flex;align-items:center;gap:12px;min-width:0}
+.logo{width:44px;height:44px;border-radius:12px;flex:none;overflow:hidden}
+h1{font-size:20px;font-weight:600;margin:0;letter-spacing:.2px;line-height:1.3}
+.brand p{margin:2px 0 0;font-size:12.5px;color:var(--text-2)}
+.top-right{display:flex;align-items:center;gap:10px}
+.userchip{display:flex;align-items:center;gap:10px;background:var(--surface);border:1px solid var(--border);border-radius:999px;padding:5px 14px 5px 5px;box-shadow:var(--shadow);max-width:100%}
+.avatar{width:32px;height:32px;border-radius:50%;background:var(--brand-soft);color:var(--brand-deep);display:grid;place-items:center;font-weight:600;font-size:13px;flex:none}
+.u-name{font-size:13px;font-weight:600;line-height:1.25;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;max-width:160px}
+.u-meta{font-size:11px;color:var(--text-3);line-height:1.25;white-space:nowrap}
+.iconbtn{width:36px;height:36px;border-radius:10px;border:1px solid var(--border);background:var(--surface);color:var(--text-2);display:grid;place-items:center;cursor:pointer;flex:none;padding:0}
+.iconbtn:hover{background:var(--surface-2)}
+.clientbtn{display:inline-flex;align-items:center;gap:6px;border:1px solid var(--border);background:var(--surface);color:var(--text-2);font:inherit;font-size:12px;font-weight:500;border-radius:999px;padding:6px 12px;cursor:pointer;line-height:1.3;white-space:nowrap;transition:background .15s,border-color .15s}
+.clientbtn:hover{background:var(--surface-2)}
+.clientbtn .cdot{width:7px;height:7px;border-radius:50%;background:var(--text-3);flex:none}
+.clientbtn.on .cdot{background:var(--brand)}
+.clientbtn.off{color:var(--brand-deep);border-color:rgba(0,194,154,.35);background:var(--brand-soft)}
+.clientbtn.off .cdot{background:var(--brand)}
+.modal-mask{position:fixed;inset:0;background:rgba(0,0,0,.36);display:none;align-items:center;justify-content:center;padding:20px;z-index:50}
+.modal-mask.show{display:flex}
+.modal{width:100%;max-width:430px;background:var(--surface);border:1px solid var(--border);border-radius:16px;box-shadow:0 18px 50px rgba(0,0,0,.28);padding:20px 20px 16px;color:var(--text)}
+.modal h3{margin:0 0 8px;font-size:15px;font-weight:600}
+.modal p{margin:0;font-size:13px;line-height:1.7;color:var(--text-2);white-space:pre-wrap;word-break:break-word}
+.modal .btn-row{justify-content:flex-end;margin-top:16px}
+.result{border-radius:12px;padding:11px 14px;font-size:12.5px;display:flex;gap:9px;align-items:flex-start;margin-bottom:14px;line-height:1.65;border:1px solid transparent}
+.result.ok{background:var(--brand-soft);border-color:rgba(0,194,154,.3)}
+.result.err{background:var(--danger-soft);border-color:rgba(229,72,77,.25)}
+.result.hidden{display:none}
+.result .dot{width:8px;height:8px;border-radius:50%;background:var(--brand);margin-top:6px;flex:none}
+.result.err .dot{background:var(--danger)}
+.result .txt{flex:1;white-space:pre-wrap;word-break:break-word}
+.result .xbtn{margin-left:auto;border:none;background:none;color:var(--text-3);font-size:17px;cursor:pointer;line-height:1;padding:0 2px}
+.stats{display:grid;grid-template-columns:repeat(4,1fr);gap:14px;margin-bottom:14px}
+.card{background:var(--surface);border:1px solid var(--border);border-radius:var(--radius);box-shadow:var(--shadow);padding:18px 20px;min-width:0}
+.stat .s-head{display:flex;align-items:center;gap:8px;font-size:12.5px;color:var(--text-2);margin-bottom:10px}
+.stat .ic{width:26px;height:26px;border-radius:8px;background:var(--brand-soft);color:var(--brand-deep);display:grid;place-items:center;flex:none}
+.stat .s-val{font-size:28px;font-weight:600;letter-spacing:-.3px;line-height:1.15}
+.stat .s-val small{font-size:13px;font-weight:500;color:var(--text-2);margin-left:4px;letter-spacing:0}
+.stat .s-meta{margin-top:8px;font-size:12px;color:var(--text-3);line-height:1.55}
+.grid-2{display:grid;grid-template-columns:1.15fr .85fr;gap:14px;margin-bottom:14px}
+.card-h{display:flex;align-items:center;justify-content:space-between;gap:10px;margin-bottom:12px}
+.card-h h2{font-size:14.5px;font-weight:600;margin:0}
+.pill{font-size:11.5px;color:var(--text-2);background:var(--surface-2);border-radius:999px;padding:3px 10px;white-space:nowrap}
+.pill.brand{color:var(--brand-deep);background:var(--brand-soft)}
+.btn{appearance:none;border:1px solid var(--border);background:var(--surface);color:var(--text);font:inherit;font-size:12.5px;font-weight:500;border-radius:10px;padding:7px 12px;cursor:pointer;display:inline-flex;align-items:center;gap:6px;transition:background .15s,opacity .15s;line-height:1.4;white-space:nowrap}
+.btn:hover{background:var(--surface-2)}
+.btn:active{opacity:.85}
+.btn.primary{background:var(--btn-bg);border-color:var(--btn-bg);color:var(--btn-fg)}
+.btn.primary:hover{opacity:.9;background:var(--btn-bg)}
+.btn.danger{color:var(--danger)}
+.btn.small{padding:5px 10px;font-size:12px;border-radius:8px}
+.btn:disabled{opacity:.45;cursor:not-allowed}
+.input,.select{font:inherit;font-size:12.5px;color:var(--text);background:var(--surface);border:1px solid var(--border);border-radius:10px;padding:7px 10px;outline:none;min-width:0;line-height:1.4}
+.input:focus,.select:focus{border-color:var(--brand)}
+.input::placeholder{color:var(--text-3)}
+.chk{accent-color:var(--brand);width:15px;height:15px;margin:0;flex:none;cursor:pointer}
+.field{display:flex;gap:8px;flex-wrap:wrap;align-items:center}
+.field .lbl,.lbl{font-size:12px;color:var(--text-2);white-space:nowrap}
+.switch-wrap{display:inline-flex;align-items:center;gap:7px;font-size:12.5px;color:var(--text-2);cursor:pointer}
+.sub-h{font-size:12px;color:var(--text-2);font-weight:500;margin:14px 0 7px;padding-top:12px;border-top:1px solid var(--border-2)}
+.btn-row{display:flex;gap:8px;flex-wrap:wrap;align-items:center;margin-top:12px}
+.acct-row{display:flex;align-items:center;gap:12px;padding:11px 2px;border-top:1px solid var(--border-2)}
+.acct-row:first-child{border-top:none;padding-top:2px}
+.acct-row .av{width:32px;height:32px;border-radius:50%;background:var(--brand-soft);color:var(--brand-deep);font-weight:600;font-size:13px;display:grid;place-items:center;flex:none}
+.acct-row .rt{flex:1;min-width:0}
+.acct-row .t{font-size:13.5px;font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.acct-row .m{font-size:11.5px;color:var(--text-3);margin-top:2px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.acct-row .acts{display:flex;gap:6px;flex:none;flex-wrap:wrap;justify-content:flex-end}
+.badge{display:inline-block;font-size:11px;font-weight:500;padding:1px 7px;border-radius:6px;background:var(--brand-soft);color:var(--brand-deep);margin-left:6px;vertical-align:1px}
+.space-tag{font-size:11px;color:var(--text-2);background:var(--surface-2);padding:1px 7px;border-radius:6px;margin-left:6px;vertical-align:1px}
+.empty{font-size:12.5px;color:var(--text-3);line-height:1.75;padding:6px 0 2px}
+.hint{font-size:11.5px;color:var(--text-3);margin-top:9px;line-height:1.65}
+.sess-list{max-height:300px;overflow:auto;border:1px solid var(--border-2);border-radius:12px;padding:2px 10px;margin-top:4px;background:var(--surface)}
+.sess{display:flex;gap:9px;align-items:center;padding:9px 0;border-top:1px solid var(--border-2);font-size:12.5px;cursor:pointer}
+.sess:first-child{border-top:none}
+.sess .st{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.sess .meta{color:var(--text-3);font-size:11.5px;white-space:nowrap}
+.sel-head{display:flex;align-items:center;gap:8px;color:var(--text-3);font-size:12px;padding:2px 2px 4px}
+.charts{display:grid;grid-template-columns:1fr 1fr;gap:14px}
+.chart-box h3{font-size:12px;color:var(--text-2);font-weight:500;margin:0 0 6px;display:flex;justify-content:space-between;gap:8px}
+.chart-box h3 span:last-child{color:var(--text);font-weight:600}
+.chart{width:100%;height:auto;display:block}
+.c-val{font-size:11px;fill:var(--text-2)}
+.c-x{font-size:11px;fill:var(--text-3)}
+.pkg{display:flex;flex-direction:column;gap:13px}
+.p-top{display:flex;justify-content:space-between;gap:10px;font-size:12.5px;margin-bottom:6px}
+.pkg-name{font-weight:500;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.pkg-exp{color:var(--text-3);white-space:nowrap;font-size:11.5px}
+.bar{height:6px;border-radius:99px;background:var(--surface-3);overflow:hidden}
+.bar i{display:block;height:100%;border-radius:99px;background:var(--brand)}
+.pkg-num{font-size:11.5px;color:var(--text-3);margin-top:5px}
+.foot{margin-top:18px;font-size:11px;color:var(--text-3);text-align:center;line-height:1.9}
+.busy{pointer-events:none;opacity:.6}
+@media(max-width:900px){.stats{grid-template-columns:repeat(2,1fr)}.grid-2{grid-template-columns:1fr}}
+@media(max-width:560px){.stats{grid-template-columns:1fr}.charts{grid-template-columns:1fr}.page{padding:18px 14px 32px}.stat .s-val{font-size:25px}.acct-row{flex-wrap:wrap}}
+</style>
+</head>
+<body>
+<div class="page">
+  <header class="topbar">
+    <div class="brand">
+      <div class="logo">
+        <svg viewBox="0 0 128 128" width="44" height="44" xmlns="http://www.w3.org/2000/svg">
+          <defs><linearGradient id="wbtBg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#22cba8"/><stop offset="1" stop-color="#087866"/></linearGradient></defs>
+          <rect x="4" y="4" width="120" height="120" rx="28" fill="url(#wbtBg)"/>
+          <circle cx="64" cy="58" r="30" fill="none" stroke="#ffffff" stroke-width="8" opacity=".95"/>
+          <path d="M50 58 l10 10 l20 -22" fill="none" stroke="#ffffff" stroke-width="8" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M40 98 h34" stroke="#ffffff" stroke-width="8" stroke-linecap="round" opacity=".55"/>
+        </svg>
+      </div>
+      <div>
+        <h1>WorkBuddy 工具箱</h1>
+        <p>点按钮就能签到 · 切换账号 · 迁移对话 · 积分接力</p>
+      </div>
+    </div>
+    <div class="top-right">
+      <button class="clientbtn" id="clientBtn" data-act="launch_client"><span class="cdot"></span><span id="clientTxt">WorkBuddy</span></button>
+      <div class="userchip">
+        <span class="avatar" id="accInit">W</span>
+        <div><div class="u-name" id="accName">…</div><div class="u-meta" id="accMeta">加载中</div></div>
+      </div>
+      <button class="iconbtn" id="refreshBtn" data-act="refresh" title="刷新数据" aria-label="刷新数据">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-2.6-5.9"/><path d="M20 4.5V9h-4.5"/></svg>
+      </button>
+      <button class="iconbtn" id="themeToggle" title="切换深浅色" aria-label="切换深浅色">
+        <svg width="17" height="17" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 3.5v17"/><path d="M12 12h8.5a8.5 8.5 0 0 1-8.5 8.5z" fill="currentColor" stroke="none" opacity=".55"/></svg>
+      </button>
+    </div>
+  </header>
+
+  <div id="result" class="result hidden"></div>
+
+  <section class="stats" id="stats"></section>
+
+  <section class="card" style="margin-bottom:14px">
+    <div class="card-h"><h2>账号池与积分接力</h2><span class="pill brand" id="poolPill">临期优先</span></div>
+    <div id="pool"></div>
+    <div class="sub-h">每日签到</div>
+    <div class="btn-row" style="margin-top:0">
+      <button class="btn primary" data-act="checkin">立即签到（全部账号）</button>
+      <span class="lbl">签到幂等，今日已签会自动跳过。</span>
+    </div>
+    <div class="sub-h">自动接力</div>
+    <div class="field">
+      <label class="switch-wrap"><input type="checkbox" id="autoRelay" class="chk"> 余额过低时自动接力</label>
+      <span class="lbl">阈值</span><input class="input" id="autoThreshold" type="number" min="0" step="1" style="width:86px">
+      <span class="lbl">分 · 每</span><input class="input" id="autoEvery" type="number" min="1" step="1" style="width:70px"><span class="lbl">分钟检查</span>
+      <button class="btn" data-act="relay_auto">保存自动接力</button>
+    </div>
+    <div class="sub-h">立即接力</div>
+    <div class="field">
+      <span class="lbl">接力到</span><select class="select" id="relayTo"></select>
+      <button class="btn primary" data-act="relay">立即接力</button>
+      <span class="lbl">带上已勾选的对话（未勾选则带全部本地对话），迁移上下文后自动切换并重启。</span>
+    </div>
+  </section>
+
+  <section class="grid-2">
+    <div class="card">
+      <div class="card-h"><h2>对话迁移</h2><span class="pill" id="pickPill">已选 0 个</span></div>
+      <div class="field" style="margin-bottom:6px">
+        <span class="lbl">目标账号</span><select class="select" id="migrateTo"></select>
+        <label class="switch-wrap" style="margin-left:auto"><input type="checkbox" id="fullOpt" class="chk" checked> 完整迁移</label>
+      </div>
+      <div class="hint" style="margin-top:0">完整迁移会同时合并记忆、连接器、空间归属、自动化与云端映射；迁移前自动备份，可回滚。</div>
+      <div class="sel-head">
+        <label class="switch-wrap"><input type="checkbox" id="checkAll" class="chk"> 全选</label>
+        <span style="margin-left:auto" id="sessCount"></span>
+      </div>
+      <div class="sess-list" id="sessList"></div>
+      <div class="btn-row">
+        <button class="btn primary" data-act="migrate">迁移对话到目标账号</button>
+        <button class="btn danger" data-act="rollback">回滚上次迁移</button>
+      </div>
+    </div>
+    <div class="card">
+      <div class="card-h"><h2>当前账号与绑定</h2><span class="pill" id="bindCount">0 个绑定</span></div>
+      <div id="bindInfo"></div>
+      <div class="sub-h">绑定当前登录账号</div>
+      <div class="field"><input class="input" id="bindName" placeholder="给这个账号起个名字，如 主号 / 小号" maxlength="32" style="flex:1"><button class="btn" data-act="bind">绑定</button></div>
+      <div class="hint">先在 WorkBuddy 登录要保存的账号，回到这里点「绑定」；之后可切换、迁移，或作为接力目标。</div>
+      <div class="sub-h">积分批次</div>
+      <div id="packages"></div>
+    </div>
+  </section>
+
+  <section class="card" style="margin-bottom:0">
+    <div class="card-h"><h2>近 <span id="daysLbl">7</span> 天用量</h2><span class="pill">本机会话统计</span></div>
+    <div class="charts" id="charts"></div>
+  </section>
+
+  <footer class="foot">
+    数据仅在本机生成与保存，凭据与 Token 不会写入此页面 · WorkBuddy 工具箱 v%%VERSION%% · 本地服务仅监听 127.0.0.1
+  </footer>
+</div>
+<div class="modal-mask" id="modalMask" role="dialog" aria-modal="true">
+  <div class="modal">
+    <h3 id="modalTitle">请确认</h3>
+    <p id="modalMsg"></p>
+    <div class="btn-row">
+      <button class="btn" id="modalCancel">取消</button>
+      <button class="btn primary" id="modalOk">确认</button>
+    </div>
+  </div>
+</div>
+<script>
+(function(){
+  var TOKEN = "%%TOKEN%%";
+  var state = { data: null, checked: new Set(), busy: false };
+
+  function $(s){ return document.querySelector(s); }
+  function esc(s){ return String(s==null?"":s).replace(/[&<>"']/g, function(c){ return {"&":"&amp;","<":"&lt;",">":"&gt;",'"':"&quot;","'":"&#39;"}[c]; }); }
+  function fmtCredit(v){
+    if (v === null || v === undefined || v === "") return "—";
+    var n = Number(v); if (!isFinite(n)) return "—";
+    return (Math.abs(n - Math.round(n)) < 1e-6) ? Math.round(n).toLocaleString("en-US") : n.toFixed(2);
+  }
+  function compact(v){
+    var n = Number(v) || 0, a = Math.abs(n);
+    if (a >= 1e8) return (n / 1e8).toFixed(2) + "亿";
+    if (a >= 1e4) return (n / 1e4).toFixed(1) + "万";
+    if (Math.abs(n - Math.round(n)) < 1e-6) return Math.round(n).toLocaleString("en-US");
+    return n.toFixed(2);
+  }
+  function req(path, opts){
+    opts = opts || {};
+    var headers = Object.assign({"X-WBT-Token": TOKEN}, opts.headers || {});
+    return fetch(path, Object.assign({}, opts, {headers: headers})).then(function(res){
+      return res.json().catch(function(){ return {ok: false, error: {code: "BAD_RESPONSE", message: "本地服务响应异常（HTTP " + res.status + "）"}}; });
+    });
+  }
+  function msgOf(r){
+    if (!r) return "操作失败";
+    if (r.report) return r.report;
+    if (r.summary) return r.summary;
+    if (r.error && r.error.message) return r.error.message;
+    return r.ok === false ? "操作失败" : "操作完成";
+  }
+  function showResult(r){
+    var box = $("#result");
+    if (!r) { box.className = "result hidden"; box.innerHTML = ""; return; }
+    var ok = r.ok !== false;
+    box.className = "result " + (ok ? "ok" : "err");
+    box.innerHTML = '<span class="dot"></span><div class="txt">' + esc(msgOf(r)) + '</div><button class="xbtn" data-act="hide_result" title="关闭">×</button>';
+  }
+  function setBusy(b){ state.busy = b; document.body.classList.toggle("busy", b); }
+  function uiConfirm(text, okText){
+    return new Promise(function(resolve){
+      var mask = $("#modalMask"), ok = $("#modalOk"), cancel = $("#modalCancel");
+      $("#modalMsg").textContent = text;
+      ok.textContent = okText || "确认";
+      mask.classList.add("show");
+      function done(v){
+        mask.classList.remove("show");
+        ok.removeEventListener("click", onOk);
+        cancel.removeEventListener("click", onNo);
+        mask.removeEventListener("click", onMask);
+        resolve(v);
+      }
+      function onOk(){ done(true); }
+      function onNo(){ done(false); }
+      function onMask(e){ if (e.target === mask) done(false); }
+      ok.addEventListener("click", onOk);
+      cancel.addEventListener("click", onNo);
+      mask.addEventListener("click", onMask);
+      ok.focus();
+    });
+  }
+
+  function doAction(payload, pendingText){
+    if (state.busy) return;
+    setBusy(true);
+    showResult({ok: true, report: pendingText || "处理中…"});
+    req("/api/action", {method: "POST", headers: {"Content-Type": "application/json"}, body: JSON.stringify(payload)}).then(function(d){
+      setBusy(false);
+      showResult(d);
+      if (d && d.ok && payload.action === "launch_client") {
+        setTimeout(loadState, 2500); setTimeout(loadState, 9000);
+        return;
+      }
+      var liveSwitch = payload.action === "switch" && payload.launch !== false;
+      if (d && d.ok && !liveSwitch && d.result !== "RELAY_SCHEDULED") {
+        return loadState();
+      }
+    }).catch(function(e){
+      setBusy(false);
+      showResult({ok: false, error: {code: "NETWORK", message: "无法连接本地服务：" + e}});
+    });
+  }
+
+  /* ---------- 图表 ---------- */
+  function lastDays(n){
+    var arr = [], now = new Date();
+    for (var i = n - 1; i >= 0; i--) arr.push(new Date(now.getFullYear(), now.getMonth(), now.getDate() - i));
+    return arr;
+  }
+  function pad2(x){ return (x < 10 ? "0" : "") + x; }
+  function dayKey(d){ return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()); }
+  function chartSvg(days, byDay, kind){
+    var W = 520, H = 172, pl = 4, pr = 4, pt = 22, pb = 24, base = H - pb, plot = base - pt;
+    var dates = lastDays(days), key = kind === "credits" ? "credits_used" : "tokens_total";
+    var vals = dates.map(function(d){ return Number((byDay[dayKey(d)] || {})[key] || 0); });
+    var maxv = Math.max.apply(null, vals.concat([0])) || 1;
+    var slot = (W - pl - pr) / dates.length, bw = Math.min(32, slot * 0.5);
+    var s = '<svg class="chart" viewBox="0 0 ' + W + ' ' + H + '" preserveAspectRatio="xMidYMax meet" role="img">';
+    s += '<line x1="' + pl + '" y1="' + base + '" x2="' + (W - pr) + '" y2="' + base + '" stroke="var(--border)" stroke-width="1"/>';
+    vals.forEach(function(v, i){
+      var h = (v / maxv) * plot; if (h < 2) h = 2;
+      var x = pl + slot * i + (slot - bw) / 2, y = base - h;
+      s += '<rect x="' + x.toFixed(1) + '" y="' + y.toFixed(1) + '" width="' + bw.toFixed(1) + '" height="' + (base - y).toFixed(1) + '" rx="6" fill="' + (v > 0 ? "var(--brand)" : "var(--bar-zero)") + '"><title>' + esc(pad2(dates[i].getMonth() + 1) + "-" + pad2(dates[i].getDate()) + "：" + compact(v)) + '</title></rect>';
+      if (v > 0) s += '<text x="' + (x + bw / 2).toFixed(1) + '" y="' + (y - 7).toFixed(1) + '" text-anchor="middle" class="c-val">' + esc(compact(v)) + '</text>';
+      s += '<text x="' + (pl + slot * i + slot / 2).toFixed(1) + '" y="' + (base + 16) + '" text-anchor="middle" class="c-x">' + pad2(dates[i].getMonth() + 1) + "-" + pad2(dates[i].getDate()) + '</text>';
+    });
+    return s + '</svg>';
+  }
+
+  /* ---------- 渲染 ---------- */
+  function poolAccounts(d){
+    if (d.pool && d.pool.accounts) return d.pool.accounts;
+    return (d.accounts || []).map(function(a){ return {name: a.name, uid: a.uid, nickname: a.nickname, active: a.active, bound: true, total: null, ok: false}; });
+  }
+  function renderPool(d){
+    var accts = poolAccounts(d);
+    if (!accts.length) {
+      var cur = (d.account || {});
+      return '<div class="empty">还没有绑定账号。当前登录：<b>' + esc(cur.nickname || cur.name || "—") + '</b>。<br>先登录要保存的账号，在下方「当前账号与绑定」里点「绑定」；换登另一个账号再绑定，之后这里就会出现账号池、接力顺序和切换按钮。</div>';
+    }
+    return accts.map(function(a){
+      var badge = a.active ? '<span class="badge">当前登录</span>' : (a.next ? '<span class="badge">接力下一站</span>' : (a.rank ? '<span class="badge">接力 #' + a.rank + '</span>' : ""));
+      var meta;
+      if (a.ok && a.total !== null && a.total !== undefined) {
+        meta = "余额 " + fmtCredit(a.total) + " 积分";
+        if (a.earliest_expiry) meta += " · 最早 " + esc(String(a.earliest_expiry).slice(0, 10)) + " 到期（剩 " + fmtCredit(a.earliest_remain) + "）";
+        if (a.subscription) meta += " · " + esc(a.subscription);
+      } else {
+        meta = a.error ? ("读取失败：" + esc(a.error)) : "—";
+      }
+      var acts = [];
+      if (!a.active && a.bound && a.ok) acts.push('<button class="btn small" data-act="switch" data-name="' + esc(a.name) + '">切换到此账号</button>');
+      if (a.bound) acts.push('<button class="btn small danger" data-act="remove" data-name="' + esc(a.name) + '">移除绑定</button>');
+      var initial = esc(String(a.nickname || a.name || "W").slice(0, 1).toUpperCase());
+      return '<div class="acct-row"><span class="av">' + initial + '</span><div class="rt"><div class="t">' + esc(a.name) + badge + '</div><div class="m">' + meta + '</div></div><div class="acts">' + acts.join("") + '</div></div>';
+    }).join("");
+  }
+  function iconCoin(){ return '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5v9"/><path d="M9.2 10.2h5.6M9.2 13.8h5.6"/></svg>'; }
+  function iconCheck(){ return '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M8 12.2l2.7 2.7 5.3-5.6"/></svg>'; }
+  function iconChart(){ return '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M5 19V5"/><path d="M5 19h14"/><path d="M8.5 15.5l3.2-4 2.6 2.2 4-5"/></svg>'; }
+  function iconClock(){ return '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="8.5"/><path d="M12 7.5V12l3 2"/></svg>'; }
+  function renderStats(d){
+    var c = d.credits || {}, ck = d.checkin || {}, u = d.usage || {}, au = d.autostart || {}, days = d.days || 7;
+    var creditVal = c.total !== undefined ? fmtCredit(c.total) + '<small>积分</small>' : '—';
+    var creditMeta = c.total !== undefined ? ((c.subscription || "体验版") + (c.expiring_soon && c.expiring_soon.expire_at ? " · 最近批次 " + esc(String(c.expiring_soon.expire_at).slice(0, 10)) + " 到期" : " · 暂无到期批次")) : "未获取到积分数据";
+    var checkVal, checkMeta;
+    if (ck.today_checked_in !== undefined) {
+      var small = ck.today_checked_in ? (" +" + fmtCredit(ck.today_credit != null ? ck.today_credit : ck.daily_credit)) : "";
+      checkVal = (ck.today_checked_in ? "已签到" : "未签到") + '<small>' + small.trim() + '</small>';
+      var bits = [];
+      if (ck.streak_days != null) bits.push("连续 " + ck.streak_days + " 天");
+      if (ck.total_credits != null) bits.push("累计 " + fmtCredit(ck.total_credits) + " 积分");
+      if (!ck.today_checked_in && ck.daily_credit) bits.push("今日可领 " + fmtCredit(ck.daily_credit) + " 积分");
+      checkMeta = bits.join(" · ") || "—";
+    } else { checkVal = "—"; checkMeta = "未获取到签到状态"; }
+    var usageVal = "—", usageMeta = "暂无本机用量数据";
+    if (d.usage && u.totals) {
+      usageVal = compact(u.totals.credits_used) + '<small>积分消耗</small>';
+      usageMeta = "Tokens " + compact(u.totals.tokens_total) + " · " + (u.totals.model_records || 0) + " 次模型调用";
+    }
+    var autoVal, autoMeta;
+    if (au.installed) {
+      autoVal = "已开启";
+      autoMeta = au.backend === "task" ? "Windows 计划任务 · 登录后与每日 00:05" : (au.daemon_running ? "登录自动启动 · 守护进程运行中" : "登录 Windows 后自动启动");
+    } else { autoVal = "未开启"; autoMeta = "可在对话中安装开机自启，或点面板里的签到按钮"; }
+    return '' +
+      '<div class="card stat"><div class="s-head"><span class="ic">' + iconCoin() + '</span>积分余额</div><div class="s-val">' + creditVal + '</div><div class="s-meta">' + creditMeta + '</div></div>' +
+      '<div class="card stat"><div class="s-head"><span class="ic">' + iconCheck() + '</span>今日签到</div><div class="s-val">' + checkVal + '</div><div class="s-meta">' + esc(checkMeta) + '</div></div>' +
+      '<div class="card stat"><div class="s-head"><span class="ic">' + iconChart() + '</span>近 ' + days + ' 天用量</div><div class="s-val">' + usageVal + '</div><div class="s-meta">' + esc(usageMeta) + '</div></div>' +
+      '<div class="card stat"><div class="s-head"><span class="ic">' + iconClock() + '</span>开机自启</div><div class="s-val">' + autoVal + '</div><div class="s-meta">' + esc(autoMeta) + '</div></div>';
+  }
+  function renderPackages(d){
+    var items = (d.credits || {}).packages || [];
+    if (!items.length) return '<div class="empty">暂无有剩余额度的积分批次。每日签到或活动领取后会显示在这里，并标出到期时间。</div>';
+    return '<div class="pkg">' + items.slice(0, 6).map(function(p){
+      var remain = Number(p.remain || 0), size = Number(p.size || 0);
+      var pct = size > 0 ? Math.max(0, Math.min(100, remain / size * 100)) : 0;
+      return '<div class="pkg-row"><div class="p-top"><span class="pkg-name">' + esc(p.name || "积分批次") + '</span><span class="pkg-exp">' + esc(String(p.expire_at || "").slice(0, 10)) + ' 到期</span></div><div class="bar"><i style="width:' + pct.toFixed(1) + '%"></i></div><div class="pkg-num">剩余 ' + fmtCredit(remain) + ' / ' + fmtCredit(size) + ' 积分' + (p.source === "free" ? " · 免费" : (p.source === "paid" ? " · 付费" : "")) + '</div></div>';
+    }).join("") + '</div>';
+  }
+  function renderSessions(d){
+    var list = d.sessions || [];
+    var el = $("#sessList");
+    if (!el) return;
+    el.innerHTML = list.length ? list.map(function(s){
+      return '<label class="sess"><input type="checkbox" class="chk sess-check" data-id="' + esc(s.id) + '"' + (state.checked.has(s.id) ? " checked" : "") + '><span class="st">' + esc(s.title || "(无标题)") + (s.space ? '<span class="space-tag">' + esc(s.space) + '</span>' : "") + '</span><span class="meta">' + esc(String(s.updated || "").slice(5, 16)) + '</span></label>';
+    }).join("") : '<div class="empty" style="padding:12px 2px">当前账号暂无本地对话。</div>';
+    var ids = new Set(list.map(function(s){ return s.id; }));
+    state.checked.forEach(function(id){ if (!ids.has(id)) state.checked.delete(id); });
+    $("#sessCount").textContent = "共 " + list.length + " 个对话";
+    updatePicked();
+  }
+  function updatePicked(){
+    $("#pickPill").textContent = "已选 " + state.checked.size + " 个";
+    var ca = $("#checkAll");
+    if (ca) { var total = (state.data && state.data.sessions || []).length; ca.checked = total > 0 && state.checked.size === total; }
+  }
+  function fillSelect(sel, targets, placeholder){
+    if (!sel) return;
+    var prev = sel.value;
+    var html = '<option value="">' + esc(placeholder) + '</option>' + targets.map(function(a){ return '<option value="' + esc(a.name) + '">' + esc(a.name) + (a.nickname ? "（" + esc(a.nickname) + "）" : "") + '</option>'; }).join("");
+    sel.innerHTML = html;
+    if (prev && targets.some(function(a){ return a.name === prev; })) sel.value = prev;
+  }
+  function render(d){
+    var acc = d.account || {}, c = d.credits || {};
+    var nick = acc.nickname || acc.name || "未登录";
+    $("#accInit").textContent = String(nick).slice(0, 1).toUpperCase();
+    $("#accName").textContent = nick;
+    var bits = [];
+    if (c.subscription) bits.push(c.subscription);
+    if (acc.uid) bits.push("uid " + String(acc.uid).slice(0, 8) + "…");
+    $("#accMeta").textContent = bits.join(" · ") || "未获取到登录账号";
+    var cb = $("#clientBtn");
+    if (cb) {
+      var cRun = !!d.client_running, cCan = !!d.client_launchable;
+      cb.className = "clientbtn " + (cRun ? "on" : "off");
+      cb.title = cRun ? "WorkBuddy 正在运行" : (cCan ? "点击启动 WorkBuddy" : "未找到 WorkBuddy 启动器");
+      $("#clientTxt").textContent = cRun ? "WorkBuddy 运行中" : (cCan ? "启动 WorkBuddy" : "WorkBuddy 未安装");
+    }
+    $("#stats").innerHTML = renderStats(d);
+    $("#pool").innerHTML = renderPool(d);
+    var pool = d.pool || {};
+    $("#poolPill").textContent = pool.recommended_next ? "接力下一站：" + pool.recommended_next : "临期优先";
+    var targets = (d.accounts || []).filter(function(a){ return !a.active; });
+    fillSelect($("#migrateTo"), targets, targets.length ? "选择目标账号" : "先绑定另一个账号");
+    $("#relayTo").innerHTML = '<option value="">' + esc(pool.recommended_next ? "自动：接力下一站（" + pool.recommended_next + "）" : "自动按临期优先选择") + '</option>' + targets.map(function(a){ return '<option value="' + esc(a.name) + '">' + esc(a.name) + (a.nickname ? "（" + esc(a.nickname) + "）" : "") + '</option>'; }).join("");
+    $("#bindCount").textContent = (d.accounts || []).length + " 个绑定";
+    $("#bindInfo").innerHTML = '<div class="acct-row"><span class="av">' + esc(String(nick).slice(0, 1).toUpperCase()) + '</span><div class="rt"><div class="t">' + esc(nick) + '<span class="badge">当前登录</span></div><div class="m">' + esc((c.subscription || "—") + (acc.uid ? " · uid " + String(acc.uid).slice(0, 8) + "…" : "")) + '</div></div></div>';
+    renderSessions(d);
+    $("#packages").innerHTML = renderPackages(d);
+    var cfg = d.config || {};
+    var ar = $("#autoRelay"), at = $("#autoThreshold"), ae = $("#autoEvery");
+    if (document.activeElement !== ar) ar.checked = !!cfg.relay_auto;
+    if (document.activeElement !== at) at.value = (cfg.relay_threshold != null ? cfg.relay_threshold : 30);
+    if (document.activeElement !== ae) ae.value = (cfg.relay_every_min != null ? cfg.relay_every_min : 5);
+    $("#daysLbl").textContent = d.days || 7;
+    if (d.usage && d.usage.by_day) {
+      var byDay = {}; d.usage.by_day.forEach(function(x){ byDay[x.date] = x; });
+      var days = d.days || 7;
+      var cSum = 0, tSum = 0;
+      d.usage.by_day.forEach(function(x){ cSum += Number(x.credits_used || 0); tSum += Number(x.tokens_total || 0); });
+      $("#charts").innerHTML = '<div class="chart-box"><h3><span>积分消耗</span><span>' + compact(cSum) + '</span></h3>' + chartSvg(days, byDay, "credits") + '</div><div class="chart-box"><h3><span>Token 用量</span><span>' + compact(tSum) + '</span></h3>' + chartSvg(days, byDay, "tokens") + '</div>';
+    } else {
+      $("#charts").innerHTML = '<div class="empty">暂无用量数据（本机统计将在这里按天展示）。</div>';
+    }
+  }
+
+  function loadState(){
+    return req("/api/state").then(function(d){
+      if (d && d.ok) { state.data = d; if (d.errors && d.errors.length) showResult({ok: false, report: d.errors.join("；")}); render(d); }
+      else { showResult(d || {ok: false, error: {code: "STATE", message: "读取状态失败"}}); }
+    }).catch(function(e){ showResult({ok: false, error: {code: "NETWORK", message: "无法连接本地服务：" + e}}); });
+  }
+
+  /* ---------- 事件 ---------- */
+  document.addEventListener("click", function(ev){
+    var btn = ev.target.closest ? ev.target.closest("[data-act]") : null;
+    if (!btn || state.busy) return;
+    var act = btn.getAttribute("data-act"), name = btn.getAttribute("data-name") || "";
+    if (act === "hide_result") { showResult(null); return; }
+    if (act === "refresh") { loadState(); return; }
+    if (act === "launch_client") {
+      if (state.data && state.data.client_running) { loadState(); return; }
+      doAction({action: "launch_client"}, "正在启动 WorkBuddy…"); return;
+    }
+    if (act === "checkin") { doAction({action: "checkin", all: true}, "正在签到…"); return; }
+    if (act === "bind") {
+      var inp = $("#bindName"), nm = (inp && inp.value || "").trim();
+      if (!nm) { showResult({ok: false, report: "请先填写账号名（如 主号 / 小号）。"}); if (inp) inp.focus(); return; }
+      doAction({action: "bind", name: nm}, "正在绑定当前登录账号…"); return;
+    }
+    if (act === "switch") {
+      var running = !!(state.data && state.data.client_running);
+      var qs = running
+        ? "确认切换到「" + name + "」？\n\nWorkBuddy 将关闭并自动重启，当前对话会中断。"
+        : "确认切换到「" + name + "」？\n\nWorkBuddy 当前未运行：会直接改用该账号的登录态，下次打开 WorkBuddy 即以此账号登录。";
+      uiConfirm(qs, "切换").then(function(ok){
+        if (!ok) return;
+        doAction({action: "switch", name: name, launch: running}, running ? "正在安排切换到「" + name + "」…" : "正在切换登录态…");
+      });
+      return;
+    }
+    if (act === "remove") {
+      uiConfirm("移除账号绑定「" + name + "」？\n只删除本机保存的登录态快照，不影响账号本身。", "移除").then(function(ok){
+        if (!ok) return;
+        doAction({action: "remove_account", name: name}, "正在移除绑定…");
+      });
+      return;
+    }
+    if (act === "migrate") {
+      var to = ($("#migrateTo") || {}).value || "";
+      if (!to) { showResult({ok: false, report: "还没有目标账号：请先登录另一个账号并在右侧「绑定当前登录账号」。", }); return; }
+      var ids = Array.from(state.checked), full = !!($("#fullOpt") || {}).checked;
+      var all = ids.length === 0;
+      var q = all ? ("未勾选对话，将把当前账号的全部本地对话迁移到「" + to + "」") : ("将把勾选的 " + ids.length + " 个对话迁移到「" + to + "」");
+      q += (full ? "（完整迁移：对话/空间/记忆/连接器/自动化/云端映射）" : "（仅迁移对话）") + "。\n\n迁移是移动，原账号不再显示；会先自动备份，可回滚。继续？";
+      uiConfirm(q, "迁移").then(function(ok){
+        if (!ok) return;
+        doAction({action: "migrate", to: to, ids: ids, all: all, full: full}, "正在迁移，请稍候…");
+      });
+      return;
+    }
+    if (act === "rollback") {
+      uiConfirm("回滚最近一次迁移？\n将还原对话归属、空间合并、记忆/连接器文件、自动化归属与云端映射。", "回滚").then(function(ok){
+        if (!ok) return;
+        doAction({action: "rollback"}, "正在回滚…");
+      });
+      return;
+    }
+    if (act === "relay") {
+      var rt = ($("#relayTo") || {}).value || "";
+      var ids2 = Array.from(state.checked), all2 = ids2.length === 0;
+      var th = Number(($("#autoThreshold") || {}).value);
+      var tgt = rt || ((state.data && state.data.pool) || {}).recommended_next || "接力下一站";
+      var q2 = "立即接力到「" + tgt + "」？\n将把" + (all2 ? "全部本地对话" : "勾选的 " + ids2.length + " 个对话") + "连同记忆、连接器迁移过去，然后自动切换账号并重启 WorkBuddy。";
+      uiConfirm(q2, "立即接力").then(function(ok){
+        if (!ok) return;
+        doAction({action: "relay", to: rt, ids: ids2, all: all2, threshold: isFinite(th) && th >= 0 ? th : null}, "正在接力，请稍候…");
+      });
+      return;
+    }
+    if (act === "relay_auto") {
+      var on = !!($("#autoRelay") || {}).checked;
+      var th2 = Number(($("#autoThreshold") || {}).value), ev2 = Number(($("#autoEvery") || {}).value);
+      var payload2 = {action: "relay_auto", enable: on, threshold: isFinite(th2) ? th2 : null, every: isFinite(ev2) ? ev2 : null};
+      if (on) {
+        uiConfirm("开启自动接力：当前账号余额 ≤ " + (isFinite(th2) ? th2 : 30) + " 分时，自动迁移全部对话并切换到下一个可用账号（WorkBuddy 会重启）。继续？", "开启").then(function(ok){
+          if (!ok) return;
+          doAction(payload2, "正在保存自动接力设置…");
+        });
+      } else {
+        doAction(payload2, "正在保存自动接力设置…");
+      }
+      return;
+    }
+  });
+  document.addEventListener("change", function(ev){
+    var t = ev.target;
+    if (!t) return;
+    if (t.classList && t.classList.contains("sess-check")) {
+      if (t.checked) state.checked.add(t.getAttribute("data-id")); else state.checked.delete(t.getAttribute("data-id"));
+      updatePicked();
+    } else if (t.id === "checkAll") {
+      var all = t.checked, list = (state.data && state.data.sessions) || [];
+      list.forEach(function(s){ if (all) state.checked.add(s.id); else state.checked.delete(s.id); });
+      renderSessions(state.data);
+    }
+  });
+
+  /* ---------- 主题 ---------- */
+  (function(){
+    var root = document.documentElement, key = "wbt-theme";
+    var saved = null; try { saved = localStorage.getItem(key); } catch(e) {}
+    var mq = window.matchMedia("(prefers-color-scheme: dark)");
+    var forced = null; try { forced = new URLSearchParams(window.location.search).get("theme"); } catch(e) {}
+    function apply(t){ root.setAttribute("data-theme", t); }
+    apply(forced === "dark" || forced === "light" ? forced : (saved || (mq.matches ? "dark" : "light")));
+    var btn = document.getElementById("themeToggle");
+    if (btn) btn.addEventListener("click", function(){
+      var cur = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
+      apply(cur); try { localStorage.setItem(key, cur); } catch(e) {}
+    });
+  })();
+
+  loadState();
+  setInterval(function(){ if (!state.busy && document.visibilityState !== "hidden") loadState(); }, 30000);
+})();
+</script>
+</body>
+</html>
+"""
+
+
+def _ui_log(msg):
+    try:
+        ensure_dir(logs_dir())
+        with open(os.path.join(logs_dir(), "ui.log"), "a", encoding="utf-8") as f:
+            f.write("[%s] %s\n" % (datetime.now().strftime("%Y-%m-%d %H:%M:%S"), msg))
+    except OSError:
+        pass
+
+
+def _invalidate_state_cache():
+    _STATE_CACHE["t"] = 0.0
+    _STATE_CACHE["days"] = None
+    _STATE_CACHE["data"] = None
+
+
+def ui_state(days=7):
+    # 页面定时刷新或多个标签页同时请求时，4 秒内复用同一份状态，避免重复解密与并发助手进程；
+    # 切换进行中（有未结束的操作）时不复用缓存，保证阶段进度及时可见
+    with _STATE_LOCK:
+        now = time.time()
+        st = None
+        try:
+            st = read_switch_state()
+        except Exception:  # noqa: BLE001
+            st = None
+        switching = bool(st and st.get("stage") not in ("done", "failed"))
+        if (not switching) and _STATE_CACHE["data"] is not None and _STATE_CACHE["days"] == days and (now - _STATE_CACHE["t"]) < 4.0:
+            return _STATE_CACHE["data"]
+        data = _build_ui_state(days)
+        data["switch_state"] = st
+        _STATE_CACHE["t"] = time.time()
+        _STATE_CACHE["days"] = days
+        _STATE_CACHE["data"] = data
+        return data
+
+
+def _build_ui_state(days=7):
+    # 总览要覆盖全部账号：这里一次性采集所有账号的积分 / 签到 / 本机用量，
+    # 既给前端做合计与按账号筛选，也顺带构造账号池，避免重复请求接口。
+    data = collect_dashboard(days, with_pool=False, with_status=False)
+    try:
+        items, usage_all, usage_error = _collect_accounts_full(days)
+    except Exception as e:  # noqa: BLE001
+        items, usage_all, usage_error = [], None, "%s: %s" % (type(e).__name__, e)
+    data["accounts_full"] = items
+    data["usage_all"] = usage_all
+    data["aggregate"] = _aggregate_accounts(items)
+    if usage_error:
+        data["errors"].append(usage_error)
+    for i in items:
+        if i.get("error"):
+            data["errors"].append("账号「%s」读取失败：%s" % (i.get("nickname") or i.get("name") or "未知", i["error"]))
+    # 顶层 account / credits / checkin / usage 保持「当前登录账号」，供迁移页与兼容逻辑使用
+    cur_item = None
+    for i in items:
+        if i.get("active"):
+            cur_item = i
+            break
+    if cur_item is None and items:
+        cur_item = items[0]
+    if cur_item:
+        data["account"] = {
+            "name": cur_item.get("name"),
+            "uid": cur_item.get("uid"),
+            "nickname": cur_item.get("nickname"),
+        }
+        data["credits"] = cur_item.get("credits")
+        data["checkin"] = cur_item.get("checkin")
+        data["usage"] = cur_item.get("usage")
+    try:
+        data["pool"] = _pool_public(_pool_from_full(items, float(load_config().get("relay_threshold") or 0)))
+    except Exception:  # noqa: BLE001
+        data["pool"] = None
+
+    uid = (data.get("account") or {}).get("uid")
+    if uid:
+        try:
+            data["sessions"] = _list_sessions(uid, 100)
+        except ToolError as e:
+            data["errors"].append(e.message)
+    # 本机所有留有会话的账号（含未绑定的），供迁移页选择来源
+    try:
+        data["local_accounts"] = _discover_local_accounts()
+    except Exception as e:  # noqa: BLE001
+        data["local_accounts"] = []
+        data["errors"].append("扫描本机账号失败：%s" % short(e))
+    data["config"] = load_config()
+    data["version"] = VERSION
+    data["days"] = data.get("days") or days
+    try:
+        data["client_running"] = _client_running()
+    except Exception:  # noqa: BLE001
+        data["client_running"] = False
+    try:
+        rt = find_runtime()
+        data["client_launchable"] = bool(rt and os.path.isfile(rt.get("launcher") or ""))
+    except Exception:  # noqa: BLE001
+        data["client_launchable"] = False
+    data["generated_at"] = now_iso()
+    # 最近一次登录请求（只含非敏感元数据，不含 state/令牌）
+    try:
+        data["login_requests"] = [r for r in (_oauth_public(x) for x in _oauth_load()["logins"].values()) if r][-6:]
+    except Exception:  # noqa: BLE001
+        data["login_requests"] = []
+    data["ok"] = True
+    return data
+
+
+def _run_cli_json(argv):
+    """在服务进程内调用脚本子命令并捕获 JSON（带全局锁，避免 stdout 重定向竞争）。"""
+    global UI_CLI_LOCK
+    if UI_CLI_LOCK is None:
+        import threading
+
+        UI_CLI_LOCK = threading.Lock()
+    with UI_CLI_LOCK:
+        buf = io.StringIO()
+        with contextlib.redirect_stdout(buf):
+            try:
+                rc = main(list(argv))
+            except SystemExit as e:
+                rc = int(e.code or 0)
+            except Exception as e:  # noqa: BLE001
+                rc = 1
+                buf.write(json.dumps({"ok": False, "error": {"code": "ERROR", "message": "%s: %s" % (type(e).__name__, e)}}, ensure_ascii=False))
+        text = buf.getvalue().strip()
+        _invalidate_state_cache()
+    try:
+        obj = json.loads(text)
+    except ValueError:
+        obj = {"ok": False, "error": {"code": "BAD_OUTPUT", "message": short(text, 200)}}
+    if not isinstance(obj, dict):
+        obj = {"ok": False, "error": {"code": "BAD_OUTPUT", "message": "unexpected output"}}
+    obj["_rc"] = rc
+    return obj
+
+
+def ui_action(payload):
+    if not isinstance(payload, dict):
+        return {"ok": False, "error": {"code": "BAD_REQUEST", "message": "请求格式无效"}}
+    action = payload.get("action")
+    if action == "insights_reindex":
+        try:
+            started = _insights().ensure_index_async(force=True)
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "error": {"code": "REINDEX_FAILED", "message": "重建索引失败：%s" % short(e)}}
+        return {"ok": True, "result": "REINDEX_STARTED" if started else "REINDEX_RUNNING",
+                "report": "已在后台开始重建上下文索引" if started else "索引正在重建中"}
+    if action == "checkin":
+        name = str(payload.get("name") or "").strip()
+        if name:
+            return _run_cli_json(["checkin", "--account", name])
+        return _run_cli_json(["checkin", "--all"])
+    if action in ("travel_depart", "travel_claim"):
+        name = str(payload.get("name") or "").strip() or None
+        try:
+            ctx = resolve_account(name)
+        except ToolError as e:
+            return {"ok": False, "error": e.to_dict()}
+        try:
+            out = travel_depart(ctx) if action == "travel_depart" else travel_claim(ctx)
+        except ToolError as e:
+            return {"ok": False, "error": e.to_dict()}
+        except Exception as e:  # noqa: BLE001
+            _ui_log("travel action error: %s: %s" % (type(e).__name__, e))
+            return {"ok": False, "error": {"code": "TRAVEL_ERROR", "message": "旅行操作失败：%s" % short(e)}}
+        _invalidate_state_cache()
+        return out
+    if action == "bind":
+        name = str(payload.get("name") or "").strip()
+        return _run_cli_json(["accounts", "bind", name])
+    if action == "switch":
+        name = str(payload.get("name") or "").strip()
+        argv = ["accounts", "switch", name, "--delay", "2.5"]
+        if payload.get("launch") is False:
+            argv.append("--no-launch")
+        if payload.get("allow_unverified") is True:
+            argv.append("--allow-unverified")
+        return _run_cli_json(argv)
+    if action == "switch_cancel":
+        # 取消只代表停止等待，不代表已经回滚
+        op_id = str(payload.get("op_id") or "").strip() or None
+        try:
+            st = switch_state_cancel(op_id)
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "error": {"code": "CANCEL_FAILED", "message": short(e)}}
+        _invalidate_state_cache()
+        return {"ok": True, "result": "WATCH_CANCELLED", "cancelled": True, "switch_state": st,
+                "report": "已停止等待（后台流程可能仍在进行，不会自动回滚）"}
+    if action == "probe_account":
+        name = str(payload.get("name") or "").strip()
+        if not name:
+            return {"ok": False, "error": {"code": "NO_ACCOUNT", "message": "请指定要重新检查的账号"}}
+        return _run_cli_json(["accounts", "probe", name])
+    if action == "login_start":
+        name = str(payload.get("name") or "").strip()
+        bind = str(payload.get("bind") or "").strip()
+        argv = ["accounts", "login", "start"]
+        if name:
+            argv += ["--account", name]
+        if bind:
+            argv += ["--bind", bind]
+        v = str(payload.get("variant") or "").strip().lower()
+        if v in ("cn", "ai"):
+            argv += ["--variant", v]
+        return _run_cli_json(argv)
+    if action == "login_poll":
+        login_id = str(payload.get("loginId") or "").strip()
+        if not login_id or not re.match(r"^wb_[0-9a-f]{8,32}$", login_id):
+            return {"ok": False, "error": {"code": "BAD_REQUEST", "message": "无效的登录请求编号"}}
+        return _run_cli_json(["accounts", "login", "poll", login_id])
+    if action == "login_cancel":
+        login_id = str(payload.get("loginId") or "").strip()
+        if not login_id or not re.match(r"^wb_[0-9a-f]{8,32}$", login_id):
+            return {"ok": False, "error": {"code": "BAD_REQUEST", "message": "无效的登录请求编号"}}
+        return _run_cli_json(["accounts", "login", "cancel", login_id])
+    if action == "launch_client":
+        try:
+            launched = _launch_client()
+        except Exception as e:  # noqa: BLE001
+            return {"ok": False, "error": {"code": "LAUNCH_FAILED", "message": "启动 WorkBuddy 失败：%s" % short(e)}}
+        if not launched:
+            return {"ok": False, "error": {"code": "RUNTIME_NOT_FOUND", "message": "未找到 WorkBuddy 启动器，请手动打开客户端"}}
+        return {"ok": True, "report": "已启动 WorkBuddy"}
+    if action == "remove_account":
+        name = str(payload.get("name") or "").strip()
+        return _run_cli_json(["accounts", "remove", name])
+    if action == "migrate" or action == "migrate_preview":
+        to = str(payload.get("to") or "").strip()
+        if not to:
+            return {"ok": False, "error": {"code": "NO_TARGET", "message": "请选择目标账号"}}
+        argv = ["sessions", "migrate", "--to", to]
+        from_uid = str(payload.get("from_uid") or "").strip()
+        from_name = str(payload.get("from") or "").strip()
+        if from_uid:
+            argv += ["--from-uid", from_uid]
+        elif from_name:
+            argv += ["--from", from_name]
+        ids = [str(x) for x in (payload.get("ids") or []) if str(x).strip()]
+        if payload.get("all") or not ids:
+            argv.append("--all")
+        else:
+            argv += ["--ids"] + ids
+        if payload.get("full"):
+            argv.append("--full")
+        if action == "migrate_preview":
+            argv.append("--dry-run")
+        return _run_cli_json(argv)
+    if action == "rollback":
+        return _run_cli_json(["sessions", "rollback"])
+    if action == "relay":
+        argv = ["relay", "now"]
+        to = str(payload.get("to") or "").strip()
+        if to:
+            argv += ["--to", to]
+        th = payload.get("threshold")
+        if isinstance(th, (int, float)) and not isinstance(th, bool) and th >= 0:
+            argv += ["--threshold", str(th)]
+        ids = [str(x) for x in (payload.get("ids") or []) if str(x).strip()]
+        if payload.get("all") or not ids:
+            argv.append("--all")
+        else:
+            argv += ["--ids"] + ids
+        return _run_cli_json(argv)
+    if action == "relay_auto":
+        enable = bool(payload.get("enable"))
+        argv = ["relay", "auto", "on" if enable else "off"]
+        if enable:
+            for key, flag in (("threshold", "--threshold"), ("every", "--every")):
+                v = payload.get(key)
+                if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    argv += [flag, str(v)]
+        return _run_cli_json(argv)
+    if action == "autostart":
+        mode = payload.get("mode")
+        if mode not in ("install", "uninstall", "status"):
+            return {"ok": False, "error": {"code": "BAD_REQUEST", "message": "无效的自启操作"}}
+        argv = ["autostart", mode]
+        if mode == "install":
+            argv += ["--backend", "auto"]
+        return _run_cli_json(argv)
+    if action == "restart_service":
+        try:
+            port = int(UI_SERVER.get("port") or UI_DEFAULT_PORT)
+        except (TypeError, ValueError):
+            port = UI_DEFAULT_PORT
+        try:
+            return _schedule_ui_restart(port)
+        except OSError as e:
+            return {"ok": False, "error": {"code": "RESTART_FAILED", "message": "重启本地服务失败：%s" % short(e)}}
+    return {"ok": False, "error": {"code": "BAD_ACTION", "message": "不支持的操作：%s" % short(action, 40)}}
+
+
+def _ui_url(port):
+    return "http://127.0.0.1:%d/" % int(port)
+
+
+def _ui_health(port, timeout=0.8):
+    try:
+        with urllib.request.urlopen(_ui_url(port) + "api/health", timeout=timeout) as r:
+            obj = json.loads(r.read().decode("utf-8", "replace"))
+        return isinstance(obj, dict) and obj.get("app") == "workbuddy-toolbox-ui"
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _ui_proc_path():
+    return os.path.join(data_dir(), "ui.json")
+
+
+WEB_ASSETS = {
+    "/assets/app.css": ("assets/app.css", "text/css; charset=utf-8"),
+    "/assets/app.js": ("assets/app.js", "application/javascript; charset=utf-8"),
+    "/assets/favicon.svg": ("assets/favicon.svg", "image/svg+xml"),
+}
+
+
+def _web_dir():
+    here = os.path.dirname(os.path.abspath(__file__))
+    cand = os.path.normpath(os.path.join(here, "..", "web"))
+    return cand if os.path.isdir(cand) else None
+
+
+def _read_web_asset(rel):
+    base = _web_dir()
+    if not base:
+        return None
+    p = os.path.normpath(os.path.join(base, rel))
+    if not p.startswith(base + os.sep) or not os.path.isfile(p):
+        return None
+    try:
+        with open(p, "rb") as f:
+            return f.read()
+    except OSError:
+        return None
+
+
+def _ui_handler_class():
+    from http.server import BaseHTTPRequestHandler
+    from urllib.parse import urlsplit, parse_qs
+    import hmac
+
+    class Handler(BaseHTTPRequestHandler):
+        server_version = "WBToolboxUI/" + VERSION
+
+        def log_message(self, fmt, *args):  # noqa: A003
+            _ui_log("%s %s" % (self.address_string(), fmt % args))
+
+        def _extra_hosts(self):
+            """额外允许访问的主机名（默认只允许 127.0.0.1 / localhost）。
+
+            来源：环境变量 `WBT_UI_ALLOWED_HOSTS`（逗号分隔）与
+            `~/.workbuddy/toolbox/ui-allowed-hosts.json` 的 `{"hosts": [...]}`。
+            需要经 Tailscale Serve 等本机反向代理访问时显式放行 tailnet 域名；
+            页面令牌与接口鉴权不变。
+            """
+            out = set()
+            raw = os.environ.get("WBT_UI_ALLOWED_HOSTS") or ""
+            for item in raw.split(","):
+                item = item.strip().lower()
+                if item:
+                    out.add(item)
+            try:
+                cfg = read_json(os.path.join(data_dir(), "ui-allowed-hosts.json"), None)
+            except Exception:  # noqa: BLE001
+                cfg = None
+            if isinstance(cfg, dict):
+                for item in cfg.get("hosts") or []:
+                    item = str(item or "").strip().lower()
+                    if item:
+                        out.add(item)
+            return out
+
+        def _host_ok(self):
+            port = UI_SERVER.get("port")
+            if not port:
+                return False
+            host = (self.headers.get("Host") or "").strip().lower()
+            if host in {"127.0.0.1:%d" % port, "localhost:%d" % port}:
+                return True
+            extra = self._extra_hosts()
+            if not extra:
+                return False
+            hostname = host[1:].split("]")[0] if host.startswith("[") else host.rsplit(":", 1)[0]
+            return host in extra or hostname in extra
+
+        def _origin_ok(self):
+            origin = self.headers.get("Origin")
+            if not origin:
+                return True
+            try:
+                o = urlsplit(origin)
+            except ValueError:
+                return False
+            port = UI_SERVER.get("port")
+            if o.scheme == "http" and o.hostname in ("127.0.0.1", "localhost") and (o.port or 80) == port:
+                return True
+            extra = self._extra_hosts()
+            if not extra:
+                return False
+            hostname = (o.hostname or "").lower()
+            full = "%s:%s" % (hostname, o.port) if o.port else hostname
+            return o.scheme in ("http", "https") and (hostname in extra or full in extra)
+
+        def _token_ok(self):
+            token = UI_SERVER.get("token") or ""
+            header = self.headers.get("X-WBT-Token") or ""
+            try:
+                return bool(token) and hmac.compare_digest(token.encode("utf-8"), header.encode("utf-8"))
+            except Exception:  # noqa: BLE001
+                return False
+
+        def _send(self, code, body, content_type="application/json; charset=utf-8"):
+            data = body.encode("utf-8", "replace") if isinstance(body, str) else body
+            self.send_response(code)
+            self.send_header("Content-Type", content_type)
+            self.send_header("Content-Length", str(len(data)))
+            self.send_header("Cache-Control", "no-store")
+            self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("Referrer-Policy", "no-referrer")
+            self.end_headers()
+            try:
+                self.wfile.write(data)
+            except (BrokenPipeError, ConnectionResetError):
+                pass
+
+        def _json(self, code, obj):
+            self._send(code, json.dumps(obj, ensure_ascii=False))
+
+        def do_GET(self):  # noqa: N802
+            if not self._host_ok():
+                return self._json(403, {"ok": False, "error": {"code": "BAD_HOST", "message": "仅允许 127.0.0.1 访问"}})
+            parsed = urlsplit(self.path)
+            path = parsed.path
+            if path == "/":
+                raw = _read_web_asset("index.html")
+                html = raw.decode("utf-8", "replace") if raw is not None else UI_TEMPLATE
+                html = html.replace("%%TOKEN%%", UI_SERVER.get("token") or "").replace("%%VERSION%%", VERSION)
+                return self._send(200, html, "text/html; charset=utf-8")
+            if path in WEB_ASSETS:
+                data = _read_web_asset(WEB_ASSETS[path][0])
+                if data is None:
+                    return self._json(404, {"ok": False, "error": {"code": "NOT_FOUND", "message": "not found"}})
+                return self._send(200, data, WEB_ASSETS[path][1])
+            if path == "/api/health":
+                return self._json(200, {"ok": True, "app": "workbuddy-toolbox-ui", "version": VERSION, "pid": os.getpid()})
+            if path == "/api/state":
+                if not self._token_ok():
+                    return self._json(401, {"ok": False, "error": {"code": "UNAUTHORIZED", "message": "缺少或无效的访问令牌"}})
+                try:
+                    qs = parse_qs(parsed.query)
+                    days = int((qs.get("days") or ["7"])[0])
+                except (ValueError, TypeError):
+                    days = 7
+                days = max(1, min(days, 30))
+                try:
+                    return self._json(200, ui_state(days))
+                except Exception as e:  # noqa: BLE001
+                    _ui_log("state error: %s: %s" % (type(e).__name__, e))
+                    return self._json(200, {"ok": False, "error": {"code": "STATE_ERROR", "message": "读取状态失败：%s" % short(e)}})
+            if path == "/api/sessions":
+                if not self._token_ok():
+                    return self._json(401, {"ok": False, "error": {"code": "UNAUTHORIZED", "message": "缺少或无效的访问令牌"}})
+                qs = parse_qs(parsed.query)
+                uid = str((qs.get("uid") or [""])[0]).strip()
+                if not uid:
+                    return self._json(400, {"ok": False, "error": {"code": "NO_UID", "message": "缺少 uid 参数"}})
+                try:
+                    limit = int((qs.get("limit") or ["200"])[0])
+                except (ValueError, TypeError):
+                    limit = 200
+                try:
+                    items = _list_sessions(uid, max(1, min(limit, 500)), with_brief=True)
+                    return self._json(200, {"ok": True, "uid": uid, "sessions": items})
+                except ToolError as e:
+                    return self._json(200, {"ok": False, "error": {"code": e.code, "message": e.message}})
+                except Exception as e:  # noqa: BLE001
+                    _ui_log("sessions error: %s: %s" % (type(e).__name__, e))
+                    return self._json(200, {"ok": False, "error": {"code": "SESSIONS_ERROR", "message": "读取会话失败：%s" % short(e)}})
+            if path == "/api/insights":
+                if not self._token_ok():
+                    return self._json(401, {"ok": False, "error": {"code": "UNAUTHORIZED", "message": "缺少或无效的访问令牌"}})
+                qs = parse_qs(parsed.query)
+
+                def _q(name, default=""):
+                    return str((qs.get(name) or [default])[0]).strip()
+
+                try:
+                    days = int(_q("days", "7") or 7)
+                except ValueError:
+                    days = 7
+                try:
+                    limit = int(_q("limit", "120") or 120)
+                except ValueError:
+                    limit = 120
+                try:
+                    mod = _insights()
+                    mod.ensure_index_async()
+                    try:
+                        labels = {a["uid"]: a["label"] for a in _discover_local_accounts() if a.get("uid")}
+                    except Exception:  # noqa: BLE001
+                        labels = {}
+                    data = mod.query(
+                        days=days,
+                        uid=_q("uid") or None,
+                        day=_q("day") or None,
+                        skill=_q("skill") or None,
+                        tool=_q("tool") or None,
+                        cmd=_q("cmd") or None,
+                        search=_q("search") or None,
+                        sort=_q("sort", "recent") or "recent",
+                        limit=limit,
+                        account_labels=labels,
+                        sid=_q("sid") or None,
+                        start=_q("start") or None,
+                        end=_q("end") or None,
+                        month=_q("month") or None,
+                        cal_month=_q("cal") or None,
+                        all_dates=_q("all").lower() in ("1", "true", "yes", "on"),
+                    )
+                    return self._json(200, data)
+                except Exception as e:  # noqa: BLE001
+                    _ui_log("insights error: %s: %s" % (type(e).__name__, e))
+                    return self._json(200, {"ok": False, "error": {"code": "INSIGHTS_ERROR", "message": "读取洞察数据失败：%s" % short(e)}})
+            if path == "/api/insights/calendar":
+                if not self._token_ok():
+                    return self._json(401, {"ok": False, "error": {"code": "UNAUTHORIZED", "message": "缺少或无效的访问令牌"}})
+                qs = parse_qs(parsed.query)
+
+                def _cq(name, default=""):
+                    return str((qs.get(name) or [default])[0]).strip()
+
+                try:
+                    mod = _insights()
+                    mod.ensure_index_async()
+                    data = mod.calendar_data(_cq("month") or None, uid=_cq("uid") or None)
+                    return self._json(200, data)
+                except Exception as e:  # noqa: BLE001
+                    _ui_log("insights calendar error: %s: %s" % (type(e).__name__, e))
+                    return self._json(200, {"ok": False, "error": {"code": "INSIGHTS_ERROR", "message": "读取月历数据失败：%s" % short(e)}})
+            if path == "/api/travel":
+                if not self._token_ok():
+                    return self._json(401, {"ok": False, "error": {"code": "UNAUTHORIZED", "message": "缺少或无效的访问令牌"}})
+                try:
+                    return self._json(200, {"ok": True, "generated_at": now_iso(), "accounts": collect_travel()})
+                except Exception as e:  # noqa: BLE001
+                    _ui_log("travel error: %s: %s" % (type(e).__name__, e))
+                    return self._json(200, {"ok": False, "error": {"code": "TRAVEL_ERROR", "message": "读取旅行状态失败：%s" % short(e)}})
+            return self._json(404, {"ok": False, "error": {"code": "NOT_FOUND", "message": "not found"}})
+
+        def do_POST(self):  # noqa: N802
+            if not self._host_ok():
+                return self._json(403, {"ok": False, "error": {"code": "BAD_HOST", "message": "仅允许 127.0.0.1 访问"}})
+            if not self._origin_ok():
+                return self._json(403, {"ok": False, "error": {"code": "BAD_ORIGIN", "message": "来源不被允许"}})
+            if urlsplit(self.path).path != "/api/action":
+                return self._json(404, {"ok": False, "error": {"code": "NOT_FOUND", "message": "not found"}})
+            if not self._token_ok():
+                return self._json(401, {"ok": False, "error": {"code": "UNAUTHORIZED", "message": "缺少或无效的访问令牌"}})
+            ctype = (self.headers.get("Content-Type") or "").split(";")[0].strip().lower()
+            if ctype != "application/json":
+                return self._json(415, {"ok": False, "error": {"code": "BAD_CONTENT_TYPE", "message": "需要 application/json"}})
+            try:
+                length = int(self.headers.get("Content-Length") or "0")
+            except ValueError:
+                length = 0
+            if length <= 0 or length > 65536:
+                return self._json(400, {"ok": False, "error": {"code": "BAD_REQUEST", "message": "请求体为空或过大"}})
+            try:
+                payload = json.loads(self.rfile.read(length).decode("utf-8", "replace"))
+            except ValueError:
+                return self._json(400, {"ok": False, "error": {"code": "BAD_REQUEST", "message": "请求 JSON 无效"}})
+            try:
+                result = ui_action(payload)
+            except Exception as e:  # noqa: BLE001
+                _ui_log("action error: %s: %s" % (type(e).__name__, e))
+                result = {"ok": False, "error": {"code": "ACTION_ERROR", "message": "%s: %s" % (type(e).__name__, short(e))}}
+            return self._json(200, result)
+
+    return Handler
+
+
+def cmd_serve(args):
+    from http.server import ThreadingHTTPServer
+    import secrets
+
+    port = int(getattr(args, "port", UI_DEFAULT_PORT) or UI_DEFAULT_PORT)
+    try:
+        server = ThreadingHTTPServer(("127.0.0.1", port), _ui_handler_class())
+        server.daemon_threads = True
+    except OSError as e:
+        return emit({
+            "ok": False,
+            "error": {
+                "code": "PORT_IN_USE",
+                "message": "本地端口 %d 无法监听（可能已有实例在运行，或端口被占用）：%s" % (port, e),
+            },
+            "url": _ui_url(port),
+        }, 1)
+    actual_port = server.server_address[1]
+    token = _ui_load_or_create_token()
+    UI_SERVER.clear()
+    UI_SERVER.update({"port": actual_port, "token": token, "pid": os.getpid()})
+    UI_HTTP_SERVER.clear()
+    UI_HTTP_SERVER["server"] = server
+    ensure_dir(data_dir())
+    try:
+        write_json_atomic(_ui_proc_path(), {
+            "pid": os.getpid(), "port": actual_port, "started_at": now_iso(), "version": VERSION,
+        })
+    except OSError:
+        pass
+    url = _ui_url(actual_port)
+    if not getattr(args, "quiet", False):
+        emit({"ok": True, "url": url, "port": actual_port, "pid": os.getpid(), "report": "交互式工具箱已启动：%s（仅本机 127.0.0.1）" % url})
+    if getattr(args, "open", False):
+        try:
+            import webbrowser
+
+            webbrowser.open(url)
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        server.serve_forever(poll_interval=0.5)
+    except KeyboardInterrupt:
+        pass
+    finally:
+        try:
+            server.server_close()
+        except Exception:  # noqa: BLE001
+            pass
+        cur = read_json(_ui_proc_path(), None)
+        if isinstance(cur, dict) and cur.get("pid") == os.getpid():
+            try:
+                os.remove(_ui_proc_path())
+            except OSError:
+                pass
+    return 0
+
+
+def _ui_stop_running():
+    info = read_json(_ui_proc_path(), None)
+    pids = []
+    if isinstance(info, dict) and info.get("pid"):
+        pids.append(info.get("pid"))
+    # 以端口上实际应答的服务为准（防止 ui.json 与监听进程不一致导致停不掉）
+    try:
+        port = int(info.get("port") or UI_DEFAULT_PORT) if isinstance(info, dict) else UI_DEFAULT_PORT
+    except (TypeError, ValueError):
+        port = UI_DEFAULT_PORT
+    for probe_port in {port, UI_DEFAULT_PORT}:
+        try:
+            with urllib.request.urlopen(_ui_url(probe_port) + "api/health", timeout=0.8) as r:
+                obj = json.loads(r.read().decode("utf-8", "replace"))
+            if isinstance(obj, dict) and obj.get("app") == "workbuddy-toolbox-ui" and obj.get("pid"):
+                pids.append(obj.get("pid"))
+        except Exception:  # noqa: BLE001
+            pass
+    stopped = False
+    for pid in pids:
+        if pid and _pid_alive(pid):
+            _terminate_pid(pid)
+            for _ in range(15):
+                if not _pid_alive(pid):
+                    break
+                time.sleep(0.15)
+            stopped = True
+    return stopped
+
+
+def _ui_token_path():
+    return os.path.join(data_dir(), "ui-token")
+
+
+def _ui_load_or_create_token():
+    """页面访问令牌：持久化到本机 ui-token，服务重启后已打开的标签页不会因令牌轮换而 401。"""
+    import secrets
+
+    path = _ui_token_path()
+    try:
+        with open(path, "r", encoding="ascii") as f:
+            saved = f.read().strip()
+        if len(saved) >= 24 and re.fullmatch(r"[A-Za-z0-9_\-]+", saved):
+            return saved
+    except (OSError, ValueError):
+        pass
+    token = secrets.token_urlsafe(24)
+    try:
+        ensure_dir(data_dir())
+        write_bytes_atomic(path, (token + "\n").encode("ascii"))
+        try:
+            os.chmod(path, 0o600)
+        except OSError:
+            pass
+    except OSError:
+        pass
+    return token
+
+
+def _ui_start_detached(port):
+    kwargs = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL, "close_fds": True}
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+    else:
+        kwargs["start_new_session"] = True
+    subprocess.Popen(_backend_command(["serve", "--port", str(port), "--quiet"]), **kwargs)
+
+
+def _schedule_ui_restart(port):
+    """在服务进程内安排自重启：先让当前进程关闭监听释放端口，再拉起新进程。
+
+    不依赖外部引导进程，避免旧进程退出时连带终止尚未拉起服务的引导子进程。
+    """
+    server = UI_HTTP_SERVER.get("server")
+    if server is None:
+        return {"ok": False, "error": {"code": "RESTART_UNAVAILABLE", "message": "当前进程未持有监听套接字，请手动重启服务"}}
+
+    def _restart():
+        try:
+            time.sleep(0.4)  # 让本次响应先写回客户端
+            server.shutdown()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            server.server_close()
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            _ui_start_detached(port)
+        except Exception as e:  # noqa: BLE001
+            _ui_log("restart failed: %s: %s" % (type(e).__name__, e))
+        time.sleep(0.3)
+        os._exit(0)
+
+    threading.Thread(target=_restart, daemon=True).start()
+    return {
+        "ok": True,
+        "result": "RESTART_SCHEDULED",
+        "report": "本地服务正在重启，约 2 秒后自动恢复（页面会自动重新连接）。",
+    }
+
+
+def _ui_startup_script_path():
+    return os.path.join(_startup_dir(), "WorkBuddyToolbox-UI.vbs")
+
+
+def cmd_ui(args):
+    action = args.action
+    port = int(getattr(args, "port", UI_DEFAULT_PORT) or UI_DEFAULT_PORT)
+    if action == "status":
+        info = read_json(_ui_proc_path(), None) or {}
+        running = _ui_health(port)
+        return emit({
+            "ok": True,
+            "running": running,
+            "url": _ui_url(port) if running else None,
+            "pid": info.get("pid") if running else None,
+            "port": port,
+            "autostart": os.path.isfile(_ui_startup_script_path()),
+        })
+    if action == "start":
+        if _ui_health(port):
+            url = _ui_url(port)
+            if getattr(args, "open", False):
+                try:
+                    import webbrowser
+
+                    webbrowser.open(url)
+                except Exception:  # noqa: BLE001
+                    pass
+            return emit({"ok": True, "running": True, "already": True, "url": url, "report": "交互式工具箱已在运行：%s" % url})
+        try:
+            _ui_start_detached(port)
+        except OSError as e:
+            raise ToolError("UI_START_FAILED", "启动本地界面服务失败：%s" % short(e))
+        for _ in range(30):
+            time.sleep(0.15)
+            if _ui_health(port, timeout=0.4):
+                url = _ui_url(port)
+                if getattr(args, "open", False):
+                    try:
+                        import webbrowser
+
+                        webbrowser.open(url)
+                    except Exception:  # noqa: BLE001
+                        pass
+                return emit({"ok": True, "running": True, "url": url, "report": "交互式工具箱已启动：%s（可直接点按钮签到、切换、迁移、接力）" % url})
+        raise ToolError("UI_START_FAILED", "本地界面服务未在预期时间内就绪，请检查端口 %d 是否被占用" % port)
+    if action == "stop":
+        stopped = _ui_stop_running()
+        return emit({"ok": True, "stopped": stopped, "report": "已停止交互式工具箱服务" if stopped else "没有正在运行的交互式工具箱服务"})
+    if action == "autostart":
+        flag = getattr(args, "flag", None)
+        path = _ui_startup_script_path()
+        if flag == "on":
+            script = os.path.abspath(__file__)
+            content = (
+                "' WorkBuddy Toolbox: local interactive UI at logon\n"
+                'Set sh = CreateObject("WScript.Shell")\n'
+                'sh.Run """' + _pythonw_path() + '"" ""' + script + '"" ui start --port ' + str(port) + '", 0, False\n'
+            )
+            try:
+                ensure_dir(_startup_dir())
+                try:
+                    with open(path, "w", encoding="mbcs", errors="replace") as f:
+                        f.write(content)
+                except LookupError:
+                    with open(path, "w", encoding="ascii", errors="replace") as f:
+                        f.write(content)
+            except OSError as e:
+                raise ToolError("UI_AUTOSTART_FAILED", "写入启动项失败：%s" % short(e))
+            started = _ui_health(port)
+            if not started:
+                try:
+                    _ui_start_detached(port)
+                    for _ in range(30):
+                        time.sleep(0.15)
+                        if _ui_health(port, timeout=0.4):
+                            started = True
+                            break
+                except OSError:
+                    pass
+            return emit({
+                "ok": True, "autostart": True, "running": started, "url": _ui_url(port) if started else None,
+                "startup_script": path,
+                "report": "已开启登录自启的本地界面：以后开机直接在浏览器打开 %s 即可点按钮操作（服务在后台，仅监听本机）" % _ui_url(port),
+            })
+        if flag == "off":
+            removed = False
+            try:
+                if os.path.isfile(path):
+                    os.remove(path)
+                    removed = True
+            except OSError as e:
+                raise ToolError("UI_AUTOSTART_FAILED", "移除启动项失败：%s" % short(e))
+            return emit({"ok": True, "autostart": False, "removed": removed, "report": "已关闭登录自启的本地界面" + ("（当前运行中的服务未停止）" if _ui_health(port) else "")})
+        raise ToolError("BAD_REQUEST", "用法：ui autostart on|off")
+    raise ToolError("BAD_REQUEST", "用法：ui start|stop|status|autostart on|off")
+
+
+# ---------------------------------------------------------------------------
+# 诊断
+# ---------------------------------------------------------------------------
+def cmd_doctor(args):
+    runtime = find_runtime()
+    auth_file = find_auth_file()
+    result = {
+        "ok": True,
+        "version": VERSION,
+        "platform": sys.platform,
+        "python": sys.version.split()[0],
+        "workbuddy_root": workbuddy_root(),
+        "data_dir": data_dir(),
+        "db_exists": os.path.isfile(db_file()),
+        "runtime": runtime,
+        "auth_file": auth_file,
+    }
+    problems = []
+    checks = {}
+    if not runtime:
+        problems.append("未找到 WorkBuddy 客户端运行时（可用 WORKBUDDY_EXE 指定）")
+    else:
+        try:
+            reply = run_helper({"operation": "probe"})
+            checks["runtime_probe"] = {"ok": True, "electron": reply.get("electron")}
+        except ToolError as e:
+            checks["runtime_probe"] = {"ok": False, "code": e.code, "message": e.message}
+            problems.append(e.message)
+    if not auth_file:
+        problems.append("未找到登录凭据文件，请先在 WorkBuddy 客户端登录")
+    else:
+        try:
+            ctx = load_ctx(auth_file)
+            checks["session"] = {"ok": True, "uid": ctx["uid"], "endpoint": ctx["endpoint"], "nickname": decrypt_nickname(ctx, use_cache=False)}
+        except ToolError as e:
+            checks["session"] = {"ok": False, "code": e.code, "message": e.message}
+            problems.append(e.message)
+        if checks.get("session", {}).get("ok"):
+            try:
+                token = decrypt_token(load_ctx(auth_file))
+                checks["token_decrypt"] = {"ok": True, "token_length": len(token)}
+            except ToolError as e:
+                checks["token_decrypt"] = {"ok": False, "code": e.code, "message": e.message}
+                problems.append(e.message)
+    reg = load_registry()
+    checks["accounts"] = {"bound": len(reg.get("accounts", []))}
+    # 自启状态（schtasks 在受限环境可能不可用，此时报告启动文件夹方案）
+    if os.name == "nt":
+        st = _autostart_state()
+        checks["autostart"] = {
+            "installed": st["installed"],
+            "backend": st["backend"],
+            "task": TASK_NAME,
+            "daemon_running": st["daemon_running"],
+        }
+    if args.online:
+        try:
+            ctx = load_ctx(auth_file) if auth_file else None
+            if ctx:
+                code, body = _checkin_status(build_headers(ctx), ctx["endpoint"])
+                checks["api_checkin_status"] = {"http": code, "ok": api_ok(code, body), "today_checked_in": unwrap_data(body).get("today_checked_in")}
+                if not api_ok(code, body):
+                    problems.append("签到状态接口返回异常（HTTP %s）" % code)
+        except ToolError as e:
+            checks["api_checkin_status"] = {"ok": False, "message": e.message}
+            problems.append(e.message)
+    result["checks"] = checks
+    result["problems"] = problems
+    result["ok"] = not problems
+    return emit(result, 0 if not problems else 1)
+
+
+# ---------------------------------------------------------------------------
+# 入口
+# ---------------------------------------------------------------------------
+def build_parser():
+    parser = argparse.ArgumentParser(prog="wb_toolbox", description="WorkBuddy 工具箱")
+    sub = parser.add_subparsers(dest="command")
+
+    p = sub.add_parser("doctor", help="环境与链路自检")
+    p.add_argument("--online", action="store_true", help="同时检查签到状态接口")
+
+    p = sub.add_parser("status", help="查看账号、积分余额、到期批次与今日签到状态")
+    p.add_argument("--account", help="绑定账号名；缺省为当前登录账号")
+    p.add_argument("--with-usage", action="store_true", help="同时附带本机用量统计")
+    p.add_argument("--days", type=int, default=7, help="用量统计天数，默认 7")
+
+    p = sub.add_parser("usage", help="查看本机用量统计（积分消耗 + Token）")
+    p.add_argument("--account", help="绑定账号名；缺省为当前登录账号")
+    p.add_argument("--days", type=int, default=7, help="统计天数，默认 7")
+
+    p = sub.add_parser("dashboard", help="生成 WorkBuddy 风格的可视化面板（单文件 HTML 快照）")
+    p.add_argument("--days", type=int, default=7, help="用量统计天数，默认 7")
+
+    p = sub.add_parser("checkin", help="每日签到")
+    p.add_argument("--account", help="只签到指定绑定账号")
+    p.add_argument("--all", action="store_true", help="签到全部绑定账号（含当前登录账号）")
+    p.add_argument("--silent", action="store_true", help="无窗口运行模式：不打印，写入日志文件")
+
+    p = sub.add_parser("travel", help="派猫猫旅行（成长中心）：查看状态 / 手动派出 / 手动领取奖励")
+    p.add_argument("travel_action", nargs="?", choices=["status", "depart", "claim"], default="status",
+                   help="status=只读状态（默认），depart=派出，claim=领取奖励")
+    p.add_argument("name", nargs="?", help="账号名；缺省为客户端当前登录账号")
+
+    p = sub.add_parser("accounts", help="账号绑定、列表与切换")
+    asub = p.add_subparsers(dest="accounts_action")
+    asub.add_parser("list", help="列出绑定账号与当前账号")
+    b = asub.add_parser("bind", help="把当前登录账号保存为快照并绑定名称")
+    b.add_argument("name")
+    b.add_argument("--force", action="store_true", help="覆盖同名/同身份绑定")
+    s = asub.add_parser("switch", help="一键切换到指定账号（客户端会自动重启）")
+    s.add_argument("name")
+    s.add_argument("--delay", type=float, default=1.5, help="延迟秒数，默认 1.5")
+    s.add_argument("--no-launch", action="store_true", help="只写入目标登录态，不关闭/启动 WorkBuddy（适用客户端未运行）")
+    s.add_argument("--allow-unverified", action="store_true",
+                   help="预检结果不明（网络不可达/无法解密）时仍按原快照继续；默认暂停切换")
+    pr = asub.add_parser("probe", help="只重新检查某个绑定账号的登录态（单账号重试，不切换）")
+    pr.add_argument("name")
+    lg = asub.add_parser("login", help="OAuth 重新登录绑定账号（浏览器授权，可恢复的登录请求）")
+    lsub = lg.add_subparsers(dest="login_action")
+    ls1 = lsub.add_parser("start", help="发起一次登录请求，返回 loginId 与授权链接")
+    ls1.add_argument("--account", help="重新登录这个已绑定账号（校验 UID 一致后才入库）")
+    ls1.add_argument("--bind", help="登录后把账号绑定为这个名字（新账号）")
+    ls1.add_argument("--variant", choices=["cn", "ai"], help="档位；缺省按账号域名判断")
+    ls2 = lsub.add_parser("poll", help="轮询一次登录请求（用发起时的版本与 state）")
+    ls2.add_argument("login_id")
+    ls3 = lsub.add_parser("cancel", help="取消一次登录请求")
+    ls3.add_argument("login_id")
+    ls4 = lsub.add_parser("status", help="查看最近的登录请求状态")
+    ls4.add_argument("--account", help="只看指定账号的登录请求")
+    r = asub.add_parser("remove", help="移除账号绑定")
+    r.add_argument("name")
+
+    p = sub.add_parser("sessions", help="对话列表与迁移")
+    ssub = p.add_subparsers(dest="sessions_action")
+    ls = ssub.add_parser("list", help="列出当前账号的本地对话")
+    ls.add_argument("--account", help="查看指定绑定账号的对话")
+    ls.add_argument("--limit", type=int, default=100)
+    mg = ssub.add_parser("migrate", help="把对话迁移到另一个绑定账号")
+    mg.add_argument("--to", required=True, help="目标绑定账号名")
+    mg.add_argument("--from", dest="from_account", help="来源绑定账号名；缺省为当前登录账号")
+    mg.add_argument("--from-uid", dest="from_uid", help="来源账号 uid；可指向本机任意留有会话的账号（含未绑定）")
+    mg.add_argument("--all", action="store_true", help="迁移全部本地未删除对话")
+    mg.add_argument("--ids", nargs="+", help="只迁移指定对话（会话 id 或 sessions list 的序号）")
+    mg.add_argument("--with-spaces", action="store_true", help="独占空间随对话一起迁移（同名空间合并）")
+    mg.add_argument("--with-memory", action="store_true", help="合并长期记忆（追加去重）")
+    mg.add_argument("--with-connectors", action="store_true", help="合并连接器配置（深度合并，保留目标已有项）")
+    mg.add_argument("--with-automations", action="store_true", help="自动化任务归属一并迁移")
+    mg.add_argument("--reset-cloud-mapping", action="store_true", help="重置所选对话的云端同步映射（换账号后可跨设备同步）")
+    mg.add_argument("--full", action="store_true", help="完整迁移：空间 + 记忆 + 连接器 + 自动化归属 + 云端映射")
+    mg.add_argument("--dry-run", action="store_true", help="仅预览，不写入")
+    rb = ssub.add_parser("rollback", help="回滚最近一次（或指定）迁移")
+    rb.add_argument("--manifest", help="迁移记录路径；缺省取最近一次未回滚的")
+
+    p = sub.add_parser("pool", help="积分池：查看各账号余额/到期并按临期优先排序")
+    p.add_argument("--threshold", type=float, help="接力阈值（默认取配置）")
+
+    p = sub.add_parser("relay", help="积分接力：余额不足时交接对话与上下文到下一个账号")
+    rsub = p.add_subparsers(dest="relay_action")
+    rp = rsub.add_parser("plan", help="查看是否需要接力、下一站是哪个账号")
+    rp.add_argument("--threshold", type=float)
+    rn = rsub.add_parser("now", help="立即接力：迁移当前对话并切换到目标账号（会重启 WorkBuddy）")
+    rn.add_argument("--to", help="目标绑定账号名；缺省按临期优先自动选择")
+    rn.add_argument("--threshold", type=float)
+    rn.add_argument("--session-id", help="要携带的对话 id；缺省取当前会话 CODEBUDDY_SESSION_ID")
+    rn.add_argument("--ids", nargs="+", help="要携带的对话 id（可多个）；与 --all、--session-id 三选一")
+    rn.add_argument("--all", action="store_true", help="携带来源账号全部本地对话（默认只带当前对话）")
+    rn.add_argument("--delay", type=float, default=2.5, help="切换延迟秒数，默认 2.5")
+    ra = rsub.add_parser("auto", help="自动接力：守护进程定时检查余额并自动交接")
+    ra.add_argument("state", choices=["on", "off", "status"])
+    ra.add_argument("--threshold", type=float, help="余额阈值（分），默认 30")
+    ra.add_argument("--every", type=float, help="检查间隔（分钟），默认 5")
+
+    p = sub.add_parser("serve", help="启动交互式工具箱界面（本地服务，仅 127.0.0.1）")
+    p.add_argument("--port", type=int, default=UI_DEFAULT_PORT)
+    p.add_argument("--quiet", action="store_true")
+    p.add_argument("--open", action="store_true")
+
+    p = sub.add_parser("ui", help="交互式界面：启动 / 停止 / 状态 / 登录自启")
+    p.add_argument("action", choices=["start", "stop", "status", "autostart"])
+    p.add_argument("flag", nargs="?", choices=["on", "off"])
+    p.add_argument("--port", type=int, default=UI_DEFAULT_PORT)
+    p.add_argument("--open", action="store_true")
+
+    p = sub.add_parser("autostart", help="开机自启签到（Windows）")
+    p.add_argument("action", choices=["install", "status", "uninstall"])
+    p.add_argument("--backend", choices=["auto", "task", "startup"], default="auto",
+                   help="install 时的自启方式：auto 优先计划任务、受限时回退到用户启动文件夹")
+
+    p = sub.add_parser("daemon", help="开机自启守护进程（隐藏运行，内部使用）")
+    p.add_argument("--silent", action="store_true")
+    p.add_argument("--delay", type=float, default=45.0, help="启动后延迟秒数，默认 45")
+
+    w = sub.add_parser("_switch-worker", help=argparse.SUPPRESS)
+    w.add_argument("name")
+    w.add_argument("--delay", type=float, default=1.5)
+    w.add_argument("--no-launch", action="store_true")
+    w.add_argument("--launch", action="store_true")
+    w.add_argument("--op", default="")
+    w.add_argument("--allow-unverified", action="store_true")
+    _dw = sub.add_parser("_decrypt-worker", help=argparse.SUPPRESS)
+    _dw.add_argument("out", nargs="?")
+    return parser
+
+
+def main(argv=None):
+    try:
+        sys.stdout.reconfigure(encoding="utf-8", errors="replace")
+    except Exception:
+        pass
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    if not args.command:
+        parser.print_help()
+        return 2
+    if args.command == "_decrypt-worker":
+        out_path = getattr(args, "out", None)
+        try:
+            payload = json.loads(sys.stdin.read())
+            reply = run_helper({"operation": "decrypt", "value": payload["value"]})
+            text = reply.get("text") or ""
+            obj = {"ok": True, "accessToken": text}
+        except Exception as e:  # noqa: BLE001
+            obj = {"ok": False, "error": "%s: %s" % (type(e).__name__, short(e))}
+        if out_path:
+            try:
+                with open(out_path, "w", encoding="utf-8") as f:
+                    json.dump(obj, f)
+            except OSError:
+                pass
+        else:
+            try:
+                sys.stdout.write(json.dumps(obj) + "\n")
+                sys.stdout.flush()
+            except Exception:  # noqa: BLE001
+                pass
+        return 0
+    if args.command == "_switch-worker":
+        launch = not getattr(args, "no_launch", False) if not getattr(args, "launch", False) else True
+        return _switch_worker(args.name, args.delay, launch=launch, op_id=getattr(args, "op", "") or None,
+                              allow_unverified=bool(getattr(args, "allow_unverified", False)))
+    try:
+        if args.command == "doctor":
+            return cmd_doctor(args)
+        if args.command == "status":
+            return cmd_status(args)
+        if args.command == "usage":
+            return cmd_usage(args)
+        if args.command == "dashboard":
+            return cmd_dashboard(args)
+        if args.command == "checkin":
+            return cmd_checkin(args)
+        if args.command == "travel":
+            return cmd_travel(args)
+        if args.command == "accounts":
+            if args.accounts_action == "list":
+                return cmd_accounts_list(args)
+            if args.accounts_action == "bind":
+                return cmd_accounts_bind(args)
+            if args.accounts_action == "switch":
+                return cmd_accounts_switch(args)
+            if args.accounts_action == "probe":
+                return cmd_accounts_probe(args)
+            if args.accounts_action == "login":
+                return cmd_accounts_login(args)
+            if args.accounts_action == "remove":
+                return cmd_accounts_remove(args)
+            parser.parse_args(["accounts", "-h"])
+            return 2
+        if args.command == "sessions":
+            if args.sessions_action == "list":
+                return cmd_sessions_list(args)
+            if args.sessions_action == "migrate":
+                return cmd_sessions_migrate(args)
+            if args.sessions_action == "rollback":
+                return cmd_sessions_rollback(args)
+            parser.parse_args(["sessions", "-h"])
+            return 2
+        if args.command == "pool":
+            return cmd_pool(args)
+        if args.command == "relay":
+            act = getattr(args, "relay_action", None)
+            if act in (None, "plan"):
+                if act is None:
+                    args.threshold = getattr(args, "threshold", None)
+                return cmd_relay_plan(args)
+            if act == "now":
+                return cmd_relay_now(args)
+            if act == "auto":
+                return cmd_relay_auto(args)
+            parser.parse_args(["relay", "-h"])
+            return 2
+        if args.command == "autostart":
+            return cmd_autostart(args)
+        if args.command == "daemon":
+            return cmd_daemon(args)
+        if args.command == "serve":
+            return cmd_serve(args)
+        if args.command == "ui":
+            return cmd_ui(args)
+    except ToolError as e:
+        return emit(e.to_dict(), 1)
+    except KeyboardInterrupt:
+        return 130
+    except Exception as e:  # noqa: BLE001
+        return emit({"ok": False, "error": {"code": "UNEXPECTED", "message": "%s: %s" % (type(e).__name__, e)}}, 1)
+    return 2
+
+
+if __name__ == "__main__":
+    sys.exit(main())

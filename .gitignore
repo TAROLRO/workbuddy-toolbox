@@ -1,0 +1,19 @@
+# Python
+__pycache__/
+*.py[cod]
+*.egg-info/
+.venv/
+
+# 编辑器 / 系统
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# 个人工作记录与设计原型（不随仓库发布）
+.workbuddy/
+prototype/
+
+# 运行时产物（本机生成，不应提交）
+*.log

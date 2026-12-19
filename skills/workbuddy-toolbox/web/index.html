@@ -1,0 +1,493 @@
+<!DOCTYPE html>
+<html lang="zh-CN" data-theme="light">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>WorkBuddy 工具箱</title>
+<link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
+<link rel="stylesheet" href="/assets/app.css">
+</head>
+<body>
+<div class="app">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-mark" aria-hidden="true">
+        <svg viewBox="0 0 128 128" width="36" height="36" xmlns="http://www.w3.org/2000/svg">
+          <defs><linearGradient id="bm" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#25CFAE"/><stop offset="1" stop-color="#087866"/></linearGradient></defs>
+          <rect x="4" y="4" width="120" height="120" rx="32" fill="url(#bm)"/>
+          <circle cx="64" cy="58" r="26" fill="none" stroke="#fff" stroke-width="9"/>
+          <path d="M52 58l9 9 18-20" fill="none" stroke="#fff" stroke-width="9" stroke-linecap="round" stroke-linejoin="round"/>
+          <path d="M44 96h40" stroke="#fff" stroke-width="9" stroke-linecap="round" opacity=".5"/>
+        </svg>
+      </div>
+      <div class="brand-text">
+        <span class="brand-name">WorkBuddy 工具箱</span>
+        <span class="brand-sub">本地控制台</span>
+      </div>
+    </div>
+
+    <nav class="nav" aria-label="主导航">
+      <button class="nav-item active" data-view="overview">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 13.5 12 5l8 8.5"/><path d="M6.5 12v7h11v-7"/></svg>
+        <span>总览</span>
+      </button>
+      <button class="nav-item" data-view="accounts">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><circle cx="9" cy="8.5" r="3.5"/><path d="M3 19c.6-3.2 3-5 6-5s5.4 1.8 6 5"/><circle cx="17.5" cy="9.5" r="2.4"/><path d="M16 14.2c2.4.2 4.3 1.6 5 4.3"/></svg>
+        <span>账号与接力</span>
+        <span class="nav-count" id="navAccounts">0</span>
+      </button>
+      <button class="nav-item" data-view="insights">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M12 3.2 3.4 7.8 12 12.4l8.6-4.6L12 3.2Z"/><path d="M3.4 12.2 12 16.8l8.6-4.6"/><path d="M3.4 16.4 12 21l8.6-4.6"/></svg>
+        <span>上下文洞察</span>
+      </button>
+      <button class="nav-item" data-view="migration">
+        <svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.7" stroke-linecap="round" stroke-linejoin="round"><path d="M4 6.5h11a2 2 0 0 1 2 2v4a2 2 0 0 1-2 2H9l-4 3v-3H4a2 2 0 0 1-2-2v-4a2 2 0 0 1 2-2Z" transform="translate(1.5 1)"/><path d="M18.5 9.5h.5a2 2 0 0 1 2 2v3a2 2 0 0 1-2 2h-1v3l-3.4-3"/></svg>
+        <span>对话迁移</span>
+        <span class="nav-count" id="navSessions">0</span>
+      </button>
+    </nav>
+
+    <div class="sidebar-foot">
+      <div class="client-card" id="clientCard">
+        <span class="status-dot" id="clientDot"></span>
+        <div class="client-text">
+          <b id="clientState">检测中…</b>
+          <small id="clientHint">WorkBuddy 客户端</small>
+        </div>
+      </div>
+      <button class="btn ghost block" id="clientLaunchBtn" data-act="launch_client" hidden>启动 WorkBuddy</button>
+      <div class="side-note">数据仅保存在本机 · 127.0.0.1<br><span id="verLbl">v%%VERSION%%</span></div>
+    </div>
+  </aside>
+
+  <main class="main">
+    <header class="topbar">
+      <div class="topbar-title">
+        <h1 id="viewTitle">总览</h1>
+        <p id="viewSub">积分、签到与用量一览</p>
+      </div>
+      <div class="topbar-actions">
+        <span class="sync-lbl" id="syncLbl" title="最近一次成功读取数据的时间">—</span>
+        <button class="icon-btn" id="refreshBtn" data-act="refresh" title="刷新数据" aria-label="刷新数据">
+          <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-2.4-5.7"/><path d="M20 4.8V9h-4.2"/></svg>
+        </button>
+        <button class="icon-btn" id="themeToggle" title="切换深浅色" aria-label="切换深浅色">
+          <svg class="ic-sun" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><circle cx="12" cy="12" r="4"/><path d="M12 2.8v2.2M12 19v2.2M2.8 12H5M19 12h2.2M5.2 5.2l1.6 1.6M17.2 17.2l1.6 1.6M18.8 5.2l-1.6 1.6M6.8 17.2l-1.6 1.6"/></svg>
+          <svg class="ic-moon" viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 14.5A8.5 8.5 0 0 1 9.5 4a8.5 8.5 0 1 0 10.5 10.5Z"/></svg>
+        </button>
+        <div class="user-chip">
+          <span class="avatar" id="accInit">W</span>
+          <div class="user-text">
+            <b id="accName">…</b>
+            <small id="accMeta">加载中</small>
+          </div>
+        </div>
+      </div>
+    </header>
+
+    <div class="content">
+      <div class="errbar" id="errBar" hidden>
+        <div class="errbar-body">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="12" cy="12" r="9"/><path d="M12 7.5v5.2"/><path d="M12 16.3v.2"/></svg>
+          <div class="errbar-text" id="errText"></div>
+        </div>
+        <div class="errbar-actions">
+          <button class="btn small" data-act="refresh">重试</button>
+          <button class="btn small ghost" data-act="restart_service">重启本地服务</button>
+        </div>
+      </div>
+
+      <!-- 总览 -->
+      <section class="view active" id="view-overview">
+        <div class="view-tools">
+          <span class="tools-label">账号范围</span>
+          <select class="select slim" id="scopeSel" aria-label="账号范围"></select>
+          <span class="tools-label">统计范围</span>
+          <div class="seg" id="daysSeg" role="group" aria-label="用量统计天数">
+            <button class="seg-btn" data-days="7">7 天</button>
+            <button class="seg-btn" data-days="14">14 天</button>
+            <button class="seg-btn" data-days="30">30 天</button>
+          </div>
+        </div>
+        <p class="hint data-src" id="dataSrcNote">汇总口径：积分余额来自各账号的官方接口实时查询；本机 Token 用量来自本地会话日志。两者来源不同，不可直接相加。</p>
+        <div class="hero-grid">
+          <article class="card hero">
+            <div class="hero-head">
+              <span class="eyebrow">积分余额</span>
+              <span class="chip" id="planChip">—</span>
+            </div>
+            <div class="hero-amount"><span id="creditAmount">—</span><small>积分</small></div>
+            <p class="hero-meta" id="creditMeta">正在读取积分信息…</p>
+            <div class="hero-groups" id="heroGroups"></div>
+            <div class="hero-expiry" id="heroExpiry"></div>
+          </article>
+          <article class="card checkin">
+            <div class="hero-head">
+              <span class="eyebrow" id="dailyEyebrow">今日签到</span>
+              <div class="head-right">
+                <select class="mode-sel" id="cardModeSel" aria-label="切换卡片内容" title="切换卡片内容">
+                  <option value="checkin">每日签到</option>
+                  <option value="travel">派猫猫旅行</option>
+                </select>
+                <span class="chip" id="checkinChip">—</span>
+              </div>
+            </div>
+            <div class="checkin-main">
+              <div>
+                <div class="checkin-state" id="checkinState">—</div>
+                <p class="muted" id="checkinMeta">—</p>
+              </div>
+              <button class="btn primary lg" id="checkinBtn" data-act="checkin">
+                <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>
+                <span id="checkinBtnText">一键全部签到</span>
+              </button>
+            </div>
+            <div class="checkin-list" id="checkinList"></div>
+            <div class="checkin-foot" id="checkinFoot"></div>
+          </article>
+        </div>
+
+        <div class="stat-row">
+          <article class="card stat">
+            <span class="eyebrow">近 <em id="daysLblA">7</em> 天积分消耗</span>
+            <div class="stat-val" id="sumCredits">—</div>
+            <p class="muted" id="sumCreditsMeta">—</p>
+          </article>
+          <article class="card stat">
+            <span class="eyebrow">近 <em id="daysLblB">7</em> 天 Token 用量</span>
+            <div class="stat-val" id="sumTokens">—</div>
+            <p class="muted" id="sumTokensMeta">—</p>
+          </article>
+          <article class="card stat">
+            <span class="eyebrow">开机自启</span>
+            <div class="stat-val small" id="autoVal">—</div>
+            <p class="muted" id="autoMeta">—</p>
+          </article>
+        </div>
+
+        <div class="two-col uneven">
+          <article class="card chart-card">
+            <div class="card-head">
+              <h2>用量趋势</h2>
+              <span class="chip plain"><span id="scopeLblA">全部账号</span> · 最近 <span id="daysLblC">7</span> 天 · 本机统计</span>
+            </div>
+            <div class="charts">
+              <div class="chart-box">
+                <div class="chart-title"><span>积分消耗</span><b id="chartCreditsTotal">—</b></div>
+                <div class="chart-canvas" id="chartCredits"></div>
+              </div>
+              <div class="chart-box">
+                <div class="chart-title"><span>Token 用量</span><b id="chartTokensTotal">—</b></div>
+                <div class="chart-canvas" id="chartTokens"></div>
+              </div>
+            </div>
+          </article>
+          <article class="card pkg-card">
+            <div class="card-head">
+              <h2>积分批次</h2>
+              <span class="chip plain" id="pkgCount">0 个</span>
+            </div>
+            <div class="pkg-list" id="pkgList"></div>
+            <div class="pkg-sum" id="pkgSum"></div>
+          </article>
+        </div>
+
+        <article class="card conv-card">
+          <div class="card-head">
+            <h2>对话</h2>
+            <div class="card-head-right">
+              <div class="seg" id="convSeg" role="group" aria-label="对话排序">
+                <button class="seg-btn active" data-conv-tab="top">按消耗</button>
+                <button class="seg-btn" data-conv-tab="recent">按最近</button>
+              </div>
+              <span class="chip plain" id="convScope">—</span>
+              <button class="link-btn" data-view="migration">查看全部 <span aria-hidden="true">→</span></button>
+            </div>
+          </div>
+          <div class="conv-list" id="convList"></div>
+          <p class="hint" id="convHint">点任意一行 → 在「上下文洞察」里定位并展开该会话；行尾「迁移」→ 跳到迁移页并预选这条对话。</p>
+        </article>
+      </section>
+
+      <!-- 账号与接力 -->
+      <section class="view" id="view-accounts" hidden>
+        <div class="section-head">
+          <div>
+            <h2>账号池</h2>
+            <p class="muted">绑定常用账号后可一键切换登录态；积分按「临期优先」排序，余额不足时接力到下一站。</p>
+          </div>
+          <span class="chip" id="poolCountChip">0 个绑定</span>
+        </div>
+        <div class="pool-grid" id="poolGrid"></div>
+
+        <div class="two-col">
+          <article class="card">
+            <div class="card-head"><h2>绑定当前登录账号</h2></div>
+            <p class="muted mb">先在 WorkBuddy 登录要保存的账号，再回到这里起个名字绑定。登录态快照只保存在本机。</p>
+            <div class="field-row">
+              <input class="input" id="bindName" placeholder="账号名称，如 主号 / 小号" maxlength="32">
+              <button class="btn primary" data-act="bind">绑定</button>
+            </div>
+            <p class="hint">绑定两个及以上账号后，可切换、迁移与接力。</p>
+          </article>
+          <div class="stack">
+            <article class="card">
+              <div class="card-head"><h2>立即接力</h2></div>
+              <p class="muted mb">把所选对话连同空间、记忆、连接器迁移到目标账号，随后自动切换并重启 WorkBuddy。</p>
+              <div class="field-row">
+                <select class="select" id="relayTo"></select>
+                <button class="btn primary" data-act="relay">立即接力</button>
+              </div>
+            </article>
+            <article class="card">
+              <div class="card-head">
+                <h2>自动接力</h2>
+                <label class="switch" title="余额过低时自动接力"><input type="checkbox" id="autoRelay"><span></span></label>
+              </div>
+              <p class="muted mb">守护进程定时检查余额，低于阈值时自动接力到下一个可用账号。</p>
+              <div class="field-row">
+                <label class="mini-field"><span>阈值（积分）</span><input class="input" id="autoThreshold" type="number" min="0" step="1"></label>
+                <label class="mini-field"><span>间隔（分钟）</span><input class="input" id="autoEvery" type="number" min="1" step="1"></label>
+                <button class="btn" data-act="relay_auto">保存设置</button>
+              </div>
+            </article>
+          </div>
+        </div>
+      </section>
+
+      <!-- 上下文洞察 -->
+      <section class="view" id="view-insights" hidden>
+        <div class="view-tools">
+          <span class="tools-label">账号范围</span>
+          <select class="select slim" id="insScope" aria-label="洞察账号范围"></select>
+          <span class="tools-label">日期范围</span>
+          <div class="date-ctl" id="insDateCtl">
+            <button type="button" class="date-btn" id="insDateBtn" aria-haspopup="dialog" aria-expanded="false" title="选择日期范围">
+              <svg viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="3.5" y="5" width="17" height="15.5" rx="3"/><path d="M3.5 10h17M8.5 3v4M15.5 3v4"/></svg>
+              <span id="insDateBtnText">—</span>
+              <svg class="caret" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"/></svg>
+            </button>
+            <div class="date-pop" id="insDatePop" role="dialog" aria-label="选择日期范围" hidden>
+              <div class="dp-quick">
+                <button type="button" class="dp-q" data-rp-preset="all">全部</button>
+                <button type="button" class="dp-q" data-rp-preset="1">今天</button>
+                <button type="button" class="dp-q" data-rp-preset="7">近 7 天</button>
+                <button type="button" class="dp-q" data-rp-preset="30">近 30 天</button>
+                <button type="button" class="dp-q" data-rp-preset="month">本月</button>
+                <button type="button" class="dp-q" data-rp-preset="prev">上月</button>
+                <button type="button" class="dp-q" data-rp-preset="90">近 90 天</button>
+              </div>
+              <div class="rp-row"><label for="insRangeStart">开始</label><input type="date" id="insRangeStart" inputmode="numeric"></div>
+              <div class="rp-row"><label for="insRangeEnd">结束</label><input type="date" id="insRangeEnd" inputmode="numeric"></div>
+              <div class="rp-acts">
+                <button type="button" class="link-btn" data-rp="clear">清除单日</button>
+                <span class="right">
+                  <button type="button" class="btn small ghost" data-rp="cancel">取消</button>
+                  <button type="button" class="btn small primary" data-rp="apply">应用</button>
+                </span>
+              </div>
+            </div>
+          </div>
+          <button class="btn small ghost" data-act="insights_reindex" title="重新扫描本机全部会话记录">重建索引</button>
+        </div>
+
+        <div class="ins-status" id="insStatus" hidden>
+          <span class="spin"></span><span id="insStatusText">正在建立索引…</span>
+          <div class="bar"><i id="insStatusBar" style="width:0%"></i></div>
+        </div>
+
+        <article class="card ins-kpi-card">
+          <div class="ins-kpi" id="insKpi"></div>
+        </article>
+
+        <div class="two-col uneven">
+          <article class="card">
+            <div class="card-head">
+              <h2 id="insChartTitle">Token 构成</h2>
+              <div class="card-head-right">
+                <span id="insLegendStack" class="legend-group">
+                  <span class="legend"><i class="lg seg-fresh"></i>新增输入</span>
+                  <span class="legend"><i class="lg seg-cache"></i>缓存命中</span>
+                  <span class="legend"><i class="lg seg-out"></i>输出</span>
+                </span>
+                <span id="insLegendLegacy" class="legend-group" hidden>
+                  <span class="legend"><i class="lg tok"></i>计费 Token</span>
+                  <span class="legend"><i class="lg crd"></i>积分</span>
+                </span>
+                <span class="chip plain" id="insRangeNote" title="当前日期范围（在工具条「日期范围」里修改）">—</span>
+              </div>
+            </div>
+            <div id="insChart"></div>
+            <p class="hint" id="insChartHint">按每次模型请求的发起日期归集；柱内自下而上为新增输入 / 缓存命中 / 输出，柱高为当日计费 Token 合计。</p>
+          </article>
+          <article class="card">
+            <div class="card-head">
+              <h2>上下文构成</h2>
+              <span class="chip plain" id="insCompNote">—</span>
+            </div>
+            <div class="ins-comp">
+              <div class="ins-ring" id="insRing"></div>
+              <div class="ins-legend" id="insCompLegend"></div>
+            </div>
+            <p class="hint">输入侧按每轮上下文投影折算到每次请求，输出侧按推理与回答拆分。</p>
+          </article>
+        </div>
+
+        <article class="card heat-card">
+          <div class="card-head">
+            <h2>活动热力图</h2>
+            <div class="card-head-right">
+              <span class="cal-legend" title="按日计费 Token">少<i class="lv0"></i><i class="lv1"></i><i class="lv2"></i><i class="lv3"></i><i class="lv4"></i>多</span>
+              <span class="chip plain" id="insHeatHint">点击某天可筛选</span>
+            </div>
+          </div>
+          <div id="insHeatNotice"></div>
+          <div class="ins-heat" id="insHeat"></div>
+        </article>
+
+        <div class="ins-tallies">
+          <article class="card">
+            <div class="card-head"><h2>技能加载</h2><div class="card-head-right"><button type="button" class="pill-btn" data-ins-more="skill" aria-expanded="false" hidden></button><span class="chip plain" id="insSkillCount">0</span></div></div>
+            <div class="tally" id="insSkills"></div>
+          </article>
+          <article class="card">
+            <div class="card-head"><h2>工具调用</h2><div class="card-head-right"><button type="button" class="pill-btn" data-ins-more="tool" aria-expanded="false" hidden></button><span class="chip plain" id="insToolCount">0</span></div></div>
+            <div class="tally" id="insTools"></div>
+          </article>
+          <article class="card">
+            <div class="card-head"><h2>命令执行</h2><div class="card-head-right"><button type="button" class="pill-btn" data-ins-more="cmd" aria-expanded="false" hidden></button><span class="chip plain" id="insCmdCount">0</span></div></div>
+            <div class="tally" id="insCmds"></div>
+          </article>
+        </div>
+
+        <article class="card">
+          <div class="card-head">
+            <h2>会话</h2>
+            <div class="card-head-right">
+              <span class="chip plain" id="insSessCount">0 个</span>
+            </div>
+          </div>
+          <div class="sess-toolbar">
+            <div class="sess-tools">
+              <input class="input slim" id="insSearch" placeholder="搜索标题、提问或工作区" maxlength="60" aria-label="搜索会话">
+              <select class="select slim" id="insSort" aria-label="排序方式">
+                <option value="recent">按最近活动</option>
+                <option value="tokens">按计费 Token</option>
+                <option value="credits">按积分</option>
+                <option value="context">按上下文占用</option>
+              </select>
+              <label class="check-label"><input type="checkbox" id="insGroup" class="chk"><span>按工作区分组</span></label>
+            </div>
+          </div>
+          <div class="ins-chips in-card" id="insChips" hidden></div>
+          <div class="ins-cards" id="insCards"></div>
+          <div class="empty" id="insEmpty" hidden>所选范围内没有匹配的会话。</div>
+        </article>
+      </section>
+
+      <!-- 对话迁移 -->
+      <section class="view" id="view-migration" hidden>
+        <article class="card route-card">
+          <div class="card-head">
+            <h2>迁移路线</h2>
+            <span class="chip plain" id="routeHint">选择来源与目标账号</span>
+          </div>
+          <div class="route">
+            <div class="route-end">
+              <span class="route-tag">来源</span>
+              <select class="select" id="migrateFrom" aria-label="来源账号"></select>
+              <span class="route-meta" id="fromMeta">—</span>
+            </div>
+            <div class="route-arrow" aria-hidden="true">
+              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h15"/><path d="M14 7l5 5-5 5"/></svg>
+            </div>
+            <div class="route-end">
+              <span class="route-tag target">目标</span>
+              <select class="select" id="migrateTo" aria-label="目标账号"></select>
+              <span class="route-meta" id="toMeta">—</span>
+            </div>
+          </div>
+          <p class="hint" id="routeNote">来源可以是本机任意留有对话的账号（包括未绑定的历史账号）；目标必须是已绑定账号，迁移后用该账号登录即可看到。</p>
+        </article>
+
+        <article class="card">
+          <div class="card-head">
+            <h2>选择对话</h2>
+            <span class="chip" id="pickChip">已选 0 个</span>
+          </div>
+          <div class="sess-toolbar">
+            <label class="check-label"><input type="checkbox" id="checkAll" class="chk"><span>全选</span></label>
+            <div class="sess-tools">
+              <input class="input slim" id="sessSearch" placeholder="搜索标题、提问或空间" maxlength="60" aria-label="搜索对话">
+              <select class="select slim" id="sessSort" aria-label="排序方式">
+                <option value="time">按最近更新</option>
+                <option value="title">按标题</option>
+                <option value="messages">按消息数</option>
+              </select>
+              <button class="btn small ghost" data-act="sess_invert">反选</button>
+              <button class="btn small ghost" data-act="sess_clear">清空</button>
+            </div>
+            <span class="muted" id="sessCount">—</span>
+          </div>
+          <div class="sess-list" id="sessList"></div>
+          <div class="empty" id="sessEmpty" hidden>没有匹配的对话。</div>
+
+          <div class="migrate-bar">
+            <label class="check-label"><input type="checkbox" id="fullOpt" class="chk" checked><span>完整迁移（空间 / 记忆 / 连接器 / 自动化 / 云端映射）</span></label>
+            <div class="migrate-actions">
+              <button class="btn" id="migratePreviewBtn" data-act="migrate_preview">预览</button>
+              <button class="btn primary" id="migrateBtn" data-act="migrate">迁移所选</button>
+              <button class="btn danger-ghost" id="migrateAllBtn" data-act="migrate_all" title="迁移来源账号的全部本地对话">迁移全部…</button>
+              <button class="btn danger-ghost" data-act="rollback">回滚上次迁移</button>
+            </div>
+          </div>
+          <p class="hint">迁移是「移动」：原账号不再显示这些对话。执行前自动备份，可一键回滚；「预览」只列出将要迁移的对话与携带项，不做任何写入。<b>未勾选任何对话时不会迁移任何内容</b>——「预览」「迁移所选」需先勾选；确需全量迁移请用独立的「迁移全部…」，它会明确告知将迁移的对话数量。</p>
+        </article>
+      </section>
+    </div>
+  </main>
+</div>
+
+<div class="toasts" id="toasts" aria-live="polite"></div>
+
+<div class="modal-mask" id="modalMask" role="dialog" aria-modal="true" aria-labelledby="modalTitle">
+  <div class="modal">
+    <h3 id="modalTitle">请确认</h3>
+    <p id="modalMsg"></p>
+    <div class="modal-actions">
+      <button class="btn ghost" id="modalCancel">取消</button>
+      <button class="btn primary" id="modalOk">确认</button>
+    </div>
+  </div>
+</div>
+<div class="modal-mask" id="loginMask" role="dialog" aria-modal="true" aria-labelledby="loginTitle">
+  <div class="modal">
+    <h3 id="loginTitle">重新登录账号</h3>
+    <p id="loginDesc"></p>
+    <div class="login-box">
+      <a class="login-link" id="loginLink" target="_blank" rel="noopener noreferrer"></a>
+    </div>
+    <p class="login-status" id="loginStatus">等待浏览器授权…</p>
+    <div class="modal-actions">
+      <button class="btn ghost" id="loginClose">关闭</button>
+      <button class="btn" id="loginCopy">复制链接</button>
+      <button class="btn primary" id="loginCancel">取消登录</button>
+    </div>
+  </div>
+</div>
+<div class="modal-mask" id="previewMask" role="dialog" aria-modal="true" aria-labelledby="previewTitle">
+  <div class="modal wide">
+    <h3 id="previewTitle">迁移预览</h3>
+    <p id="previewSummary"></p>
+    <div class="preview-extras" id="previewExtras"></div>
+    <div class="preview-list" id="previewList"></div>
+    <div class="modal-actions">
+      <button class="btn ghost" id="previewClose">关闭</button>
+      <button class="btn primary" id="previewGo">按此执行迁移</button>
+    </div>
+  </div>
+</div>
+<script>window.WBT_TOKEN = "%%TOKEN%%";</script>
+<script src="/assets/app.js"></script>
+</body>
+</html>
