@@ -22,7 +22,7 @@ const appjs = fs.readFileSync(path.join(WEB, "assets", "app.js"), "utf8");
 const appcss = fs.readFileSync(path.join(WEB, "assets", "app.css"), "utf8");
 const pageHtml = fs.readFileSync(path.join(WEB, "index.html"), "utf8")
   .replace("%%TOKEN%%", () => "demo-token")
-  .replace("%%VERSION%%", () => "1.4.0")
+  .replace("%%VERSION%%", () => "1.3.3")
   .replace('<script src="/assets/app.js"></script>',
     () => "<script>" + appjs.split("</script>").join("<\\/script>") + "</script>");
 
@@ -155,7 +155,7 @@ function demoState() {
   });
 
   return {
-    ok: true, version: "1.4.0", generated_at: iso(1), days: 7, errors: [],
+    ok: true, version: "1.3.3", generated_at: iso(1), days: 7, errors: [],
     account: { name: "主号", uid: "demo-uid-1", nickname: "演示主号" },
     credits: full[0].credits,
     checkin: full[0].checkin,
@@ -170,7 +170,17 @@ function demoState() {
       uid: "demo-uid-1", name: "主号", nickname: "演示主号", bound: true, active: true, session_count: 5,
       last_updated: Date.now(), last_updated_text: "2026-12-19 14:40", label: "主号（演示主号）",
     }],
-    autostart: { installed: false, backend: "none", task: "WorkBuddyToolbox-AutoCheckin", task_detail: {}, startup_script: null, daemon_running: false },
+    autostart: {
+      installed: true, backend: "task", task: "WorkBuddyToolbox-Daemon",
+      tasks: ["WorkBuddyToolbox-Daemon", "WorkBuddyToolbox-Web"], travel_time: "08:00",
+      task_detail: { "要运行的任务": "pythonw.exe wb_toolbox.py daemon --silent --delay 45" },
+      startup_script: null, daemon_running: true, daemon_pid: 10000,
+    },
+    travel_auto: {
+      enabled: true, builtin: true, time: "08:00", claim_delay_sec: 15000,
+      pending: [], run_day: dayStr(6), last_trigger: "startup", last_at: Math.round(Date.now() / 1000) - 600,
+      last_summary: "演示主号：今日已派过；小号 A：今日已派过", last_claim: { at: Math.round(Date.now() / 1000) - 3600, name: "演示主号", report: "已领取旅行奖励 7 积分" },
+    },
     config: { relay_auto: false, relay_threshold: 30, relay_every_min: 5 },
     client_running: true, client_launchable: true,
     login_requests: [], switch_state: null,

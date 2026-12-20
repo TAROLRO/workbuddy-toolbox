@@ -399,7 +399,7 @@ em{font-style:normal}
 .ck-row .chip{flex:none}
 .ck-row .btn{flex:none}
 
-/* 卡片右上角：［每日签到 / 派猫猫旅行］下拉切换 */
+/* 卡片右上角：［每日签到 / 派猫猫旅行］深色自绘下拉 */
 .head-right{margin-left:auto;display:flex;align-items:center;gap:8px}
 .mode-sel{
   appearance:none;-webkit-appearance:none;font:inherit;font-size:11.5px;font-weight:500;
@@ -411,6 +411,16 @@ em{font-style:normal}
 }
 .mode-sel:hover{border-color:var(--brand-line);color:var(--text)}
 .mode-sel:focus-visible{outline:2px solid var(--brand);outline-offset:1px}
+/* 被 enhanceSelect 接管后：外层保持普通布局，样式落在自绘按钮上，弹层跟随面板主题 */
+.csel.mode-sel{padding:0;background:none;border:0;border-radius:0;font-size:inherit;color:inherit;overflow:visible}
+.csel.mode-sel .csel-btn{
+  width:auto;min-height:0;padding:4px 24px 4px 9px;border:1px solid var(--line);border-radius:7px;
+  background:var(--surface-2);color:var(--text-2);font-size:11.5px;font-weight:500;line-height:1.3;gap:0;position:relative;
+}
+.csel.mode-sel .csel-btn:hover{border-color:var(--brand-line);color:var(--text)}
+.csel.mode-sel.is-open .csel-btn{border-color:var(--brand);box-shadow:0 0 0 3px var(--brand-soft);color:var(--text)}
+.csel.mode-sel .csel-caret{position:absolute;right:7px;top:50%;width:12px;height:12px;color:currentColor;transform:translateY(-50%);transition:transform .18s ease}
+.csel.mode-sel.is-open .csel-caret{transform:translateY(-50%) rotate(180deg)}
 .ck-row .btn.small{min-height:26px;padding:0 10px;font-size:11.5px}
 .acct-tag{
   font-style:normal;font-size:10.5px;font-weight:500;color:var(--brand-ink);background:var(--brand-soft);
@@ -922,11 +932,81 @@ body.busy .view{opacity:.72;pointer-events:none}
 .sess-row.flash{animation:flashRow 2.4s ease both}
 .ins-prompt{
   font-size:11.5px;color:var(--text-2);line-height:1.65;background:var(--surface-2);border-radius:10px;padding:9px 11px;
-  display:-webkit-box;-webkit-line-clamp:3;-webkit-box-orient:vertical;overflow:hidden;
+  max-height:112px;overflow-y:auto;overscroll-behavior:contain;white-space:pre-wrap;word-break:break-word;cursor:auto;
+  scrollbar-width:thin;scrollbar-color:var(--line-strong) transparent;
 }
+.ins-prompt::-webkit-scrollbar{width:6px}
+.ins-prompt::-webkit-scrollbar-thumb{background:var(--line-strong);border-radius:999px}
+.ins-prompt::-webkit-scrollbar-track{background:transparent}
+.ins-card-actions{display:flex;justify-content:flex-end;margin-top:-2px}
+.ins-view-btn{
+  height:26px;padding:0 12px;font-size:11.5px;border-radius:999px;border:1px solid var(--line-strong);
+  background:var(--surface-2);color:var(--text-2);cursor:pointer;font-family:inherit;transition:background .15s ease,border-color .15s ease,color .15s ease;
+}
+.ins-view-btn:hover{background:var(--brand-soft);border-color:var(--brand-line);color:var(--brand-ink)}
+.ins-view-btn:active{transform:translateY(1px)}
 .ins-detail-rows{display:flex;flex-direction:column;gap:5px}
 .ins-group-title{grid-column:1/-1;font-size:12px;font-weight:600;color:var(--text-2);margin-top:6px;display:flex;align-items:center;gap:8px}
 .ins-group-title::after{content:"";flex:1;height:1px;background:var(--line)}
+
+
+/* ---------- 对话检索 ---------- */
+.msg-toggle{border-radius:999px;padding:0 13px;flex:none}
+.msg-toggle.is-on{border-color:var(--brand-line);color:var(--brand-ink);background:var(--brand-soft)}
+.msg-toggle.is-on:hover{background:var(--brand-soft);border-color:var(--brand-line);color:var(--brand-ink)}
+.msg-search{margin:2px 0 12px;padding:11px 12px;border:1px solid var(--line);border-radius:12px;background:var(--surface-2)}
+.msg-search[hidden]{display:none}
+.msg-search-head{display:flex;align-items:baseline;gap:8px;flex-wrap:wrap;margin-bottom:8px}
+.msg-search-title{font-size:12.5px;font-weight:600;color:var(--text)}
+.msg-search-hint{font-size:11px;color:var(--text-3)}
+.msg-search-row{display:flex;align-items:center;gap:8px;flex-wrap:wrap}
+.msg-search-row .input{flex:1;min-width:180px}
+.msg-results{margin-top:10px;display:flex;flex-direction:column;gap:8px;max-height:440px;overflow:auto}
+.msg-results[hidden]{display:none}
+.msg-res-head-line{display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap;font-size:11.5px;color:var(--text-3);margin-bottom:4px}
+.msg-res{border:1px solid var(--line);border-radius:12px;padding:10px 12px;background:var(--surface)}
+.msg-res-title{font-size:13px;font-weight:600;color:var(--text);display:flex;align-items:center;gap:8px;flex-wrap:wrap;min-width:0}
+.msg-res-title span{min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.msg-res-title em{font-style:normal;font-size:11px;font-weight:500;color:var(--brand-ink);background:var(--brand-soft);border-radius:6px;padding:1px 7px;white-space:nowrap}
+.msg-res-hit{display:block;width:100%;text-align:left;font:inherit;margin-top:7px;padding:7px 9px;border-radius:8px;border:1px solid var(--brand-line);background:var(--brand-soft);cursor:pointer;color:var(--text-2)}
+.msg-res-hit:hover{border-color:var(--brand);color:var(--text)}
+.msg-res-hit-meta{font-size:10.5px;color:var(--text-3);margin-bottom:2px;display:flex;gap:6px;align-items:center}
+.msg-res-snip{font-size:12px;line-height:1.65;white-space:pre-wrap;word-break:break-word}
+.msg-res-snip mark,.sess-msg-text mark{background:rgba(255,196,0,.38);color:inherit;border-radius:3px;padding:0 1px}
+.msg-res-snip mark.cur,.sess-msg-text mark.cur{background:var(--brand);color:var(--btn-text)}
+.msg-res-more{font-size:11px;color:var(--text-3);margin-top:5px}
+.msg-res-empty{padding:16px 8px;text-align:center;font-size:12.5px;color:var(--text-3)}
+
+/* ---------- 查看会话弹窗 ---------- */
+.sess-mask{z-index:80;padding:18px}
+.sess-modal{max-width:1040px;width:min(1040px,96vw);height:min(84vh,780px);padding:0;display:flex;flex-direction:column;overflow:hidden}
+.sess-head{display:flex;align-items:flex-start;justify-content:space-between;gap:12px;padding:14px 16px 12px;border-bottom:1px solid var(--line);flex:none}
+.sess-head-main{min-width:0;flex:1}
+.sess-head h3{font-size:15px;font-weight:650;margin:0 0 3px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sess-sub{font-size:11.5px;color:var(--text-3);display:flex;gap:6px;flex-wrap:wrap}
+.sess-head-tools{display:flex;gap:6px;flex:none}
+.sess-head-tools .icon-btn{border:1px solid var(--line);border-radius:9px;width:32px;height:32px}
+.sess-find{display:flex;align-items:center;gap:8px;padding:8px 14px;border-bottom:1px solid var(--line);background:var(--surface-2);flex:none}
+.sess-find[hidden]{display:none}
+.sess-find .input{flex:1;min-width:120px}
+.sess-find-count{font-size:11.5px;color:var(--text-3);white-space:nowrap;min-width:46px;text-align:center}
+.sess-body{flex:1;min-height:0;display:flex}
+.sess-toc{width:216px;flex:none;border-right:1px solid var(--line);overflow-y:auto;padding:8px 6px 16px;background:var(--surface-2)}
+.sess-toc-title{font-size:11px;color:var(--text-3);padding:4px 8px 6px}
+.sess-toc-item{display:block;width:100%;text-align:left;border:none;background:none;color:var(--text-2);font:inherit;font-size:12px;line-height:1.5;padding:6px 8px;border-radius:8px;cursor:pointer;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.sess-toc-item:hover{background:var(--surface-3);color:var(--text)}
+.sess-toc-item.on{background:var(--brand-soft);color:var(--brand-ink)}
+.sess-toc-item em{font-style:normal;color:var(--text-3);margin-right:5px}
+.sess-toc-empty{font-size:11.5px;color:var(--text-3);padding:6px 8px}
+.sess-msgs{flex:1;min-width:0;overflow-y:auto;padding:14px 18px 28px;position:relative}
+.sess-msg{margin:0 0 14px;padding:10px 12px;border:1px solid var(--line);border-radius:12px;background:var(--surface);transition:box-shadow .2s ease}
+.sess-msg.role-user{background:var(--surface-2);border-color:var(--brand-line)}
+.sess-msg.flash{box-shadow:0 0 0 2px var(--brand)}
+.sess-msg-head{display:flex;align-items:center;gap:8px;margin-bottom:5px;font-size:11px;color:var(--text-3)}
+.sess-msg-head b{font-size:11.5px;font-weight:600;color:var(--brand-ink)}
+.sess-msg.role-user .sess-msg-head b{color:var(--text)}
+.sess-msg-text{font-size:13px;line-height:1.75;color:var(--text);white-space:pre-wrap;word-break:break-word}
+.sess-empty{padding:34px 10px;text-align:center;color:var(--text-3);font-size:12.5px;line-height:1.8}
 
 /* ---------- 响应式 ---------- */
 @media (max-width:1180px){
@@ -1048,7 +1128,7 @@ body.busy .view{opacity:.72;pointer-events:none}
         </div>
       </div>
       <button class="btn ghost block" id="clientLaunchBtn" data-act="launch_client" hidden="">启动 WorkBuddy</button>
-      <div class="side-note">数据仅保存在本机 · 127.0.0.1<br><span id="verLbl">v1.4.0</span></div>
+      <div class="side-note">数据仅保存在本机 · 127.0.0.1<br><span id="verLbl">v1.3.3</span></div>
     </div>
   </aside>
 
@@ -1059,7 +1139,7 @@ body.busy .view{opacity:.72;pointer-events:none}
         <p id="viewSub">积分、签到与用量一览</p>
       </div>
       <div class="topbar-actions">
-        <span class="sync-lbl" id="syncLbl" title="最近一次成功读取数据的时间">更新于 17:07:21</span>
+        <span class="sync-lbl" id="syncLbl" title="最近一次成功读取数据的时间">更新于 17:41:22</span>
         <button class="icon-btn" id="refreshBtn" data-act="refresh" title="刷新数据" aria-label="刷新数据">
           <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-2.4-5.7"></path><path d="M20 4.8V9h-4.2"></path></svg>
         </button>
@@ -1101,7 +1181,7 @@ body.busy .view{opacity:.72;pointer-events:none}
             <button class="seg-btn" data-days="30">30 天</button>
           </div>
         </div>
-        <p class="hint data-src" id="dataSrcNote">汇总口径：积分余额来自各账号的官方接口实时查询（数据时间 12-19 17:06）；本机 Token / 对话用量来自本地会话日志（近 7 天）。两者来源不同，不可直接相加。</p>
+        <p class="hint data-src" id="dataSrcNote">汇总口径：积分余额来自各账号的官方接口实时查询（数据时间 12-20 17:40）；本机 Token / 对话用量来自本地会话日志（近 7 天）。两者来源不同，不可直接相加。</p>
         <div class="hero-grid">
           <article class="card hero">
             <div class="hero-head">
@@ -1111,31 +1191,31 @@ body.busy .view{opacity:.72;pointer-events:none}
             <div class="hero-amount"><span id="creditAmount">1,536</span><small>积分</small></div>
             <p class="hero-meta" id="creditMeta">2 / 4 个账号读取成功，其余读取失败</p>
             <div class="hero-groups" id="heroGroups"><div class="group-bar"><i class="g1" style="width:83.3%" title="演示主号：1,280"></i><i class="g2" style="width:16.7%" title="小号 A：256"></i></div><div class="acct-rows"><div class="acct-row"><span class="acct-ic g1">演</span><span class="acct-name">演示主号</span><span class="acct-share">83.3%</span><b class="acct-val">1,280</b></div><div class="acct-row"><span class="acct-ic g2">小</span><span class="acct-name">小号 A</span><span class="acct-share">16.7%</span><b class="acct-val">256</b></div></div></div>
-            <div class="hero-expiry" id="heroExpiry"><div class="expiry-item"><b><em class="acct-tag">演示主号</em>体验版套餐</b><span>最近到期 · 2026-12-31（13 天后到期）</span></div></div>
+            <div class="hero-expiry" id="heroExpiry"><div class="expiry-item"><b><em class="acct-tag">演示主号</em>体验版套餐</b><span>最近到期 · 2026-12-31（12 天后到期）</span></div></div>
           </article>
           <article class="card checkin">
             <div class="hero-head">
               <span class="eyebrow" id="dailyEyebrow">派猫猫旅行</span>
               <div class="head-right">
-                <select class="mode-sel" id="cardModeSel" aria-label="切换卡片内容" title="切换卡片内容">
+                <div class="csel mode-sel"><select class="mode-sel csel-native" id="cardModeSel" aria-label="切换卡片内容" title="切换卡片内容" tabindex="-1" aria-hidden="true">
                   <option value="checkin">每日签到</option>
                   <option value="travel" selected="selected">派猫猫旅行</option>
-                </select>
+                </select><button type="button" class="csel-btn" id="csel-btn-2" aria-haspopup="listbox" aria-expanded="false" aria-label="切换卡片内容" title="派猫猫旅行"><span class="csel-val">派猫猫旅行</span><svg class="csel-caret" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg></button></div>
                 <span class="chip ok" id="checkinChip">有奖励待领</span>
               </div>
             </div>
             <div class="checkin-main">
               <div>
                 <div class="checkin-state" id="checkinState">1 个可领取</div>
-                <p class="muted" id="checkinMeta">可派出 1 · 旅行中 1 · 今日已结束 1 · 更新于 12-19 17:06</p>
+                <p class="muted" id="checkinMeta">可派出 1 · 旅行中 1 · 今日已结束 1 · 更新于 12-20 17:40</p>
               </div>
               <button class="btn primary lg" id="checkinBtn" data-act="travel_refresh">
                 <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M5 12.5l4.5 4.5L19 7.5"></path></svg>
                 <span id="checkinBtnText">刷新旅行状态</span>
               </button>
             </div>
-            <div class="checkin-list" id="checkinList"><div class="ck-row is-active"><span class="avatar sm">演</span><span class="ck-name">主号 <em>当前</em></span><span class="ck-extra">咖啡馆 · 奖励 7 积分</span><span class="chip ok">可领取</span><button class="btn small primary" data-act="travel_claim" data-name="主号">领取</button></div><div class="ck-row"><span class="avatar sm">小</span><span class="ck-name">小号 A</span><span class="ck-extra"></span><span class="chip warm">可派出</span><button class="btn small" data-act="travel_depart" data-name="小号 A">派出</button></div><div class="ck-row"><span class="avatar sm">小</span><span class="ck-name">小号 B</span><span class="ck-extra">海边 · 预计 12-19 18:07 到达</span><span class="chip">旅行中</span></div><div class="ck-row"><span class="avatar sm">小</span><span class="ck-name">小号 C</span><span class="ck-extra"></span><span class="chip plain">今日已结束</span></div></div>
-            <div class="checkin-foot" id="checkinFoot">手动版：只在你点「派出 / 领取」时操作，不做后台自动派发或自动领奖；仅国内版账号支持成长中心。</div>
+            <div class="checkin-list" id="checkinList"><div class="ck-row is-active"><span class="avatar sm">演</span><span class="ck-name">主号 <em>当前</em></span><span class="ck-extra">咖啡馆 · 奖励 7 积分</span><span class="chip ok">可领取</span><button class="btn small primary" data-act="travel_claim" data-name="主号">领取</button></div><div class="ck-row"><span class="avatar sm">小</span><span class="ck-name">小号 A</span><span class="ck-extra"></span><span class="chip warm">可派出</span><button class="btn small" data-act="travel_depart" data-name="小号 A">派出</button></div><div class="ck-row"><span class="avatar sm">小</span><span class="ck-name">小号 B</span><span class="ck-extra">海边 · 预计 12-20 18:41 到达</span><span class="chip">旅行中</span></div><div class="ck-row"><span class="avatar sm">小</span><span class="ck-name">小号 C</span><span class="ck-extra"></span><span class="chip plain">今日已结束</span></div></div>
+            <div class="checkin-foot" id="checkinFoot">每天登录后与每日 08:00 自动签到并派出猫猫，约 4 小时 10 分钟后统一领取一波（不轮询接口）；最近领取：演示主号 已领取旅行奖励 7 积分；当天没领到的会在下次开机时补领；仅国内版账号支持成长中心。</div>
           </article>
         </div>
 
@@ -1152,8 +1232,8 @@ body.busy .view{opacity:.72;pointer-events:none}
           </article>
           <article class="card stat">
             <span class="eyebrow">开机自启</span>
-            <div class="stat-val small" id="autoVal">未开启</div>
-            <p class="muted" id="autoMeta">未安装开机自启任务</p>
+            <div class="stat-val small" id="autoVal">已开启</div>
+            <p class="muted" id="autoMeta">Windows 计划任务 · 登录后与每日 08:00 自动签到、派猫猫</p>
           </article>
         </div>
 
@@ -1165,7 +1245,7 @@ body.busy .view{opacity:.72;pointer-events:none}
               <span class="chip plain" id="pkgCount">2 个</span>
             </div>
             <div class="pkg-list wide" id="pkgList"><div class="pkg-item wide"><div class="pkg-ring"><svg class="pct-ring" viewBox="0 0 58 58" width="58" height="58" aria-hidden="true"><circle cx="29" cy="29" r="26" style="fill:none;stroke:var(--surface-3);stroke-width:6"></circle><circle cx="29" cy="29" r="26" style="fill:none;stroke:var(--brand);stroke-width:6;stroke-linecap:round" stroke-dasharray="39.21 163.36" transform="rotate(-90 29 29)"></circle><text class="pct-ring-t" x="29" y="33.5" text-anchor="middle">24%</text></svg></div><div class="pkg-main"><div class="p-top"><span class="pkg-name"><em class="acct-tag">演示主号</em>体验版套餐</span><span class="pkg-exp">2026-12-31 到期</span></div><div class="bar"><i style="width:24.0%"></i></div><div class="pkg-foot"><span>剩余 120 / 500 积分</span><span class="pkg-src">免费</span></div></div></div><div class="pkg-item wide"><div class="pkg-ring"><svg class="pct-ring" viewBox="0 0 58 58" width="58" height="58" aria-hidden="true"><circle cx="29" cy="29" r="26" style="fill:none;stroke:var(--surface-3);stroke-width:6"></circle><circle cx="29" cy="29" r="26" style="fill:none;stroke:var(--brand);stroke-width:6;stroke-linecap:round" stroke-dasharray="13.07 163.36" transform="rotate(-90 29 29)"></circle><text class="pct-ring-t" x="29" y="33.5" text-anchor="middle">8%</text></svg></div><div class="pkg-main"><div class="p-top"><span class="pkg-name"><em class="acct-tag">小号 A</em>体验版套餐</span><span class="pkg-exp">2027-01-19 到期</span></div><div class="bar"><i style="width:8.0%"></i></div><div class="pkg-foot"><span>剩余 40 / 500 积分</span><span class="pkg-src">免费</span></div></div></div></div>
-            <div class="pkg-sum" id="pkgSum"><span>合计剩余 <b>160</b> 积分</span><span>最早 2026-12-31 到期（剩 13 天）</span><span>全部为免费来源</span></div>
+            <div class="pkg-sum" id="pkgSum"><span>合计剩余 <b>160</b> 积分</span><span>最早 2026-12-31 到期（剩 12 天）</span><span>全部为免费来源</span></div>
           </article>
         </div>
 
@@ -1195,7 +1275,7 @@ body.busy .view{opacity:.72;pointer-events:none}
           </div>
           <span class="chip" id="poolCountChip">4 个绑定</span>
         </div>
-        <div class="pool-grid" id="poolGrid"><article class="pool-card is-active" data-state="ok"><div class="pool-top"><span class="avatar lg">演</span><div class="pool-id"><b>主号</b><small>演示主号 · uid demo-uid…</small></div><div class="pool-badges"><span class="chip">当前登录</span></div></div><div class="pool-balance"><b>1,280</b><small>积分</small></div><div class="pool-meta">最早 2026-12-31 到期（剩 120 分） · 体验版</div><div class="pool-checkin"><span class="chip">今日已签</span><span class="chip plain">连续 12 天</span></div><div class="pool-actions"><button class="btn small danger-ghost" data-act="remove" data-name="主号">移除</button></div></article><article class="pool-card" data-state="ok"><div class="pool-top"><span class="avatar lg">小</span><div class="pool-id"><b>小号 A</b><small>小号 A · uid demo-uid…</small></div><div class="pool-badges"><span class="chip">接力下一站</span></div></div><div class="pool-balance"><b>256</b><small>积分</small></div><div class="pool-meta">最早 2027-01-19 到期（剩 40 分） · 体验版</div><div class="pool-checkin"><span class="chip">今日已签</span><span class="chip plain">连续 5 天</span></div><div class="pool-actions"><button class="btn small" data-act="switch" data-name="小号 A">切换到此账号</button><button class="btn small danger-ghost" data-act="remove" data-name="小号 A">移除</button></div></article><article class="pool-card" data-state="failed"><div class="pool-top"><span class="avatar lg">小</span><div class="pool-id"><b>小号 B</b><small>小号 B · uid demo-uid…</small></div><div class="pool-badges"><span class="chip plain">第 3 顺位</span><span class="chip warn">读取失败</span></div></div><div class="pool-balance"><b>88</b><small>积分 · 上次读到</small></div><div class="pool-meta">读取失败：连接超时（TIMEOUT） · 上次成功 12-19 13:07</div><div class="pool-actions"><button class="btn small" data-act="probe_account" data-name="小号 B">重试此账号</button><button class="btn small ghost" data-act="login_account" data-name="小号 B">重新登录此账号</button><button class="btn small danger-ghost" data-act="remove" data-name="小号 B">移除</button></div></article><article class="pool-card is-bad" data-state="unauthorized"><div class="pool-top"><span class="avatar lg">小</span><div class="pool-id"><b>小号 C</b><small>小号 C · uid demo-uid…</small></div><div class="pool-badges"><span class="chip plain">第 4 顺位</span><span class="chip danger">已确认未授权</span></div></div><div class="pool-balance"><b>42</b><small>积分 · 上次读到</small></div><div class="pool-meta">登录已失效，需要重新登录此账号 · 上次成功 12-19 13:07</div><div class="pool-actions"><button class="btn small" data-act="login_account" data-name="小号 C">重新登录此账号</button><button class="btn small ghost" data-act="probe_account" data-name="小号 C">重试此账号</button><button class="btn small danger-ghost" data-act="remove" data-name="小号 C">移除</button></div></article></div>
+        <div class="pool-grid" id="poolGrid"><article class="pool-card is-active" data-state="ok"><div class="pool-top"><span class="avatar lg">演</span><div class="pool-id"><b>主号</b><small>演示主号 · uid demo-uid…</small></div><div class="pool-badges"><span class="chip">当前登录</span></div></div><div class="pool-balance"><b>1,280</b><small>积分</small></div><div class="pool-meta">最早 2026-12-31 到期（剩 120 分） · 体验版</div><div class="pool-checkin"><span class="chip">今日已签</span><span class="chip plain">连续 12 天</span></div><div class="pool-actions"><button class="btn small danger-ghost" data-act="remove" data-name="主号">移除</button></div></article><article class="pool-card" data-state="ok"><div class="pool-top"><span class="avatar lg">小</span><div class="pool-id"><b>小号 A</b><small>小号 A · uid demo-uid…</small></div><div class="pool-badges"><span class="chip">接力下一站</span></div></div><div class="pool-balance"><b>256</b><small>积分</small></div><div class="pool-meta">最早 2027-01-19 到期（剩 40 分） · 体验版</div><div class="pool-checkin"><span class="chip">今日已签</span><span class="chip plain">连续 5 天</span></div><div class="pool-actions"><button class="btn small" data-act="switch" data-name="小号 A">切换到此账号</button><button class="btn small danger-ghost" data-act="remove" data-name="小号 A">移除</button></div></article><article class="pool-card" data-state="failed"><div class="pool-top"><span class="avatar lg">小</span><div class="pool-id"><b>小号 B</b><small>小号 B · uid demo-uid…</small></div><div class="pool-badges"><span class="chip plain">第 3 顺位</span><span class="chip warn">读取失败</span></div></div><div class="pool-balance"><b>88</b><small>积分 · 上次读到</small></div><div class="pool-meta">读取失败：连接超时（TIMEOUT） · 上次成功 12-20 13:41</div><div class="pool-actions"><button class="btn small" data-act="probe_account" data-name="小号 B">重试此账号</button><button class="btn small ghost" data-act="login_account" data-name="小号 B">重新登录此账号</button><button class="btn small danger-ghost" data-act="remove" data-name="小号 B">移除</button></div></article><article class="pool-card is-bad" data-state="unauthorized"><div class="pool-top"><span class="avatar lg">小</span><div class="pool-id"><b>小号 C</b><small>小号 C · uid demo-uid…</small></div><div class="pool-badges"><span class="chip plain">第 4 顺位</span><span class="chip danger">已确认未授权</span></div></div><div class="pool-balance"><b>42</b><small>积分 · 上次读到</small></div><div class="pool-meta">登录已失效，需要重新登录此账号 · 上次成功 12-20 13:41</div><div class="pool-actions"><button class="btn small" data-act="login_account" data-name="小号 C">重新登录此账号</button><button class="btn small ghost" data-act="probe_account" data-name="小号 C">重试此账号</button><button class="btn small danger-ghost" data-act="remove" data-name="小号 C">移除</button></div></article></div>
 
         <div class="two-col">
           <article class="card">
@@ -1212,7 +1292,7 @@ body.busy .view{opacity:.72;pointer-events:none}
               <div class="card-head"><h2>立即接力</h2></div>
               <p class="muted mb">把所选对话连同空间、记忆、连接器迁移到目标账号，随后自动切换并重启 WorkBuddy。</p>
               <div class="field-row">
-                <div class="csel "><select class="select csel-native" id="relayTo" tabindex="-1" aria-hidden="true"><option value="" selected="selected">自动：接力下一站（小号 A）</option><option value="小号 A">小号 A（小号 A）</option><option value="小号 B">小号 B（小号 B）</option><option value="小号 C">小号 C（小号 C）</option></select><button type="button" class="csel-btn" id="csel-btn-2" aria-haspopup="listbox" aria-expanded="false" title="自动：接力下一站（小号 A）"><span class="csel-val">自动：接力下一站（小号 A）</span><svg class="csel-caret" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg></button></div>
+                <div class="csel "><select class="select csel-native" id="relayTo" tabindex="-1" aria-hidden="true"><option value="" selected="selected">自动：接力下一站（小号 A）</option><option value="小号 A">小号 A（小号 A）</option><option value="小号 B">小号 B（小号 B）</option><option value="小号 C">小号 C（小号 C）</option></select><button type="button" class="csel-btn" id="csel-btn-3" aria-haspopup="listbox" aria-expanded="false" title="自动：接力下一站（小号 A）"><span class="csel-val">自动：接力下一站（小号 A）</span><svg class="csel-caret" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg></button></div>
                 <button class="btn primary" data-act="relay">立即接力</button>
               </div>
             </article>
@@ -1236,7 +1316,7 @@ body.busy .view{opacity:.72;pointer-events:none}
       <section class="view" id="view-insights" hidden="">
         <div class="view-tools">
           <span class="tools-label">账号范围</span>
-          <div class="csel slim"><select class="select slim csel-native" id="insScope" aria-label="洞察账号范围" tabindex="-1" aria-hidden="true"></select><button type="button" class="csel-btn is-empty" id="csel-btn-3" aria-haspopup="listbox" aria-expanded="false" aria-label="洞察账号范围" title=""><span class="csel-val">请选择</span><svg class="csel-caret" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg></button></div>
+          <div class="csel slim"><select class="select slim csel-native" id="insScope" aria-label="洞察账号范围" tabindex="-1" aria-hidden="true"></select><button type="button" class="csel-btn is-empty" id="csel-btn-4" aria-haspopup="listbox" aria-expanded="false" aria-label="洞察账号范围" title=""><span class="csel-val">请选择</span><svg class="csel-caret" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg></button></div>
           <span class="tools-label">日期范围</span>
           <div class="date-ctl" id="insDateCtl">
             <button type="button" class="date-btn" id="insDateBtn" aria-haspopup="dialog" aria-expanded="false" title="选择日期范围">
@@ -1352,9 +1432,24 @@ body.busy .view{opacity:.72;pointer-events:none}
                 <option value="tokens">按计费 Token</option>
                 <option value="credits">按积分</option>
                 <option value="context">按上下文占用</option>
-              </select><button type="button" class="csel-btn" id="csel-btn-4" aria-haspopup="listbox" aria-expanded="false" aria-label="排序方式" title="按最近活动"><span class="csel-val">按最近活动</span><svg class="csel-caret" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg></button></div>
+              </select><button type="button" class="csel-btn" id="csel-btn-5" aria-haspopup="listbox" aria-expanded="false" aria-label="排序方式" title="按最近活动"><span class="csel-val">按最近活动</span><svg class="csel-caret" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg></button></div>
               <label class="check-label"><input type="checkbox" id="insGroup" class="chk"><span>按工作区分组</span></label>
+              <button type="button" class="btn small ghost msg-toggle" id="insMsgToggle" aria-expanded="false" aria-controls="msgSearchPanel" title="在全部账号的对话正文里检索关键词">对话检索</button>
             </div>
+          </div>
+          <div class="msg-search" id="msgSearchPanel" hidden="">
+            <div class="msg-search-head">
+              <span class="msg-search-title">对话检索</span>
+              <span class="msg-search-hint">在全部账号的对话正文里找关键词；想按语义筛选可「复制给 AI 检索」</span>
+            </div>
+            <div class="msg-search-row">
+              <input class="input slim" id="insMsgSearch" placeholder="关键词（多个词用空格，表示同时包含）" maxlength="120" aria-label="对话检索" value="">
+              <label class="check-label"><input type="checkbox" id="insMsgAny" class="chk"><span>任一匹配</span></label>
+              <button type="button" class="btn small primary" id="insMsgGo">检索</button>
+              <button type="button" class="btn small ghost" id="insMsgCopy" title="复制一段给 AI 的检索指令（由 AI 调 CLI 语义筛选并汇总）">复制给 AI 检索</button>
+              <button type="button" class="btn small ghost" id="insMsgClear" hidden="">清空</button>
+            </div>
+            <div class="msg-results" id="insMsgResults" hidden=""></div>
           </div>
           <div class="ins-chips in-card" id="insChips" hidden=""></div>
           <div class="ins-cards" id="insCards"></div>
@@ -1372,7 +1467,7 @@ body.busy .view{opacity:.72;pointer-events:none}
           <div class="route">
             <div class="route-end">
               <span class="route-tag">来源</span>
-              <div class="csel "><select class="select csel-native" id="migrateFrom" aria-label="来源账号" tabindex="-1" aria-hidden="true"><option value="demo-uid-1" selected="selected">主号（演示主号）（5 个对话）</option></select><button type="button" class="csel-btn" id="csel-btn-5" aria-haspopup="listbox" aria-expanded="false" aria-label="来源账号" title="主号（演示主号）（5 个对话）"><span class="csel-val">主号（演示主号）（5 个对话）</span><svg class="csel-caret" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg></button></div>
+              <div class="csel "><select class="select csel-native" id="migrateFrom" aria-label="来源账号" tabindex="-1" aria-hidden="true"><option value="demo-uid-1" selected="selected">主号（演示主号）（5 个对话）</option></select><button type="button" class="csel-btn" id="csel-btn-6" aria-haspopup="listbox" aria-expanded="false" aria-label="来源账号" title="主号（演示主号）（5 个对话）"><span class="csel-val">主号（演示主号）（5 个对话）</span><svg class="csel-caret" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg></button></div>
               <span class="route-meta" id="fromMeta"><span class="dot live"></span>当前登录 · 5 个对话 · 最近 12-19 14:40</span>
             </div>
             <div class="route-arrow" aria-hidden="true">
@@ -1380,7 +1475,7 @@ body.busy .view{opacity:.72;pointer-events:none}
             </div>
             <div class="route-end">
               <span class="route-tag target">目标</span>
-              <div class="csel "><select class="select csel-native" id="migrateTo" aria-label="目标账号" tabindex="-1" aria-hidden="true"><option value="小号 A" selected="selected">小号 A（小号 A）</option><option value="小号 B">小号 B（小号 B）</option><option value="小号 C">小号 C（小号 C）</option></select><button type="button" class="csel-btn" id="csel-btn-6" aria-haspopup="listbox" aria-expanded="false" aria-label="目标账号" title="小号 A（小号 A）"><span class="csel-val">小号 A（小号 A）</span><svg class="csel-caret" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg></button></div>
+              <div class="csel "><select class="select csel-native" id="migrateTo" aria-label="目标账号" tabindex="-1" aria-hidden="true"><option value="小号 A" selected="selected">小号 A（小号 A）</option><option value="小号 B">小号 B（小号 B）</option><option value="小号 C">小号 C（小号 C）</option></select><button type="button" class="csel-btn" id="csel-btn-7" aria-haspopup="listbox" aria-expanded="false" aria-label="目标账号" title="小号 A（小号 A）"><span class="csel-val">小号 A（小号 A）</span><svg class="csel-caret" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg></button></div>
               <span class="route-meta" id="toMeta"><span class="dot"></span>已绑定 · 小号 A</span>
             </div>
           </div>
@@ -1400,7 +1495,7 @@ body.busy .view{opacity:.72;pointer-events:none}
                 <option value="time" selected="selected">按最近更新</option>
                 <option value="title">按标题</option>
                 <option value="messages">按消息数</option>
-              </select><button type="button" class="csel-btn" id="csel-btn-7" aria-haspopup="listbox" aria-expanded="false" aria-label="排序方式" title="按最近更新"><span class="csel-val">按最近更新</span><svg class="csel-caret" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg></button></div>
+              </select><button type="button" class="csel-btn" id="csel-btn-8" aria-haspopup="listbox" aria-expanded="false" aria-label="排序方式" title="按最近更新"><span class="csel-val">按最近更新</span><svg class="csel-caret" viewBox="0 0 24 24" width="14" height="14" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M6 9l6 6 6-6"></path></svg></button></div>
               <button class="btn small ghost" data-act="sess_invert">反选</button>
               <button class="btn small ghost" data-act="sess_clear">清空</button>
             </div>
@@ -1464,8 +1559,36 @@ body.busy .view{opacity:.72;pointer-events:none}
     </div>
   </div>
 </div>
+<div class="modal-mask sess-mask" id="sessMask" role="dialog" aria-modal="true" aria-labelledby="sessTitle">
+  <div class="modal sess-modal">
+    <div class="sess-head">
+      <div class="sess-head-main">
+        <h3 id="sessTitle">查看会话</h3>
+        <div class="sess-sub" id="sessSub"></div>
+      </div>
+      <div class="sess-head-tools">
+        <button type="button" class="icon-btn" id="sessSearchBtn" title="查找关键词" aria-label="查找关键词">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"></circle><path d="M20 20l-3.5-3.5"></path></svg>
+        </button>
+        <button type="button" class="icon-btn" id="sessCloseBtn" title="关闭" aria-label="关闭">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12M18 6L6 18"></path></svg>
+        </button>
+      </div>
+    </div>
+    <div class="sess-find" id="sessFind" hidden="">
+      <input class="input slim" id="sessFindInput" placeholder="在当前会话里查找…" maxlength="80" aria-label="在会话中查找" value="">
+      <span class="sess-find-count" id="sessFindCount">0 / 0</span>
+      <button type="button" class="btn small ghost" id="sessFindPrev" title="上一个">↑</button>
+      <button type="button" class="btn small ghost" id="sessFindNext" title="下一个">↓</button>
+    </div>
+    <div class="sess-body">
+      <aside class="sess-toc" id="sessToc" aria-label="会话目录"></aside>
+      <div class="sess-msgs" id="sessMsgs"></div>
+    </div>
+  </div>
+</div>
 
-<div class="csel-pop" role="listbox" hidden="" aria-labelledby="csel-btn-1"></div><div class="csel-pop" role="listbox" hidden="" aria-labelledby="csel-btn-2"></div><div class="csel-pop" role="listbox" hidden="" aria-labelledby="csel-btn-3"></div><div class="csel-pop" role="listbox" hidden="" aria-labelledby="csel-btn-4"></div><div class="csel-pop" role="listbox" hidden="" aria-labelledby="csel-btn-5"></div><div class="csel-pop" role="listbox" hidden="" aria-labelledby="csel-btn-6"></div><div class="csel-pop" role="listbox" hidden="" aria-labelledby="csel-btn-7"></div>
+<div class="csel-pop" role="listbox" hidden="" aria-labelledby="csel-btn-1"></div><div class="csel-pop" role="listbox" hidden="" aria-labelledby="csel-btn-2"></div><div class="csel-pop" role="listbox" hidden="" aria-labelledby="csel-btn-3"></div><div class="csel-pop" role="listbox" hidden="" aria-labelledby="csel-btn-4"></div><div class="csel-pop" role="listbox" hidden="" aria-labelledby="csel-btn-5"></div><div class="csel-pop" role="listbox" hidden="" aria-labelledby="csel-btn-6"></div><div class="csel-pop" role="listbox" hidden="" aria-labelledby="csel-btn-7"></div><div class="csel-pop" role="listbox" hidden="" aria-labelledby="csel-btn-8"></div>
 
 
 </body></html>
