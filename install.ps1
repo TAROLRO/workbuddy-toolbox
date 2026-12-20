@@ -334,7 +334,7 @@ if ($Autostart) {
     Write-Step '注册登录自启计划任务'
     Register-LogonTask -Name $webTask -Exe $pythonwExe -ArgLine $webArgs -Description 'WorkBuddy 工具箱：登录后启动本地面板服务'
     Write-Note "$webTask -> $pythonwExe $webArgs"
-    Register-LogonTask -Name $daemonTask -Exe $pythonwExe -ArgLine $daemonArgs -Description 'WorkBuddy 工具箱：登录后补签、每天 00:05 签到，并做自动接力的定时检查'
+    Register-LogonTask -Name $daemonTask -Exe $pythonwExe -ArgLine $daemonArgs -Description 'WorkBuddy 工具箱：登录后自动签到、派猫猫并定时领取，以及自动接力的定时检查'
     Write-Note "$daemonTask -> $pythonwExe $daemonArgs"
 
     try {

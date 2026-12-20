@@ -142,13 +142,6 @@
                 <span id="checkinBtnText">一键全部签到</span>
               </button>
             </div>
-            <div class="travel-auto" id="travelAutoBox" hidden>
-              <div class="ta-row">
-                <label class="check-label"><input type="checkbox" id="travelAutoChk" class="chk"><span>自动派出 + 定时领取</span></label>
-                <label class="ta-time">每日 <input type="time" id="travelAutoTime" value="08:00" aria-label="每日固定触发时间"></label>
-              </div>
-              <div class="ta-status" id="travelAutoStatus"></div>
-            </div>
             <div class="checkin-list" id="checkinList"></div>
             <div class="checkin-foot" id="checkinFoot"></div>
           </article>
@@ -384,9 +377,10 @@
                 <option value="context">按上下文占用</option>
               </select>
               <label class="check-label"><input type="checkbox" id="insGroup" class="chk"><span>按工作区分组</span></label>
+              <button type="button" class="btn small ghost msg-toggle" id="insMsgToggle" aria-expanded="false" aria-controls="msgSearchPanel" title="在全部账号的对话正文里检索关键词">对话检索</button>
             </div>
           </div>
-          <div class="msg-search">
+          <div class="msg-search" id="msgSearchPanel" hidden>
             <div class="msg-search-head">
               <span class="msg-search-title">对话检索</span>
               <span class="msg-search-hint">在全部账号的对话正文里找关键词；想按语义筛选可「复制给 AI 检索」</span>

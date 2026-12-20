@@ -803,14 +803,14 @@
     var foot = $("#checkinFoot");
     if (au.installed) {
       foot.textContent = au.backend === "task"
-        ? "已开启开机自启：登录后自动签到，并在每日 00:05 再次检查。"
-        : (au.daemon_running ? "已开启开机自启：守护进程运行中，每日自动签到。" : "已开启开机自启：下次登录 Windows 后自动签到。");
+        ? "已开启开机自启：登录后自动签到并派出猫猫，每日 " + (au.travel_time || "08:00") + " 再检查一次，约 4 小时 10 分后统一领取。"
+        : (au.daemon_running ? "已开启开机自启：守护进程运行中，自动完成签到、派猫猫与定时领取。" : "已开启开机自启：下次登录 Windows 后自动签到并派猫猫。");
     } else {
       foot.textContent = "尚未开启开机自启；可在对话中说「安装开机自启签到」，或保持每天手动点一次签到。";
     }
   }
 
-  /* ---------- 派猫猫旅行（手动版，与每日签到共用同一张卡片） ---------- */
+  /* ---------- 派猫猫旅行（内置自动，与每日签到共用同一张卡片） ---------- */
   var TRAVEL_LABEL = {
     untraveled: "可派出", traveling: "旅行中", arrived: "可领取",
     finished: "今日已结束", unsupported: "不支持", error: "读取失败"
@@ -819,41 +819,19 @@
     untraveled: " warm", traveling: "", arrived: " ok",
     finished: " plain", unsupported: " plain", error: " danger"
   };
-  var TRAVEL_FOOT_MANUAL = "手动模式：只在点「派出 / 领取」时操作；可在上方开启「自动派出 + 定时领取」。仅国内版账号支持成长中心。";
 
   function travelFootText() {
-    var ta = state.data && state.data.travel_auto;
-    if (ta && ta.enabled) {
-      return "自动模式：登录后与每日 " + (ta.time || "08:00") + " 自动签到并派出，到达后约 10 分钟自动领取一次；仅国内版账号支持成长中心。";
-    }
-    return TRAVEL_FOOT_MANUAL;
-  }
-
-  function syncTravelAutoUi() {
-    var box = $("#travelAutoBox"), chk = $("#travelAutoChk"), tm = $("#travelAutoTime"), st = $("#travelAutoStatus");
-    if (!box || !chk || !tm || !st) return;
     var ta = (state.data && state.data.travel_auto) || null;
-    var cfg = (state.data && state.data.config) || {};
-    var enabled = ta ? !!ta.enabled : !!cfg.travel_auto;
-    var time = (ta && ta.time) || cfg.travel_time || "08:00";
-    if (document.activeElement !== chk) chk.checked = enabled;
-    if (document.activeElement !== tm) tm.value = time;
-    var bits = [];
-    bits.push(enabled ? "自动模式已开启：登录后与每日 " + time + " 各触发一次（每日签到 + 派猫猫旅行）" : "自动模式未开启（当前为手动）");
+    var time = (ta && ta.time) || "08:00";
+    var bits = ["每天登录后与每日 " + time + " 自动签到并派出猫猫，约 4 小时 10 分钟后统一领取一波（不轮询接口）"];
     if (ta && ta.pending && ta.pending.length) {
-      bits.push("待领取 " + ta.pending.length + " 个：" + ta.pending.map(function (p) {
-        return (p.name || "账号") + " 约 " + (p.claim_time || "—");
-      }).join("、"));
-    }
-    if (ta && ta.run_day) {
-      var tr = { startup: "登录后", scheduled: "每日定时", manual: "手动开启", retry: "失败重试" }[ta.last_trigger] || ta.last_trigger || "";
-      bits.push("最近一次触发：" + ta.run_day + (tr ? "（" + tr + "）" : "") + (ta.last_summary ? " · " + ta.last_summary : ""));
+      bits.push("待领取 " + ta.pending.length + " 个，约 " + (ta.pending[0].claim_time || "—") + " 自动领取");
     }
     if (ta && ta.last_claim && ta.last_claim.at) {
       bits.push("最近领取：" + (ta.last_claim.name || "账号") + " " + (ta.last_claim.report || ""));
     }
-    bits.push("到点（到达时间 + 10 分钟）自动领取，一次领完即止、不轮询接口；依赖开机自启守护进程，改动后约 20 秒内生效。");
-    st.textContent = bits.join("；");
+    bits.push("当天没领到的会在下次开机时补领；仅国内版账号支持成长中心");
+    return bits.join("；") + "。";
   }
 
   function fmtEpoch(sec) {
@@ -874,8 +852,6 @@
     if (eb) eb.textContent = mode === "travel" ? "派猫猫旅行" : "今日签到";
     var btn = $("#checkinBtn");
     if (btn) btn.setAttribute("data-act", mode === "travel" ? "travel_refresh" : "checkin");
-    var taBox = $("#travelAutoBox");
-    if (taBox) taBox.hidden = mode !== "travel";
     if (mode === "travel") {
       if (!state.travel && !state.travelLoading) loadTravel();
       else renderTravel();
@@ -916,7 +892,6 @@
     var btnText = $("#checkinBtnText"), list = $("#checkinList"), foot = $("#checkinFoot");
     if (!chip || !st || !meta || !list) return;
     if (btnText) btnText.textContent = state.travelLoading ? "正在读取…" : "刷新旅行状态";
-    syncTravelAutoUi();
 
     var t = state.travel;
     if (state.travelLoading && !t) {                       // 初始加载态
@@ -1010,7 +985,7 @@
     var au = d.autostart || {};
     $("#autoVal").textContent = au.installed ? "已开启" : "未开启";
     $("#autoMeta").textContent = au.installed
-      ? (au.backend === "task" ? "Windows 计划任务 · 每日 00:05" : (au.daemon_running ? "守护进程运行中 · 登录自启" : "登录 Windows 后自动启动"))
+      ? (au.backend === "task" ? "Windows 计划任务 · 登录后与每日 " + (au.travel_time || "08:00") + " 自动签到、派猫猫" : (au.daemon_running ? "守护进程运行中 · 登录自启" : "登录 Windows 后自动启动"))
       : "未安装开机自启任务";
     return { cSum: cSum, tSum: tSum };
   }
@@ -2597,6 +2572,22 @@
     }).join("");
   }
 
+  /* 对话检索面板：胶囊按钮展开 / 收起 */
+  function toggleMsgSearch(force) {
+    var panel = $("#msgSearchPanel"), btn = $("#insMsgToggle");
+    if (!panel) return;
+    var show = typeof force === "boolean" ? force : panel.hidden;
+    panel.hidden = !show;
+    if (btn) {
+      btn.classList.toggle("is-on", show);
+      btn.setAttribute("aria-expanded", show ? "true" : "false");
+    }
+    if (show) {
+      var inp = $("#insMsgSearch");
+      if (inp) setTimeout(function () { try { inp.focus(); } catch (e) {} }, 0);
+    }
+  }
+
   function insRangeDesc() {
     if (INS.all) return "全部日期";
     if (INS.start && INS.end) return INS.start === INS.end ? INS.start : INS.start + " 至 " + INS.end;
@@ -2962,6 +2953,7 @@
     }
     var msgView = t.closest("[data-msg-view]");
     if (msgView) { openSessionViewer(msgView.getAttribute("data-msg-view"), { term: "" }); return; }
+    if (t.closest("#insMsgToggle")) { toggleMsgSearch(); return; }
     if (t.closest("#insMsgGo")) { INS.msgRetryN = 0; runMsgSearch(); return; }
     if (t.closest("#insMsgClear")) {
       var mi = $("#insMsgSearch");
@@ -3848,7 +3840,7 @@
   }
 
   function enhanceAllSelects() {
-    $$("select.select").forEach(enhanceSelect);
+    $$("select.select, select.mode-sel").forEach(enhanceSelect);
   }
 
   /* ---------- 初始化 ---------- */
@@ -3892,46 +3884,6 @@
     var savedMode = "";
     try { savedMode = localStorage.getItem("wbt-card-mode") || ""; } catch (e) {}
     setCardMode(savedMode === "travel" ? "travel" : "checkin");
-
-  // 派猫猫旅行：自动模式开关与每日固定触发时间
-  var travelAutoSaving = false;
-  function saveTravelAutoSetting() {
-    var chk = $("#travelAutoChk"), tm = $("#travelAutoTime");
-    if (!chk || !tm || travelAutoSaving) return;
-    travelAutoSaving = true;
-    var payload = { action: "travel_auto", enabled: !!chk.checked, time: tm.value || "08:00" };
-    req("/api/action", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) })
-      .then(function (d) {
-        travelAutoSaving = false;
-        var ok = d && d.ok;
-        showToast(msgOf(d), ok ? "ok" : "err");
-        if (ok) {
-          if (state.data && state.data.config) {
-            state.data.config.travel_auto = !!chk.checked;
-            state.data.config.travel_time = tm.value || "08:00";
-          }
-          if (state.data) {
-            state.data.travel_auto = state.data.travel_auto || {};
-            state.data.travel_auto.enabled = !!chk.checked;
-            state.data.travel_auto.time = tm.value || "08:00";
-          }
-          syncTravelAutoUi();
-          loadState({ force: true });
-          setTimeout(function () { if (state.cardMode === "travel") loadTravel({ force: true }); }, 1500);
-        } else {
-          loadState({ force: true });
-        }
-      })
-      .catch(function (e) {
-        travelAutoSaving = false;
-        if (e && e.unauthorized) return handleUnauthorized();
-        showToast("无法连接本地服务：" + e, "err");
-        syncTravelAutoUi();
-      });
-  }
-  var taChk = $("#travelAutoChk"), taTm = $("#travelAutoTime");
-  if (taChk) taChk.addEventListener("change", saveTravelAutoSetting);
-  if (taTm) taTm.addEventListener("change", saveTravelAutoSetting);
   }
 
   // 登录弹窗按钮

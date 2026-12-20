@@ -8,7 +8,7 @@
   - usage        查看本机用量统计（积分消耗 + 模型 Token，按天聚合）
   - accounts     账号快照绑定 / 列表 / 一键切换（关闭客户端 → 写入登录态 → 重启）
   - sessions     列出当前账号对话；按 --all 或 --ids 迁移对话到目标账号（带备份与回滚）
-  - autostart    Windows 开机自启签到（计划任务：登录后延迟 + 每日 00:05）
+  - autostart    Windows 开机自启（计划任务：登录后守护进程执行每日签到 + 派猫猫旅行与定时领取）
   - doctor       环境与链路自检
 
 声明：非官方工具。签到与积分接口来自客户端行为与公开开源项目（88lin/workbuddy-auto-signin，MIT）
@@ -38,7 +38,7 @@ from datetime import datetime
 from string import Template
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "1.3.2"
+VERSION = "1.3.3"
 
 _HELPER_LOCK = threading.Lock()
 _STATE_LOCK = threading.Lock()
@@ -1796,11 +1796,13 @@ def cmd_travel(args):
 
 
 # ---------------------------------------------------------------------------
-# 派猫猫旅行·自动化（可选）：登录后 + 每日固定时刻各触发一次「签到 + 派猫猫」；
-# 派出后按 arrive_at + 10 分钟（缺 arrive_at 时按 4 小时 10 分）设一次性领取点，领完即止。
+# 派猫猫旅行·自动（内置默认开启，与每日签到合并）：
+# 每天 Windows 登录后 + 每日固定时刻各触发一次「每日签到 + 派猫猫旅行」；
+# 派出后固定 4 小时 10 分（15000 秒）统一领取一波，领完即止；当天没领到的
+# 待领取记录会持久化，下次开机时先补领再完成当天的签到与派出。
 # 守护进程每 20 秒只做本地时间比较，到点才发请求，不轮询接口。
 # ---------------------------------------------------------------------------
-TRAVEL_CLAIM_BUFFER_SEC = 600
+TRAVEL_CLAIM_DELAY_SEC = 4 * 3600 + 600  # 派出后 4 小时 10 分统一领取
 TRAVEL_CLAIM_RETRY_SEC = 300
 TRAVEL_CLAIM_MAX_RETRIES = 8
 TRAVEL_DAILY_RETRY_MIN = 15
@@ -1833,7 +1835,8 @@ def _fmt_claim_time(epoch):
 
 
 def _travel_claim_after(arrive_at=0, server_now=0, depart_at=0, duration_hours=0, now=None):
-    """一次性领取时间点（本地 epoch 秒）：arrive_at + 10 分钟；缺 arrive_at 时按 depart_at + 4 小时 10 分。"""
+    """统一领取时间点（本地 epoch 秒）：派出后 4 小时 10 分（15000 秒）。
+    若已知服务端派出时间，则按已过去的时间折算剩余等待（同一个每日批次会落在同一时刻）。"""
     now = time.time() if now is None else float(now)
 
     def _num(v):
@@ -1842,17 +1845,11 @@ def _travel_claim_after(arrive_at=0, server_now=0, depart_at=0, duration_hours=0
         except (TypeError, ValueError):
             return 0.0
 
-    arr, sno = _num(arrive_at), _num(server_now)
-    if arr > 0:
-        delta = (arr - sno) if sno > 0 else max(0.0, arr - now)
-        return now + max(60.0, delta) + TRAVEL_CLAIM_BUFFER_SEC
-    dep, dur = _num(depart_at), _num(duration_hours)
-    if not dur or dur <= 0 or dur > 4:
-        dur = 4.0
-    if dep > 0:
-        delta = (dep - sno) if sno > 0 else max(0.0, dep - now)
-        return now + max(60.0, delta + dur * 3600.0) + TRAVEL_CLAIM_BUFFER_SEC
-    return now + dur * 3600.0 + TRAVEL_CLAIM_BUFFER_SEC
+    dep, sno = _num(depart_at), _num(server_now)
+    if dep > 0 and sno > 0:
+        elapsed = max(0.0, sno - dep)
+        return now + max(0.0, TRAVEL_CLAIM_DELAY_SEC - elapsed)
+    return now + TRAVEL_CLAIM_DELAY_SEC
 
 
 def _travel_targets():
@@ -2068,7 +2065,7 @@ def _travel_auto_account(st, t, now, today):
 def _travel_auto_daily_run(st, trigger, today, now, only_uids=None):
     daily = st["daily"]
     checkin_note = ""
-    if trigger in ("startup", "scheduled", "manual"):
+    if trigger in ("startup", "scheduled", "retry"):
         rc = 1
         try:
             rc = main(["checkin", "--all", "--silent"])
@@ -2116,28 +2113,27 @@ def _travel_auto_daily_run(st, trigger, today, now, only_uids=None):
 
 
 def _travel_auto_tick(cfg=None, now=None, startup=False, save=True):
+    """内置自动模式：每次 tick 先补领到期的待领取记录，再按「登录后 + 每日固定时刻」触发当天的签到与派出。"""
     now = time.time() if now is None else float(now)
     if cfg is None:
         cfg = load_config()
     today = datetime.fromtimestamp(now).strftime("%Y-%m-%d")
     st = load_travel_auto_state()
     changed = _travel_auto_claim_pending(st, now)
-    if cfg.get("travel_auto"):
-        daily = st["daily"]
-        hhmm = norm_hhmm(cfg.get("travel_time"), "08:00")
-        h, mi = [int(x) for x in hhmm.split(":")]
-        sched_ts = datetime.fromtimestamp(now).replace(hour=h, minute=mi, second=0, microsecond=0).timestamp()
-        trigger = ""
-        only = None
-        force_today = daily.get("run_today") == today
-        if daily.get("run_day") != today and (startup or force_today or now >= sched_ts):
-            trigger = "startup" if startup else ("manual" if force_today and now < sched_ts else "scheduled")
-        elif daily.get("run_day") == today and daily.get("retry_uids") and now >= float(daily.get("next_retry") or 0):
-            trigger = "retry"
-            only = set(str(u) for u in daily.get("retry_uids") or [])
-        if trigger:
-            _travel_auto_daily_run(st, trigger, today, now, only)
-            changed = True
+    daily = st["daily"]
+    hhmm = norm_hhmm(cfg.get("travel_time"), "08:00")
+    h, mi = [int(x) for x in hhmm.split(":")]
+    sched_ts = datetime.fromtimestamp(now).replace(hour=h, minute=mi, second=0, microsecond=0).timestamp()
+    trigger = ""
+    only = None
+    if daily.get("run_day") != today and (startup or now >= sched_ts):
+        trigger = "startup" if startup else "scheduled"
+    elif daily.get("run_day") == today and daily.get("retry_uids") and now >= float(daily.get("next_retry") or 0):
+        trigger = "retry"
+        only = set(str(u) for u in daily.get("retry_uids") or [])
+    if trigger:
+        _travel_auto_daily_run(st, trigger, today, now, only)
+        changed = True
     if changed and save:
         save_travel_auto_state(st)
     return st
@@ -2162,8 +2158,10 @@ def travel_auto_public():
     pending.sort(key=lambda x: x.get("claim_after") or 0)
     daily = st.get("daily") or {}
     return {
-        "enabled": bool(cfg.get("travel_auto")),
+        "enabled": True,
+        "builtin": True,
         "time": norm_hhmm(cfg.get("travel_time"), "08:00"),
+        "claim_delay_sec": TRAVEL_CLAIM_DELAY_SEC,
         "pending": pending,
         "run_day": daily.get("run_day") or "",
         "last_trigger": daily.get("last_trigger") or "",
@@ -2176,30 +2174,12 @@ def travel_auto_public():
 
 def cmd_travel_auto(args):
     flag = str(getattr(args, "name", None) or "").strip().lower()
-    if flag not in ("on", "off", "status", ""):
-        raise ToolError("BAD_REQUEST", "用法：travel auto on|off|status [--time HH:MM]")
-    cfg = load_config()
-    if flag in ("on", "off"):
-        cfg["travel_auto"] = flag == "on"
-        t = getattr(args, "time", None)
-        if t:
-            m = re.match(r"^\s*(\d{1,2}):(\d{2})\s*$", str(t))
-            if not m or int(m.group(1)) > 23 or int(m.group(2)) > 59:
-                raise ToolError("BAD_REQUEST", "时间格式应为 HH:MM（00:00–23:59），例如 08:00")
-            cfg["travel_time"] = "%02d:%02d" % (int(m.group(1)), int(m.group(2)))
-        save_config(cfg)
-        if flag == "on":
-            try:
-                st = load_travel_auto_state()
-                st["daily"]["run_today"] = datetime.now().strftime("%Y-%m-%d")
-                save_travel_auto_state(st)
-            except Exception:  # noqa: BLE001
-                pass
+    if flag not in ("status", ""):
+        raise ToolError("BAD_REQUEST", "自动派猫猫旅行已内置默认开启，无需 on/off；可用 travel auto status 查看状态")
     pub = travel_auto_public()
     pub.update({
         "ok": True, "command": "travel", "action": "auto",
-        "report": ("已开启自动派猫猫旅行（每日 %s 触发；守护进程会在 20 秒内检查）" % pub["time"])
-        if pub["enabled"] else "已关闭自动派猫猫旅行",
+        "report": "自动派猫猫旅行已内置开启：每天登录后与每日 %s 自动签到并派出，约 4 小时 10 分钟后统一领取" % pub["time"],
     })
     return emit(pub, 0)
 
@@ -3104,14 +3084,14 @@ def render_dashboard_html(data):
     if auto.get("installed"):
         auto_value = "已开启"
         if auto.get("backend") == "task":
-            auto_meta = "Windows 计划任务 · 登录后与每日 00:05"
+            auto_meta = "Windows 计划任务 · 登录后与每日 %s 自动签到、派猫猫" % (auto.get("travel_time") or "08:00")
         elif auto.get("daemon_running"):
             auto_meta = "登录自动启动 · 守护进程运行中"
         else:
             auto_meta = "登录 Windows 后自动启动"
     else:
         auto_value = "未开启"
-        auto_meta = "在对话中说「安装开机自启签到」"
+        auto_meta = "未安装开机自启任务"
 
     # 提示条
     alerts = []
@@ -6161,7 +6141,7 @@ def cmd_sessions_rollback(args):
 # ---------------------------------------------------------------------------
 DEFAULT_CONFIG = {
     "relay_auto": False, "relay_threshold": 30.0, "relay_every_min": 5.0,
-    "travel_auto": False, "travel_time": "08:00",
+    "travel_time": "08:00",
 }
 
 
@@ -6184,9 +6164,8 @@ def load_config():
     cfg = dict(DEFAULT_CONFIG)
     raw = read_json(config_path(), None)
     if isinstance(raw, dict):
-        for k in ("relay_auto", "travel_auto"):
-            if isinstance(raw.get(k), bool):
-                cfg[k] = raw[k]
+        if isinstance(raw.get("relay_auto"), bool):
+            cfg["relay_auto"] = raw["relay_auto"]
         for k in ("relay_threshold", "relay_every_min"):
             v = raw.get(k)
             if isinstance(v, (int, float)) and not isinstance(v, bool):
@@ -6928,7 +6907,7 @@ def _task_xml():
     xml = """<?xml version="1.0" encoding="UTF-16"?>
 <Task version="1.2" xmlns="http://schemas.microsoft.com/windows/2004/02/mit/task">
   <RegistrationInfo>
-    <Description>WorkBuddy Toolbox: daily auto check-in for bound accounts</Description>
+    <Description>WorkBuddy Toolbox: logon daemon for daily check-in, cat travel and relay</Description>
     <Author>workbuddy-toolbox</Author>
   </RegistrationInfo>
   <Triggers>
@@ -6974,7 +6953,7 @@ def _task_xml():
   <Actions Context="Author">
     <Exec>
       <Command>{pythonw}</Command>
-      <Arguments>"{script}" checkin --all --silent</Arguments>
+      <Arguments>"{script}" daemon --silent --delay 45</Arguments>
       <WorkingDirectory>{workdir}</WorkingDirectory>
     </Exec>
   </Actions>
@@ -6999,15 +6978,26 @@ class _Proc:
 def _schtasks(args_list):
     """调用 schtasks；在受限环境下被安全策略拒绝时返回失败而不是抛出。"""
     try:
-        return subprocess.run(
+        proc = subprocess.run(
             ["schtasks"] + args_list,
             capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             check=False,
         )
+        def _dec(b):
+            if not b:
+                return ""
+            import locale
+
+            for enc in ("utf-8", locale.getpreferredencoding(False), "mbcs" if os.name == "nt" else "", "gbk"):
+                if not enc:
+                    continue
+                try:
+                    return b.decode(enc)
+                except (UnicodeDecodeError, LookupError):
+                    pass
+            return b.decode("utf-8", errors="replace")
+        return _Proc(proc.returncode, _dec(proc.stdout), _dec(proc.stderr))
     except OSError as e:
         return _Proc(1, "", str(e))
 
@@ -7106,33 +7096,51 @@ def _startup_script_content():
     )
 
 
+AUTOSTART_TASK_NAMES = ("WorkBuddyToolbox-Daemon", "WorkBuddyToolbox-AutoCheckin", "WorkBuddyToolbox-Web")
+
+
 def _autostart_state():
     if os.name != "nt":
         return {
             "installed": False, "backend": "none", "task": TASK_NAME, "task_detail": {},
-            "startup_script": None, "daemon_running": False, "daemon_pid": None,
+            "tasks": [], "startup_script": None, "daemon_running": False, "daemon_pid": None,
         }
-    proc = _schtasks(["/Query", "/TN", TASK_NAME, "/FO", "LIST", "/V"])
-    task_installed = proc.returncode == 0
-    detail = {}
-    if task_installed:
-        for line in (proc.stdout or "").splitlines():
-            m = re.match(r"^\s*([^:：]+?)\s*[:：]\s*(.*)$", line)
-            if not m:
-                continue
-            k, v = m.group(1).strip(), m.group(2).strip()
-            for key in ("Status", "Next Run Time", "Last Run Time", "Last Result", "状态", "下次运行时间", "上次运行时间", "上次结果"):
-                if k.casefold() == key.casefold():
-                    detail[key] = v
+    installed_tasks = []
+    primary_detail = {}
+    for name in AUTOSTART_TASK_NAMES:
+        proc = _schtasks(["/Query", "/TN", name, "/FO", "LIST", "/V"])
+        if proc.returncode != 0:
+            continue
+        installed_tasks.append(name)
+        if not primary_detail or name == "WorkBuddyToolbox-Daemon":
+            primary_detail = {}
+            for line in (proc.stdout or "").splitlines():
+                m = re.match(r"^\s*([^:：]+?)\s*[:：]\s*(.*)$", line)
+                if not m:
+                    continue
+                k, v = m.group(1).strip(), m.group(2).strip()
+                for key in ("Status", "Next Run Time", "Last Run Time", "Last Result", "Task To Run",
+                            "状态", "下次运行时间", "上次运行时间", "上次结果", "要运行的任务", "任务"):
+                    if k.casefold() == key.casefold():
+                        primary_detail[key] = v
+    task_installed = bool(installed_tasks)
+    primary_task = installed_tasks[0] if installed_tasks else TASK_NAME
     startup_exists = os.path.isfile(_startup_script_path())
     pid = _daemon_pid()
     daemon_running = bool(pid and _pid_alive(pid))
     backend = "task" if task_installed else ("startup" if startup_exists else "none")
+    try:
+        cfg = load_config()
+        travel_time = norm_hhmm(cfg.get("travel_time"), "08:00")
+    except Exception:  # noqa: BLE001
+        travel_time = "08:00"
     return {
         "installed": task_installed or startup_exists,
         "backend": backend,
-        "task": TASK_NAME,
-        "task_detail": detail,
+        "task": primary_task,
+        "task_detail": primary_detail,
+        "tasks": installed_tasks,
+        "travel_time": travel_time,
         "startup_script": _startup_script_path() if startup_exists else None,
         "daemon_running": daemon_running,
         "daemon_pid": pid if daemon_running else None,
@@ -7185,7 +7193,7 @@ def cmd_autostart(args):
                     "ok": True,
                     "backend": "task",
                     "result": "INSTALLED",
-                    "report": "已安装 Windows 计划任务：登录 Windows 后延迟 1 分钟自动签到 + 每天 00:05 自动签到（绑定账号与当前登录账号都会签，重复运行幂等，错过会在下次开机补跑）",
+                    "report": "已安装 Windows 计划任务：登录 Windows 后延迟 1 分钟自动完成「每日签到 + 派猫猫旅行」，派出后约 4 小时 10 分统一领取（重复运行幂等，错过会在下次开机补跑，自动接力检查也由它负责）",
                     "task": TASK_NAME,
                     "command": '"%s" "%s" checkin --all --silent' % (_pythonw_path(), os.path.abspath(__file__)),
                     "log": os.path.join(logs_dir(), "checkin.log"),
@@ -7200,7 +7208,7 @@ def cmd_autostart(args):
         if backend == "task":
             raise ToolError("TASK_CREATE_FAILED", "创建计划任务失败：%s" % (short(task_error) or "当前环境不允许 schtasks"))
 
-    # 用户启动文件夹方案：登录后由无窗口守护进程完成启动时签到 + 每日 00:05 前后签到
+    # 用户启动文件夹方案：登录后由无窗口守护进程完成每日签到 + 派猫猫旅行与定时检查
     script = _startup_script_path()
     try:
         ensure_dir(_startup_dir())
@@ -7217,7 +7225,7 @@ def cmd_autostart(args):
         "ok": True,
         "backend": "startup",
         "result": "INSTALLED",
-        "report": "已安装开机自启（用户启动文件夹）：登录 Windows 后约 45 秒自动签到；并由轻量守护进程在每天 00:05 前后自动签到（无窗口、零 Token、无需管理员权限）",
+        "report": "已安装开机自启（用户启动文件夹）：登录 Windows 后约 45 秒由守护进程自动完成「每日签到 + 派猫猫旅行」，派出后约 4 小时 10 分统一领取，并做自动接力定时检查（无窗口、零 Token、无需管理员权限）",
         "startup_script": script,
         "daemon_command": '"%s" "%s" daemon --silent --delay 45' % (_pythonw_path(), os.path.abspath(__file__)),
         "log": os.path.join(logs_dir(), "checkin.log"),
@@ -7259,7 +7267,7 @@ def _daemon_log(msg):
 
 
 def cmd_daemon(args):
-    """登录后常驻的轻量守护：启动时签到一次；此后每天（本地日期变化后）自动签到一次。"""
+    """登录后常驻的轻量守护：启动时与每日固定时刻自动完成「每日签到 + 派猫猫旅行」，并按 4 小时 10 分后的定时点统一领取；另做自动接力检查。"""
     lock = _acquire_daemon_lock()
     if lock is None:
         return 0  # 已有实例在运行
@@ -7267,25 +7275,10 @@ def cmd_daemon(args):
     delay = max(0.0, float(getattr(args, "delay", 45.0)))
     if delay:
         time.sleep(delay)
-    last_done_day = None
-    fail_count = 0
-    next_try = 0.0
     next_auto_check = 0.0
     travel_login_tick = True
     while True:
         try:
-            today = datetime.now().strftime("%Y-%m-%d")
-            if last_done_day != today and time.time() >= next_try:
-                rc = main(["checkin", "--all", "--silent"])
-                if rc == 0:
-                    last_done_day = today
-                    fail_count = 0
-                    _daemon_log("checkin ok for %s" % today)
-                else:
-                    fail_count += 1
-                    wait_min = min(60, 10 * (2 ** min(fail_count - 1, 3)))
-                    next_try = time.time() + wait_min * 60
-                    _daemon_log("checkin needs attention (rc=%s); retry in %d min" % (rc, wait_min))
             cfg = load_config()
             if cfg.get("relay_auto") and time.time() >= next_auto_check:
                 every = max(1.0, float(cfg.get("relay_every_min") or 5.0))
@@ -7305,9 +7298,9 @@ def cmd_daemon(args):
             try:
                 _travel_auto_tick(cfg, now=time.time(), startup=travel_login_tick)
             except ToolError as e:
-                _daemon_log("travel auto skipped: %s" % e.message)
+                _daemon_log("daily checkin/travel skipped: %s" % e.message)
             except Exception as e:  # noqa: BLE001
-                _daemon_log("travel auto error: %s: %s" % (type(e).__name__, e))
+                _daemon_log("daily checkin/travel error: %s: %s" % (type(e).__name__, e))
             travel_login_tick = False
         except Exception as e:  # noqa: BLE001
             _daemon_log("daemon loop error: %s: %s" % (type(e).__name__, e))
@@ -7711,7 +7704,7 @@ h1{font-size:20px;font-weight:600;margin:0;letter-spacing:.2px;line-height:1.3}
     var autoVal, autoMeta;
     if (au.installed) {
       autoVal = "已开启";
-      autoMeta = au.backend === "task" ? "Windows 计划任务 · 登录后与每日 00:05" : (au.daemon_running ? "登录自动启动 · 守护进程运行中" : "登录 Windows 后自动启动");
+      autoMeta = au.backend === "task" ? "Windows 计划任务 · 登录后与每日 " + (au.travel_time || "08:00") + " 自动签到、派猫猫" : (au.daemon_running ? "登录自动启动 · 守护进程运行中" : "登录 Windows 后自动启动");
     } else { autoVal = "未开启"; autoMeta = "可在对话中安装开机自启，或点面板里的签到按钮"; }
     return '' +
       '<div class="card stat"><div class="s-head"><span class="ic">' + iconCoin() + '</span>积分余额</div><div class="s-val">' + creditVal + '</div><div class="s-meta">' + creditMeta + '</div></div>' +
@@ -8094,17 +8087,6 @@ def ui_action(payload):
             return {"ok": False, "error": {"code": "TRAVEL_ERROR", "message": "旅行操作失败：%s" % short(e)}}
         _invalidate_state_cache()
         return out
-    if action == "travel_auto":
-        enable = bool(payload.get("enabled"))
-        argv = ["travel", "auto", "on" if enable else "off"]
-        t = str(payload.get("time") or "").strip()
-        if t:
-            if not re.match(r"^\d{1,2}:\d{2}$", t):
-                return {"ok": False, "error": {"code": "BAD_REQUEST", "message": "时间格式应为 HH:MM，例如 08:00"}}
-            argv += ["--time", t]
-        res = _run_cli_json(argv)
-        _invalidate_state_cache()
-        return res
     if action == "bind":
         name = str(payload.get("name") or "").strip()
         return _run_cli_json(["accounts", "bind", name])
@@ -8753,7 +8735,7 @@ def cmd_ui(args):
             "url": _ui_url(port) if running else None,
             "pid": info.get("pid") if running else None,
             "port": port,
-            "autostart": os.path.isfile(_ui_startup_script_path()),
+            "autostart": (_autostart_state().get("installed") if os.name == "nt" else False) or os.path.isfile(_ui_startup_script_path()),
         })
     if action == "start":
         if _ui_health(port):
@@ -8887,7 +8869,8 @@ def cmd_doctor(args):
         checks["autostart"] = {
             "installed": st["installed"],
             "backend": st["backend"],
-            "task": TASK_NAME,
+            "task": st.get("task") or TASK_NAME,
+            "tasks": st.get("tasks") or [],
             "daemon_running": st["daemon_running"],
         }
     if args.online:
@@ -8934,11 +8917,11 @@ def build_parser():
     p.add_argument("--all", action="store_true", help="签到全部绑定账号（含当前登录账号）")
     p.add_argument("--silent", action="store_true", help="无窗口运行模式：不打印，写入日志文件")
 
-    p = sub.add_parser("travel", help="派猫猫旅行（成长中心）：查看状态 / 手动派出 / 手动领取 / 自动派出与定时领取")
+    p = sub.add_parser("travel", help="派猫猫旅行（成长中心）：查看状态 / 手动派出 / 手动领取 / 查看内置自动状态")
     p.add_argument("travel_action", nargs="?", choices=["status", "depart", "claim", "auto"], default="status",
-                   help="status=只读状态（默认），depart=派出，claim=领取奖励，auto=自动模式（on/off/status）")
-    p.add_argument("name", nargs="?", help="账号名；auto 模式下为 on/off/status")
-    p.add_argument("--time", dest="time", help="auto 模式下的每日固定触发时间（HH:MM，默认 08:00）")
+                   help="status=只读状态（默认），depart=派出，claim=领取奖励，auto=查看内置自动状态")
+    p.add_argument("name", nargs="?", help="账号名；auto 模式下填 status")
+    p.add_argument("--time", dest="time", help="（保留参数，自动模式内置每日 08:00 触发）")
 
     p = sub.add_parser("search", help="对话全文检索（跨全部账号，关键词检索用户/助手正文；供 AI 语义筛选汇总）")
     p.add_argument("query", nargs="+", help="关键词；空白分隔=同时包含，--any=任一包含")
