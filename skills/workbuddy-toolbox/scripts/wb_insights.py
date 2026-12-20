@@ -111,7 +111,19 @@ CREATE TABLE IF NOT EXISTS events(
 CREATE INDEX IF NOT EXISTS events_day ON events(day);
 CREATE INDEX IF NOT EXISTS events_kind ON events(kind, key);
 CREATE INDEX IF NOT EXISTS events_path ON events(path);
+CREATE TABLE IF NOT EXISTS messages(
+  id INTEGER PRIMARY KEY AUTOINCREMENT, path TEXT, session_id TEXT, msg_idx INTEGER,
+  ts INTEGER, role TEXT, text TEXT
+);
+CREATE INDEX IF NOT EXISTS messages_sid ON messages(session_id);
+CREATE INDEX IF NOT EXISTS messages_path ON messages(path);
+CREATE INDEX IF NOT EXISTS messages_ts ON messages(ts);
+CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
 """
+
+# v2：新增 messages 表（对话正文，供全文检索与查看会话）；旧库首次打开时清空 files 触发一次全量重建
+SCHEMA_VERSION = "2"
+_MIGRATE_LOCK = threading.Lock()
 
 
 def open_db():
@@ -120,6 +132,15 @@ def open_db():
     con.execute("PRAGMA journal_mode=WAL")
     con.execute("PRAGMA synchronous=NORMAL")
     con.executescript(SCHEMA)
+    with _MIGRATE_LOCK:
+        row = con.execute("SELECT v FROM meta WHERE k = 'schema_version'").fetchone()
+        if not row or str(row[0]) != SCHEMA_VERSION:
+            con.execute("DELETE FROM requests")
+            con.execute("DELETE FROM events")
+            con.execute("DELETE FROM files")
+            con.execute("DELETE FROM messages")
+            con.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('schema_version', ?)", (SCHEMA_VERSION,))
+            con.commit()
     return con
 
 
@@ -151,6 +172,45 @@ def _visible_text(content):
     raw = _TAG_RE.sub(" ", raw)
     lines = [ln.strip() for ln in raw.splitlines() if ln.strip()]
     return " ".join(lines).strip()
+
+
+MSG_TEXT_LIMIT = 20000
+_MSG_WRAP_RE = re.compile(r"<" + "user_query" + r"\b[^>]*>(.*?)</" + "user_query" + r"\s*>", re.IGNORECASE | re.DOTALL)
+
+
+def _message_text(content):
+    """提取对话正文用于检索与阅读：保留换行，去掉注入块（system-reminder 等），不做泛化去标签以免误伤代码。"""
+    if isinstance(content, str):
+        raw = content
+    elif isinstance(content, list):
+        parts = []
+        for item in content:
+            if isinstance(item, dict):
+                if item.get("type") in ("image_blob_ref", "input_image", "image"):
+                    continue
+                t = item.get("text")
+                if isinstance(t, str) and t.strip():
+                    parts.append(t)
+            elif isinstance(item, str):
+                parts.append(item)
+        raw = "\n".join(parts)
+    else:
+        return ""
+    raw = raw.strip()
+    if not raw:
+        return ""
+    m = _MSG_WRAP_RE.search(raw)
+    if m:
+        raw = m.group(1)
+    raw = _INJ_RE.sub("", raw)
+    raw = raw.replace("\r\n", "\n").replace("\r", "\n")
+    lines = [ln.rstrip() for ln in raw.split("\n")]
+    while lines and not lines[0].strip():
+        lines.pop(0)
+    while lines and not lines[-1].strip():
+        lines.pop()
+    out = re.sub(r"\n{4,}", "\n\n\n", "\n".join(lines)).strip()
+    return out[:MSG_TEXT_LIMIT]
 
 
 def _split_segments(command):
@@ -244,9 +304,11 @@ def _day_of(ts):
 
 
 def parse_transcript(path, session_id, is_sub):
-    """单文件解析：返回 (file_row, request_rows, event_rows)。"""
+    """单文件解析：返回 (file_row, request_rows, event_rows, message_rows)。"""
     reqs = []
     events = []
+    messages = []
+    msg_idx = 0
     snaps = []          # (ts, {category: tokens})
     seen_req = set()
     turns = set()
@@ -267,7 +329,7 @@ def parse_transcript(path, session_id, is_sub):
     try:
         fh = open(path, "r", encoding="utf-8", errors="replace")
     except OSError:
-        return None, [], []
+        return None, [], [], []
 
     with fh:
         for line in fh:
@@ -299,6 +361,11 @@ def parse_transcript(path, session_id, is_sub):
 
             if rtype == "message":
                 role = obj.get("role")
+                if role in ("user", "assistant") and not is_sub:
+                    text = _message_text(obj.get("content"))
+                    if text and len(text) > 1:
+                        messages.append((path, session_id, msg_idx, int(ts or 0), role, text))
+                        msg_idx += 1
                 if role == "user":
                     user_msgs += 1
                     if not first_user and not is_sub:
@@ -446,7 +513,7 @@ def parse_transcript(path, session_id, is_sub):
         compactions, file_changes, ctx_tokens, ctx_window,
         first_user, title_ai, errors,
     )
-    return file_row, req_rows, event_rows
+    return file_row, req_rows, event_rows, messages
 
 
 # ---------------------------------------------------------------------------
@@ -509,6 +576,7 @@ def sync_index(force=False):
             if force:
                 con.execute("DELETE FROM requests")
                 con.execute("DELETE FROM events")
+                con.execute("DELETE FROM messages")
                 con.execute("DELETE FROM files")
                 con.commit()
                 todo, gone = _pending_work(con)
@@ -516,15 +584,17 @@ def sync_index(force=False):
             for path in gone:
                 con.execute("DELETE FROM requests WHERE path = ?", (path,))
                 con.execute("DELETE FROM events WHERE path = ?", (path,))
+                con.execute("DELETE FROM messages WHERE path = ?", (path,))
                 con.execute("DELETE FROM files WHERE path = ?", (path,))
             if gone:
                 con.commit()
             for path, sid, is_sub in todo:
                 _INDEX_STATE["current"] = os.path.basename(path)
-                file_row, req_rows, event_rows = parse_transcript(path, sid, is_sub)
+                file_row, req_rows, event_rows, msg_rows = parse_transcript(path, sid, is_sub)
                 if file_row is not None:
                     con.execute("DELETE FROM requests WHERE path = ?", (path,))
                     con.execute("DELETE FROM events WHERE path = ?", (path,))
+                    con.execute("DELETE FROM messages WHERE path = ?", (path,))
                     con.execute("DELETE FROM files WHERE path = ?", (path,))
                     con.execute(
                         "INSERT INTO files VALUES (%s)" % ",".join("?" * 18), file_row
@@ -536,6 +606,11 @@ def sync_index(force=False):
                     if event_rows:
                         con.executemany(
                             "INSERT INTO events VALUES (%s)" % ",".join("?" * 6), event_rows
+                        )
+                    if msg_rows:
+                        con.executemany(
+                            "INSERT INTO messages(path, session_id, msg_idx, ts, role, text) VALUES (?,?,?,?,?,?)",
+                            msg_rows,
                         )
                     con.commit()
                 _INDEX_STATE["done"] += 1
@@ -566,6 +641,8 @@ def ensure_index_async(force=False):
         todo, gone = [], []
     if not todo and not gone and not force:
         return False
+    # 先标记 running，避免后台线程尚未真正启动时被状态接口误判为「没在索引」
+    _INDEX_STATE["running"] = True
     th = threading.Thread(target=sync_index, kwargs={"force": force}, daemon=True)
     th.start()
     return True
@@ -1160,6 +1237,192 @@ def query(days=7, uid=None, day=None, skill=None, tool=None, cmd=None, search=No
         "accounts": sorted(accounts.values(), key=lambda a: (-a["tokens"], a["label"])),
         "index": dict(index_status(), files=indexed_files, sessions=indexed_sessions,
                       last_indexed=last_indexed),
+    }
+
+
+# ---------------------------------------------------------------------------
+# 对话全文检索 & 查看会话
+# ---------------------------------------------------------------------------
+def _escape_like(s):
+    return s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
+
+
+def _search_snippet(text, term, before=60, after=120):
+    low = text.lower()
+    i = low.find(term.lower())
+    if i < 0:
+        return ""
+    start = max(0, i - before)
+    end = min(len(text), i + len(term) + after)
+    s = re.sub(r"\s+", " ", text[start:end]).strip()
+    return ("…" if start > 0 else "") + s + ("…" if end < len(text) else "")
+
+
+def _search_range_ms(days=0, start=None, end=None, all_dates=False):
+    """把面板同款日期参数换算成消息 ts（毫秒）的上下界；返回 (lo, hi) 或 (None, None) 表示不限。"""
+    if all_dates:
+        return None, None
+    s = _parse_ymd(start) if start else None
+    e = _parse_ymd(end) if end else None
+    try:
+        d = int(days or 0)
+    except (TypeError, ValueError):
+        d = 0
+    if not s and not e and d <= 0:
+        return None, None
+    today = date.today()
+    if s and e:
+        if s > e:
+            s, e = e, s
+    elif s:
+        e = today
+    elif e:
+        s = e - timedelta(days=max(1, d or 1) - 1)
+    else:
+        e = today
+        s = today - timedelta(days=max(1, d) - 1)
+    try:
+        lo = int(datetime.combine(s, datetime.min.time()).timestamp() * 1000)
+        hi = int(datetime.combine(e + timedelta(days=1), datetime.min.time()).timestamp() * 1000)
+    except (OverflowError, OSError, ValueError):
+        return None, None
+    return lo, hi
+
+
+def search_messages(query, uid=None, days=0, start=None, end=None, all_dates=False,
+                    role=None, limit=60, per_session=3, any_term=False, sid=None,
+                    account_labels=None):
+    """跨账号检索对话正文（用户 / 助手可见文本）。
+
+    - 关键词按空白切分，默认全部命中（AND）；any_term=True 时任一命中（OR）。
+    - 结果按会话聚合，每个会话返回最近 per_session 条命中片段；按最近命中时间倒序。
+    """
+    raw_q = str(query or "").strip()
+    terms = [t for t in re.split(r"\s+", raw_q) if t][:8]
+    if not terms:
+        return {"ok": False, "error": {"code": "EMPTY_QUERY", "message": "请输入要检索的关键词"}}
+    meta = _session_meta()
+    labels = account_labels or {}
+    allowed = None
+    if uid:
+        allowed = set(s for s, m in meta.items() if m.get("uid") == uid)
+        if not allowed:
+            return {"ok": True, "query": raw_q, "terms": terms, "any": bool(any_term),
+                    "total_hits": 0, "sessions": [], "sessions_total": 0, "scanned": 0}
+    lo, hi = _search_range_ms(days=days, start=start, end=end, all_dates=all_dates)
+
+    where = []
+    args = []
+    like_parts = []
+    for t in terms:
+        like_parts.append("text LIKE ? ESCAPE '\\'")
+        args.append("%" + _escape_like(t) + "%")
+    where.append("(" + (" OR " if any_term else " AND ").join(like_parts) + ")")
+    if role in ("user", "assistant"):
+        where.append("role = ?")
+        args.append(role)
+    if sid:
+        where.append("session_id = ?")
+        args.append(str(sid))
+    if allowed is not None:
+        if len(allowed) > 900:
+            allowed = set(list(allowed)[:900])
+        where.append("session_id IN (%s)" % ",".join("?" * len(allowed)))
+        args.extend(sorted(allowed))
+    if lo is not None:
+        where.append("ts >= ? AND ts < ?")
+        args.extend([lo, hi])
+    wsql = " AND ".join(where)
+
+    con = open_db()
+    try:
+        total_hits = con.execute("SELECT COUNT(*) FROM messages WHERE " + wsql, args).fetchone()[0]
+        rows = con.execute(
+            "SELECT session_id, msg_idx, ts, role, text FROM messages WHERE " + wsql +
+            " ORDER BY ts DESC, id DESC LIMIT 4000",
+            args,
+        ).fetchall()
+        scanned = con.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
+    finally:
+        con.close()
+
+    groups = {}
+    order = []
+    for msid, midx, ts, mrole, text in rows:
+        g = groups.get(msid)
+        if g is None:
+            g = groups[msid] = {"hits": 0, "matches": []}
+            order.append(msid)
+        g["hits"] += 1
+        if len(g["matches"]) < max(1, int(per_session or 3)):
+            term = next((t for t in terms if t.lower() in (text or "").lower()), terms[0])
+            g["matches"].append({
+                "idx": midx, "ts": ts, "role": mrole,
+                "snippet": _search_snippet(text or "", term) or (text or "")[:180],
+            })
+
+    sessions = []
+    for msid in order:
+        g = groups[msid]
+        m = meta.get(msid) or {}
+        cwd = m.get("cwd") or ""
+        sessions.append({
+            "id": msid,
+            "title": m.get("title") or "(无标题)",
+            "workspace": os.path.basename(cwd.replace("\\", "/")) if cwd else "",
+            "cwd": cwd,
+            "uid": m.get("uid", ""),
+            "account": labels.get(m.get("uid", ""), ""),
+            "hits": g["hits"],
+            "last_ts": g["matches"][0]["ts"] if g["matches"] else 0,
+            "matches": g["matches"],
+        })
+        if len(sessions) >= max(1, min(int(limit or 60), 300)):
+            break
+    return {
+        "ok": True, "query": raw_q, "terms": terms, "any": bool(any_term),
+        "role": role if role in ("user", "assistant") else "",
+        "range": {"start_ms": lo, "end_ms": hi},
+        "total_hits": int(total_hits), "sessions": sessions,
+        "sessions_total": len(order), "scanned": int(scanned),
+        "truncated": len(rows) >= 4000,
+        "index": dict(index_status()),
+    }
+
+
+def session_messages(sid, limit=6000, account_labels=None):
+    """读取某个会话的全部用户 / 助手消息（供「查看会话」弹窗）。"""
+    sid = str(sid or "").strip()
+    if not sid:
+        return {"ok": False, "error": {"code": "NO_SID", "message": "缺少会话 id"}}
+    con = open_db()
+    try:
+        rows = con.execute(
+            "SELECT msg_idx, ts, role, text FROM messages WHERE session_id = ? "
+            "ORDER BY msg_idx ASC, id ASC LIMIT ?",
+            (sid, max(1, min(int(limit or 6000), 20000))),
+        ).fetchall()
+        total = con.execute("SELECT COUNT(*) FROM messages WHERE session_id = ?", (sid,)).fetchone()[0]
+    finally:
+        con.close()
+    meta = _session_meta().get(sid) or {}
+    labels = account_labels or {}
+    cwd = meta.get("cwd") or ""
+    msgs = [{"idx": r[0], "ts": r[1], "role": r[2], "text": r[3]} for r in rows]
+    return {
+        "ok": True,
+        "id": sid,
+        "title": meta.get("title") or "(无标题)",
+        "workspace": os.path.basename(cwd.replace("\\", "/")) if cwd else "",
+        "cwd": cwd,
+        "space": meta.get("space") or "",
+        "uid": meta.get("uid", ""),
+        "account": labels.get(meta.get("uid", ""), ""),
+        "model": meta.get("model") or "",
+        "total": int(total),
+        "truncated": int(total) > len(msgs),
+        "messages": msgs,
+        "index": dict(index_status()),
     }
 
 

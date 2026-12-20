@@ -142,6 +142,13 @@
                 <span id="checkinBtnText">一键全部签到</span>
               </button>
             </div>
+            <div class="travel-auto" id="travelAutoBox" hidden>
+              <div class="ta-row">
+                <label class="check-label"><input type="checkbox" id="travelAutoChk" class="chk"><span>自动派出 + 定时领取</span></label>
+                <label class="ta-time">每日 <input type="time" id="travelAutoTime" value="08:00" aria-label="每日固定触发时间"></label>
+              </div>
+              <div class="ta-status" id="travelAutoStatus"></div>
+            </div>
             <div class="checkin-list" id="checkinList"></div>
             <div class="checkin-foot" id="checkinFoot"></div>
           </article>
@@ -379,6 +386,20 @@
               <label class="check-label"><input type="checkbox" id="insGroup" class="chk"><span>按工作区分组</span></label>
             </div>
           </div>
+          <div class="msg-search">
+            <div class="msg-search-head">
+              <span class="msg-search-title">对话检索</span>
+              <span class="msg-search-hint">在全部账号的对话正文里找关键词；想按语义筛选可「复制给 AI 检索」</span>
+            </div>
+            <div class="msg-search-row">
+              <input class="input slim" id="insMsgSearch" placeholder="关键词（多个词用空格，表示同时包含）" maxlength="120" aria-label="对话检索">
+              <label class="check-label"><input type="checkbox" id="insMsgAny" class="chk"><span>任一匹配</span></label>
+              <button type="button" class="btn small primary" id="insMsgGo">检索</button>
+              <button type="button" class="btn small ghost" id="insMsgCopy" title="复制一段给 AI 的检索指令（由 AI 调 CLI 语义筛选并汇总）">复制给 AI 检索</button>
+              <button type="button" class="btn small ghost" id="insMsgClear" hidden>清空</button>
+            </div>
+            <div class="msg-results" id="insMsgResults" hidden></div>
+          </div>
           <div class="ins-chips in-card" id="insChips" hidden></div>
           <div class="ins-cards" id="insCards"></div>
           <div class="empty" id="insEmpty" hidden>所选范围内没有匹配的会话。</div>
@@ -484,6 +505,34 @@
     <div class="modal-actions">
       <button class="btn ghost" id="previewClose">关闭</button>
       <button class="btn primary" id="previewGo">按此执行迁移</button>
+    </div>
+  </div>
+</div>
+<div class="modal-mask sess-mask" id="sessMask" role="dialog" aria-modal="true" aria-labelledby="sessTitle">
+  <div class="modal sess-modal">
+    <div class="sess-head">
+      <div class="sess-head-main">
+        <h3 id="sessTitle">查看会话</h3>
+        <div class="sess-sub" id="sessSub"></div>
+      </div>
+      <div class="sess-head-tools">
+        <button type="button" class="icon-btn" id="sessSearchBtn" title="查找关键词" aria-label="查找关键词">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><circle cx="11" cy="11" r="7"/><path d="M20 20l-3.5-3.5"/></svg>
+        </button>
+        <button type="button" class="icon-btn" id="sessCloseBtn" title="关闭" aria-label="关闭">
+          <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
+        </button>
+      </div>
+    </div>
+    <div class="sess-find" id="sessFind" hidden>
+      <input class="input slim" id="sessFindInput" placeholder="在当前会话里查找…" maxlength="80" aria-label="在会话中查找">
+      <span class="sess-find-count" id="sessFindCount">0 / 0</span>
+      <button type="button" class="btn small ghost" id="sessFindPrev" title="上一个">↑</button>
+      <button type="button" class="btn small ghost" id="sessFindNext" title="下一个">↓</button>
+    </div>
+    <div class="sess-body">
+      <aside class="sess-toc" id="sessToc" aria-label="会话目录"></aside>
+      <div class="sess-msgs" id="sessMsgs"></div>
     </div>
   </div>
 </div>

@@ -38,7 +38,7 @@ from datetime import datetime
 from string import Template
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "1.3.1"
+VERSION = "1.3.2"
 
 _HELPER_LOCK = threading.Lock()
 _STATE_LOCK = threading.Lock()
@@ -1581,6 +1581,7 @@ def travel_status(ctx):
         "record_id": data.get("record_id") or 0,
         "server_now": data.get("server_now") or 0,
         "reward_credit": data.get("reward_credit"),
+        "duration_hours": data.get("duration_hours") or 0,
     }
 
 
@@ -1620,6 +1621,8 @@ def _travel_view_from_status(st):
         "location_name": st.get("location_name") or "",
         "depart_at": st.get("depart_at") or 0,
         "arrive_at": st.get("arrive_at") or 0,
+        "server_now": st.get("server_now") or 0,
+        "duration_hours": st.get("duration_hours") or 0,
         "record_id": st.get("record_id") or 0,
         "reward_credit": st.get("reward_credit"),
         "daily_limit_reached": bool(st.get("daily_limit_reached")),
@@ -1767,6 +1770,8 @@ def collect_travel():
 def cmd_travel(args):
     action = getattr(args, "travel_action", None) or "status"
     name = getattr(args, "name", None)
+    if action == "auto":
+        return cmd_travel_auto(args)
     if action == "status":
         if name:
             ctx = resolve_account(name)
@@ -1788,6 +1793,452 @@ def cmd_travel(args):
     out["command"] = "travel"
     out["action"] = action
     return emit(out, 0 if out.get("ok") else 1)
+
+
+# ---------------------------------------------------------------------------
+# 派猫猫旅行·自动化（可选）：登录后 + 每日固定时刻各触发一次「签到 + 派猫猫」；
+# 派出后按 arrive_at + 10 分钟（缺 arrive_at 时按 4 小时 10 分）设一次性领取点，领完即止。
+# 守护进程每 20 秒只做本地时间比较，到点才发请求，不轮询接口。
+# ---------------------------------------------------------------------------
+TRAVEL_CLAIM_BUFFER_SEC = 600
+TRAVEL_CLAIM_RETRY_SEC = 300
+TRAVEL_CLAIM_MAX_RETRIES = 8
+TRAVEL_DAILY_RETRY_MIN = 15
+TRAVEL_DAILY_RETRY_MAX = 3
+
+
+def travel_auto_path():
+    return os.path.join(data_dir(), "travel-auto.json")
+
+
+def load_travel_auto_state():
+    raw = read_json(travel_auto_path(), None)
+    st = raw if isinstance(raw, dict) else {}
+    if not isinstance(st.get("accounts"), dict):
+        st["accounts"] = {}
+    if not isinstance(st.get("daily"), dict):
+        st["daily"] = {}
+    return st
+
+
+def save_travel_auto_state(st):
+    write_json_atomic(travel_auto_path(), st)
+
+
+def _fmt_claim_time(epoch):
+    try:
+        return datetime.fromtimestamp(float(epoch)).strftime("%m-%d %H:%M")
+    except (TypeError, ValueError, OSError, OverflowError):
+        return "—"
+
+
+def _travel_claim_after(arrive_at=0, server_now=0, depart_at=0, duration_hours=0, now=None):
+    """一次性领取时间点（本地 epoch 秒）：arrive_at + 10 分钟；缺 arrive_at 时按 depart_at + 4 小时 10 分。"""
+    now = time.time() if now is None else float(now)
+
+    def _num(v):
+        try:
+            return float(v or 0)
+        except (TypeError, ValueError):
+            return 0.0
+
+    arr, sno = _num(arrive_at), _num(server_now)
+    if arr > 0:
+        delta = (arr - sno) if sno > 0 else max(0.0, arr - now)
+        return now + max(60.0, delta) + TRAVEL_CLAIM_BUFFER_SEC
+    dep, dur = _num(depart_at), _num(duration_hours)
+    if not dur or dur <= 0 or dur > 4:
+        dur = 4.0
+    if dep > 0:
+        delta = (dep - sno) if sno > 0 else max(0.0, dep - now)
+        return now + max(60.0, delta + dur * 3600.0) + TRAVEL_CLAIM_BUFFER_SEC
+    return now + dur * 3600.0 + TRAVEL_CLAIM_BUFFER_SEC
+
+
+def _travel_targets():
+    reg = load_registry()
+    cur_uid = current_uid()
+    targets = []
+    seen = set()
+    for entry in reg.get("accounts", []):
+        uid = entry.get("uid")
+        if not uid or uid in seen:
+            continue
+        seen.add(uid)
+        targets.append({"name": entry.get("name"), "uid": uid, "nickname": entry.get("nickname"), "bound": True})
+    if cur_uid and cur_uid not in seen:
+        targets.append({"name": None, "uid": cur_uid, "nickname": None, "bound": False})
+    return targets
+
+
+def _resolve_uid_account(uid, name=None):
+    if name:
+        try:
+            ctx = resolve_account(name)
+            if ctx.get("uid") == uid:
+                return ctx
+        except ToolError:
+            pass
+    for entry in load_registry().get("accounts", []):
+        if entry.get("uid") == uid and entry.get("name"):
+            try:
+                ctx = resolve_account(entry["name"])
+                if ctx.get("uid") == uid:
+                    return ctx
+            except ToolError:
+                pass
+    if current_uid() == uid:
+        ctx = resolve_account(None)
+        if ctx.get("uid") == uid:
+            return ctx
+    raise ToolError("ACCOUNT_NOT_FOUND", "找不到对应账号的登录态（uid=%s）" % str(uid)[:8])
+
+
+def _travel_auto_claim_pending(st, now):
+    changed = False
+    for uid, rec in list(st["accounts"].items()):
+        if not isinstance(rec, dict):
+            continue
+        p = rec.get("pending")
+        if not isinstance(p, dict):
+            continue
+        try:
+            due = float(p.get("claim_after") or 0)
+        except (TypeError, ValueError):
+            due = 0.0
+        if now < due:
+            continue
+        label = p.get("name") or rec.get("name") or str(uid)[:8]
+        try:
+            ctx = _resolve_uid_account(uid, p.get("target") or rec.get("target"))
+        except ToolError as e:
+            rec["last_msg"] = "等待领取：%s" % e.message
+            rec["last_at"] = now
+            p["claim_after"] = now + TRAVEL_CLAIM_RETRY_SEC * 3
+            changed = True
+            continue
+        try:
+            out = travel_claim(ctx)
+        except Exception as e:  # noqa: BLE001
+            rec["last_msg"] = "领取失败，稍后重试：%s" % short(e, 120)
+            rec["last_at"] = now
+            p["claim_after"] = now + TRAVEL_CLAIM_RETRY_SEC * 3
+            changed = True
+            continue
+        res = out.get("result")
+        report = out.get("report") or ""
+        if res == "TRAVEL_CLAIMED":
+            rec.pop("pending", None)
+            rec["last_msg"] = report or "已领取"
+            rec["last_at"] = now
+            st["last_claim"] = {"at": now, "name": label, "report": rec["last_msg"]}
+            _daemon_log("travel auto claim ok [%s]: %s" % (label, rec["last_msg"]))
+        elif res == "TRAVEL_NOT_ARRIVED":
+            p["claim_after"] = now + TRAVEL_CLAIM_RETRY_SEC
+            rec["last_msg"] = "预计到达时间已到但服务端还未到达，5 分钟后再试"
+            rec["last_at"] = now
+        elif res == "TRAVEL_SKIPPED":
+            rec.pop("pending", None)
+            rec["last_msg"] = report or "该账号不支持派猫猫旅行"
+            rec["last_at"] = now
+        else:
+            p["retries"] = int(p.get("retries") or 0) + 1
+            if p["retries"] >= TRAVEL_CLAIM_MAX_RETRIES:
+                rec.pop("pending", None)
+                rec["last_msg"] = "多次领取失败，已放弃：%s" % (report or out.get("error") or "")
+            else:
+                p["claim_after"] = now + TRAVEL_CLAIM_RETRY_SEC * 3
+                rec["last_msg"] = "领取失败，稍后重试：%s" % (report or "未知原因")
+            rec["last_at"] = now
+            _daemon_log("travel auto claim fail [%s] %s: %s" % (label, res, rec["last_msg"]))
+        changed = True
+    return changed
+
+
+def _travel_auto_account(st, t, now, today):
+    uid = t["uid"]
+    label = t.get("name") or t.get("nickname") or "当前登录"
+    rec = st["accounts"].setdefault(uid, {})
+    rec["name"] = label
+    rec["target"] = t.get("name") or ""
+    if isinstance(rec.get("pending"), dict):
+        return "待领取"
+    if rec.get("departed_day") == today:
+        return rec.get("last_msg") or "今日已处理"
+    try:
+        ctx = resolve_account(t.get("name"))
+    except ToolError as e:
+        rec["last_msg"] = "账号不可用：%s" % e.message
+        rec["last_at"] = now
+        return rec["last_msg"]
+    if not _travel_supported(ctx):
+        rec["departed_day"] = today
+        rec["last_msg"] = "非国内版，跳过"
+        rec["last_at"] = now
+        return rec["last_msg"]
+    try:
+        stt = travel_status(ctx)
+    except Exception as e:  # noqa: BLE001
+        rec["last_msg"] = "读取状态失败：%s" % short(e, 120)
+        rec["last_at"] = now
+        return rec["last_msg"]
+    if not stt.get("ok"):
+        rec["last_msg"] = "读取状态失败：%s" % (stt.get("error") or "未知错误")
+        rec["last_at"] = now
+        return rec["last_msg"]
+
+    def _set_pending(stt_data):
+        ca = _travel_claim_after(
+            stt_data.get("arrive_at"), stt_data.get("server_now"),
+            stt_data.get("depart_at"), stt_data.get("duration_hours"), now,
+        )
+        rec["pending"] = {
+            "claim_after": ca, "arrive_at": stt_data.get("arrive_at") or 0,
+            "name": label, "target": rec.get("target") or "", "set_at": now,
+        }
+        return ca
+
+    state = stt.get("state")
+    if state == "traveling":
+        ca = _set_pending(stt)
+        rec["departed_day"] = today
+        rec["last_msg"] = "旅行中，将在 %s 自动领取" % _fmt_claim_time(ca)
+        rec["last_at"] = now
+        _daemon_log("travel auto pending [%s]: claim after %s" % (label, _fmt_claim_time(ca)))
+        return rec["last_msg"]
+    if state == "arrived":
+        try:
+            out = travel_claim(ctx)
+        except Exception as e:  # noqa: BLE001
+            out = {"result": "TRAVEL_ERROR", "report": short(e, 120)}
+        if out.get("result") == "TRAVEL_CLAIMED":
+            rec["departed_day"] = today
+            rec["last_msg"] = out.get("report") or "已领取"
+            st["last_claim"] = {"at": now, "name": label, "report": rec["last_msg"]}
+            _daemon_log("travel auto claim ok [%s]: %s" % (label, rec["last_msg"]))
+        else:
+            rec["last_msg"] = "领取未成功，稍后重试：%s" % (out.get("report") or out.get("result") or "")
+        rec["last_at"] = now
+        return rec["last_msg"]
+    if stt.get("daily_limit_reached"):
+        rec["departed_day"] = today
+        rec["last_msg"] = "今日已派过"
+        rec["last_at"] = now
+        return rec["last_msg"]
+
+    try:
+        out = travel_depart(ctx)
+    except Exception as e:  # noqa: BLE001
+        rec["last_msg"] = "派出失败：%s" % short(e, 120)
+        rec["last_at"] = now
+        return rec["last_msg"]
+    res = out.get("result")
+    view = out.get("travel") or {}
+    if res == "TRAVEL_ARRIVED":
+        try:
+            out2 = travel_claim(ctx)
+        except Exception as e:  # noqa: BLE001
+            out2 = {"result": "TRAVEL_ERROR", "report": short(e, 120)}
+        rec["departed_day"] = today
+        if out2.get("result") == "TRAVEL_CLAIMED":
+            rec["last_msg"] = out2.get("report") or "已领取"
+            st["last_claim"] = {"at": now, "name": label, "report": rec["last_msg"]}
+        else:
+            ca = _set_pending(view)
+            rec["last_msg"] = "到达后领取未成功，将在 %s 重试" % _fmt_claim_time(ca)
+        rec["last_at"] = now
+        return rec["last_msg"]
+    if res in ("TRAVEL_DEPARTED", "TRAVEL_TRAVELING", "TRAVEL_ALREADY"):
+        rec["departed_day"] = today
+        if view.get("state") == "traveling" or res == "TRAVEL_ALREADY":
+            ca = _set_pending(view)
+            rec["last_msg"] = "已派出（%s），将在 %s 自动领取" % (view.get("location_name") or "旅行中", _fmt_claim_time(ca))
+            _daemon_log("travel auto depart [%s]: %s" % (label, rec["last_msg"]))
+        else:
+            rec["last_msg"] = out.get("report") or "已派出"
+        rec["last_at"] = now
+        return rec["last_msg"]
+    if res in ("TRAVEL_DAILY_LIMIT", "TRAVEL_SKIPPED"):
+        rec["departed_day"] = today
+    rec["last_msg"] = out.get("report") or res or "未派出"
+    rec["last_at"] = now
+    return rec["last_msg"]
+
+
+def _travel_auto_daily_run(st, trigger, today, now, only_uids=None):
+    daily = st["daily"]
+    checkin_note = ""
+    if trigger in ("startup", "scheduled", "manual"):
+        rc = 1
+        try:
+            rc = main(["checkin", "--all", "--silent"])
+        except Exception as e:  # noqa: BLE001
+            _daemon_log("travel auto checkin error: %s: %s" % (type(e).__name__, e))
+        checkin_note = "签到" + ("完成" if rc == 0 else "异常(rc=%s)" % rc)
+        _daemon_log("travel auto %s checkin rc=%s" % (trigger, rc))
+    summary = []
+    failed = []
+    for t in _travel_targets():
+        if only_uids is not None and t["uid"] not in only_uids:
+            continue
+        label = t.get("name") or t.get("nickname") or "当前登录"
+        try:
+            msg = _travel_auto_account(st, t, now, today)
+        except Exception as e:  # noqa: BLE001
+            msg = "异常：%s" % short(e, 120)
+            _daemon_log("travel auto account error: %s: %s" % (type(e).__name__, e))
+        summary.append("%s：%s" % (label, msg))
+        rec = st["accounts"].get(t["uid"]) or {}
+        if rec.get("departed_day") != today and not isinstance(rec.get("pending"), dict):
+            failed.append(t["uid"])
+    daily["run_day"] = today
+    daily["last_trigger"] = trigger
+    daily["last_at"] = now
+    daily["checkin"] = checkin_note
+    daily["summary"] = "；".join(summary) if summary else checkin_note
+    if daily.get("run_today") == today:
+        daily.pop("run_today", None)
+    if failed:
+        cnt = int(daily.get("retry_count") or 0) + (1 if trigger == "retry" else 0)
+        if cnt < TRAVEL_DAILY_RETRY_MAX:
+            daily["retry_uids"] = failed
+            daily["retry_count"] = cnt
+            daily["next_retry"] = now + TRAVEL_DAILY_RETRY_MIN * 60
+        else:
+            daily.pop("retry_uids", None)
+            daily.pop("next_retry", None)
+            daily["retry_count"] = cnt
+    else:
+        daily.pop("retry_uids", None)
+        daily.pop("next_retry", None)
+        daily["retry_count"] = 0
+    _daemon_log("travel auto daily run (%s): %s" % (trigger, daily.get("summary") or ""))
+
+
+def _travel_auto_tick(cfg=None, now=None, startup=False, save=True):
+    now = time.time() if now is None else float(now)
+    if cfg is None:
+        cfg = load_config()
+    today = datetime.fromtimestamp(now).strftime("%Y-%m-%d")
+    st = load_travel_auto_state()
+    changed = _travel_auto_claim_pending(st, now)
+    if cfg.get("travel_auto"):
+        daily = st["daily"]
+        hhmm = norm_hhmm(cfg.get("travel_time"), "08:00")
+        h, mi = [int(x) for x in hhmm.split(":")]
+        sched_ts = datetime.fromtimestamp(now).replace(hour=h, minute=mi, second=0, microsecond=0).timestamp()
+        trigger = ""
+        only = None
+        force_today = daily.get("run_today") == today
+        if daily.get("run_day") != today and (startup or force_today or now >= sched_ts):
+            trigger = "startup" if startup else ("manual" if force_today and now < sched_ts else "scheduled")
+        elif daily.get("run_day") == today and daily.get("retry_uids") and now >= float(daily.get("next_retry") or 0):
+            trigger = "retry"
+            only = set(str(u) for u in daily.get("retry_uids") or [])
+        if trigger:
+            _travel_auto_daily_run(st, trigger, today, now, only)
+            changed = True
+    if changed and save:
+        save_travel_auto_state(st)
+    return st
+
+
+def travel_auto_public():
+    cfg = load_config()
+    st = load_travel_auto_state()
+    now = time.time()
+    pending = []
+    for uid, rec in st["accounts"].items():
+        if not isinstance(rec, dict):
+            continue
+        p = rec.get("pending")
+        if isinstance(p, dict):
+            pending.append({
+                "uid": uid, "name": p.get("name") or rec.get("name") or str(uid)[:8],
+                "claim_after": p.get("claim_after") or 0,
+                "claim_time": _fmt_claim_time(p.get("claim_after") or 0),
+                "arrive_at": p.get("arrive_at") or 0,
+            })
+    pending.sort(key=lambda x: x.get("claim_after") or 0)
+    daily = st.get("daily") or {}
+    return {
+        "enabled": bool(cfg.get("travel_auto")),
+        "time": norm_hhmm(cfg.get("travel_time"), "08:00"),
+        "pending": pending,
+        "run_day": daily.get("run_day") or "",
+        "last_trigger": daily.get("last_trigger") or "",
+        "last_at": daily.get("last_at") or 0,
+        "last_summary": daily.get("summary") or "",
+        "last_claim": st.get("last_claim") or None,
+        "checked_at": now,
+    }
+
+
+def cmd_travel_auto(args):
+    flag = str(getattr(args, "name", None) or "").strip().lower()
+    if flag not in ("on", "off", "status", ""):
+        raise ToolError("BAD_REQUEST", "用法：travel auto on|off|status [--time HH:MM]")
+    cfg = load_config()
+    if flag in ("on", "off"):
+        cfg["travel_auto"] = flag == "on"
+        t = getattr(args, "time", None)
+        if t:
+            m = re.match(r"^\s*(\d{1,2}):(\d{2})\s*$", str(t))
+            if not m or int(m.group(1)) > 23 or int(m.group(2)) > 59:
+                raise ToolError("BAD_REQUEST", "时间格式应为 HH:MM（00:00–23:59），例如 08:00")
+            cfg["travel_time"] = "%02d:%02d" % (int(m.group(1)), int(m.group(2)))
+        save_config(cfg)
+        if flag == "on":
+            try:
+                st = load_travel_auto_state()
+                st["daily"]["run_today"] = datetime.now().strftime("%Y-%m-%d")
+                save_travel_auto_state(st)
+            except Exception:  # noqa: BLE001
+                pass
+    pub = travel_auto_public()
+    pub.update({
+        "ok": True, "command": "travel", "action": "auto",
+        "report": ("已开启自动派猫猫旅行（每日 %s 触发；守护进程会在 20 秒内检查）" % pub["time"])
+        if pub["enabled"] else "已关闭自动派猫猫旅行",
+    })
+    return emit(pub, 0)
+
+
+def cmd_search(args):
+    mod = _insights()
+    if not getattr(args, "no_index", False):
+        try:
+            mod.sync_index()
+        except Exception:  # noqa: BLE001
+            pass
+    q = " ".join(getattr(args, "query", None) or []).strip()
+    if not q:
+        raise ToolError("BAD_REQUEST", "请输入检索关键词")
+    uid = (getattr(args, "uid", None) or "").strip() or None
+    acct = (getattr(args, "account", None) or "").strip()
+    if acct and not uid:
+        entry = next((e for e in load_registry().get("accounts", []) if e.get("name") == acct), None)
+        if not entry or not entry.get("uid"):
+            raise ToolError("ACCOUNT_NOT_FOUND", "未找到账号「%s」" % acct)
+        uid = entry.get("uid")
+    try:
+        labels = {a["uid"]: a["label"] for a in _discover_local_accounts() if a.get("uid")}
+    except Exception:  # noqa: BLE001
+        labels = {}
+    days = getattr(args, "days", 0) or 0
+    start = getattr(args, "start", None) or None
+    end = getattr(args, "end", None) or None
+    res = mod.search_messages(
+        q, uid=uid, days=days, start=start, end=end,
+        all_dates=not (days or start or end),
+        role=getattr(args, "role", None), limit=getattr(args, "limit", 40) or 40,
+        per_session=getattr(args, "per_session", 3) or 3,
+        any_term=bool(getattr(args, "any_term", False)), sid=getattr(args, "sid", None),
+        account_labels=labels,
+    )
+    res["command"] = "search"
+    res["index"] = mod.index_status()
+    return emit(res, 0 if res.get("ok") else 1)
 
 
 # ---------------------------------------------------------------------------
@@ -5708,23 +6159,40 @@ def cmd_sessions_rollback(args):
 # ---------------------------------------------------------------------------
 # 积分池与接力（临期优先排序；余额不足时交接对话与上下文到下一个账号）
 # ---------------------------------------------------------------------------
-DEFAULT_CONFIG = {"relay_auto": False, "relay_threshold": 30.0, "relay_every_min": 5.0}
+DEFAULT_CONFIG = {
+    "relay_auto": False, "relay_threshold": 30.0, "relay_every_min": 5.0,
+    "travel_auto": False, "travel_time": "08:00",
+}
 
 
 def config_path():
     return os.path.join(data_dir(), "config.json")
 
 
+def norm_hhmm(value, default="08:00"):
+    """规范化 HH:MM；非法值回退为 default。"""
+    m = re.match(r"^\s*(\d{1,2}):(\d{2})\s*$", str(value or ""))
+    if not m:
+        return default
+    h, mi = int(m.group(1)), int(m.group(2))
+    if not (0 <= h <= 23 and 0 <= mi <= 59):
+        return default
+    return "%02d:%02d" % (h, mi)
+
+
 def load_config():
     cfg = dict(DEFAULT_CONFIG)
     raw = read_json(config_path(), None)
     if isinstance(raw, dict):
-        if isinstance(raw.get("relay_auto"), bool):
-            cfg["relay_auto"] = raw["relay_auto"]
+        for k in ("relay_auto", "travel_auto"):
+            if isinstance(raw.get(k), bool):
+                cfg[k] = raw[k]
         for k in ("relay_threshold", "relay_every_min"):
             v = raw.get(k)
             if isinstance(v, (int, float)) and not isinstance(v, bool):
                 cfg[k] = float(v)
+        if raw.get("travel_time"):
+            cfg["travel_time"] = norm_hhmm(raw.get("travel_time"), DEFAULT_CONFIG["travel_time"])
     return cfg
 
 
@@ -6803,6 +7271,7 @@ def cmd_daemon(args):
     fail_count = 0
     next_try = 0.0
     next_auto_check = 0.0
+    travel_login_tick = True
     while True:
         try:
             today = datetime.now().strftime("%Y-%m-%d")
@@ -6833,6 +7302,13 @@ def cmd_daemon(args):
                     _daemon_log("auto relay skipped: %s" % e.message)
                 except Exception as e:  # noqa: BLE001
                     _daemon_log("auto relay error: %s: %s" % (type(e).__name__, e))
+            try:
+                _travel_auto_tick(cfg, now=time.time(), startup=travel_login_tick)
+            except ToolError as e:
+                _daemon_log("travel auto skipped: %s" % e.message)
+            except Exception as e:  # noqa: BLE001
+                _daemon_log("travel auto error: %s: %s" % (type(e).__name__, e))
+            travel_login_tick = False
         except Exception as e:  # noqa: BLE001
             _daemon_log("daemon loop error: %s: %s" % (type(e).__name__, e))
         time.sleep(20)
@@ -7533,6 +8009,10 @@ def _build_ui_state(days=7):
         data["local_accounts"] = []
         data["errors"].append("扫描本机账号失败：%s" % short(e))
     data["config"] = load_config()
+    try:
+        data["travel_auto"] = travel_auto_public()
+    except Exception:  # noqa: BLE001
+        data["travel_auto"] = None
     data["version"] = VERSION
     data["days"] = data.get("days") or days
     try:
@@ -7614,6 +8094,17 @@ def ui_action(payload):
             return {"ok": False, "error": {"code": "TRAVEL_ERROR", "message": "旅行操作失败：%s" % short(e)}}
         _invalidate_state_cache()
         return out
+    if action == "travel_auto":
+        enable = bool(payload.get("enabled"))
+        argv = ["travel", "auto", "on" if enable else "off"]
+        t = str(payload.get("time") or "").strip()
+        if t:
+            if not re.match(r"^\d{1,2}:\d{2}$", t):
+                return {"ok": False, "error": {"code": "BAD_REQUEST", "message": "时间格式应为 HH:MM，例如 08:00"}}
+            argv += ["--time", t]
+        res = _run_cli_json(argv)
+        _invalidate_state_cache()
+        return res
     if action == "bind":
         name = str(payload.get("name") or "").strip()
         return _run_cli_json(["accounts", "bind", name])
@@ -7986,6 +8477,64 @@ def _ui_handler_class():
                 except Exception as e:  # noqa: BLE001
                     _ui_log("insights calendar error: %s: %s" % (type(e).__name__, e))
                     return self._json(200, {"ok": False, "error": {"code": "INSIGHTS_ERROR", "message": "读取月历数据失败：%s" % short(e)}})
+            if path == "/api/insights/search":
+                if not self._token_ok():
+                    return self._json(401, {"ok": False, "error": {"code": "UNAUTHORIZED", "message": "缺少或无效的访问令牌"}})
+                qs = parse_qs(parsed.query)
+
+                def _mq(name, default=""):
+                    return str((qs.get(name) or [default])[0]).strip()
+
+                try:
+                    mod = _insights()
+                    mod.ensure_index_async()
+                    try:
+                        labels = {a["uid"]: a["label"] for a in _discover_local_accounts() if a.get("uid")}
+                    except Exception:  # noqa: BLE001
+                        labels = {}
+                    try:
+                        days = int(_mq("days", "0") or 0)
+                    except ValueError:
+                        days = 0
+                    try:
+                        limit = int(_mq("limit", "60") or 60)
+                    except ValueError:
+                        limit = 60
+                    try:
+                        per_session = int(_mq("per_session", "3") or 3)
+                    except ValueError:
+                        per_session = 3
+                    data = mod.search_messages(
+                        _mq("q"), uid=_mq("uid") or None, days=days,
+                        start=_mq("start") or None, end=_mq("end") or None,
+                        all_dates=_mq("all").lower() in ("1", "true", "yes", "on"),
+                        role=_mq("role") or None, limit=limit, per_session=per_session,
+                        any_term=_mq("any").lower() in ("1", "true", "yes", "on"),
+                        sid=_mq("sid") or None, account_labels=labels,
+                    )
+                    return self._json(200, data)
+                except Exception as e:  # noqa: BLE001
+                    _ui_log("insights search error: %s: %s" % (type(e).__name__, e))
+                    return self._json(200, {"ok": False, "error": {"code": "SEARCH_ERROR", "message": "检索对话失败：%s" % short(e)}})
+            if path == "/api/insights/session":
+                if not self._token_ok():
+                    return self._json(401, {"ok": False, "error": {"code": "UNAUTHORIZED", "message": "缺少或无效的访问令牌"}})
+                qs = parse_qs(parsed.query)
+                sid = str((qs.get("id") or [""])[0]).strip()
+                if not sid:
+                    return self._json(400, {"ok": False, "error": {"code": "NO_SID", "message": "缺少会话 id"}})
+                try:
+                    mod = _insights()
+                    mod.ensure_index_async()
+                    try:
+                        labels = {a["uid"]: a["label"] for a in _discover_local_accounts() if a.get("uid")}
+                    except Exception:  # noqa: BLE001
+                        labels = {}
+                    data = mod.session_messages(sid, account_labels=labels)
+                    return self._json(200, data)
+                except Exception as e:  # noqa: BLE001
+                    _ui_log("insights session error: %s: %s" % (type(e).__name__, e))
+                    return self._json(200, {"ok": False, "error": {"code": "SESSION_READ_ERROR", "message": "读取会话消息失败：%s" % short(e)}})
             if path == "/api/travel":
                 if not self._token_ok():
                     return self._json(401, {"ok": False, "error": {"code": "UNAUTHORIZED", "message": "缺少或无效的访问令牌"}})
@@ -8385,10 +8934,25 @@ def build_parser():
     p.add_argument("--all", action="store_true", help="签到全部绑定账号（含当前登录账号）")
     p.add_argument("--silent", action="store_true", help="无窗口运行模式：不打印，写入日志文件")
 
-    p = sub.add_parser("travel", help="派猫猫旅行（成长中心）：查看状态 / 手动派出 / 手动领取奖励")
-    p.add_argument("travel_action", nargs="?", choices=["status", "depart", "claim"], default="status",
-                   help="status=只读状态（默认），depart=派出，claim=领取奖励")
-    p.add_argument("name", nargs="?", help="账号名；缺省为客户端当前登录账号")
+    p = sub.add_parser("travel", help="派猫猫旅行（成长中心）：查看状态 / 手动派出 / 手动领取 / 自动派出与定时领取")
+    p.add_argument("travel_action", nargs="?", choices=["status", "depart", "claim", "auto"], default="status",
+                   help="status=只读状态（默认），depart=派出，claim=领取奖励，auto=自动模式（on/off/status）")
+    p.add_argument("name", nargs="?", help="账号名；auto 模式下为 on/off/status")
+    p.add_argument("--time", dest="time", help="auto 模式下的每日固定触发时间（HH:MM，默认 08:00）")
+
+    p = sub.add_parser("search", help="对话全文检索（跨全部账号，关键词检索用户/助手正文；供 AI 语义筛选汇总）")
+    p.add_argument("query", nargs="+", help="关键词；空白分隔=同时包含，--any=任一包含")
+    p.add_argument("--account", help="只查指定绑定账号；缺省查全部账号")
+    p.add_argument("--uid", help="只查指定账号 uid；缺省查全部账号")
+    p.add_argument("--days", type=int, default=0, help="近 N 天；0=全部日期（默认）")
+    p.add_argument("--start", help="起始日期 YYYY-MM-DD")
+    p.add_argument("--end", help="结束日期 YYYY-MM-DD")
+    p.add_argument("--role", choices=["user", "assistant"], help="只看某一方的发言")
+    p.add_argument("--sid", help="只查某个会话")
+    p.add_argument("--any", dest="any_term", action="store_true", help="多个关键词任一命中即可")
+    p.add_argument("--limit", type=int, default=40, help="最多返回的会话数，默认 40")
+    p.add_argument("--per-session", type=int, default=3, help="每个会话返回的命中片段数，默认 3")
+    p.add_argument("--no-index", action="store_true", help="跳过索引同步（默认先增量同步再检索）")
 
     p = sub.add_parser("accounts", help="账号绑定、列表与切换")
     asub = p.add_subparsers(dest="accounts_action")
@@ -8540,6 +9104,8 @@ def main(argv=None):
             return cmd_checkin(args)
         if args.command == "travel":
             return cmd_travel(args)
+        if args.command == "search":
+            return cmd_search(args)
         if args.command == "accounts":
             if args.accounts_action == "list":
                 return cmd_accounts_list(args)

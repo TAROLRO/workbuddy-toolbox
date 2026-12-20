@@ -1,8 +1,8 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "workbuddy-toolbox",
-  "version": "1.3.1",
-  "description": "WorkBuddy 本地工具箱：交互式面板一键签到、多账号切换、完整数据迁移、积分池与积分接力，含用量与积分查看",
+  "version": "1.3.2",
+  "description": "WorkBuddy 本地工具箱：交互式面板一键签到、多账号切换、完整数据迁移、积分池与积分接力、派猫猫旅行（含自动派出/定时领取）、上下文洞察与会话全文检索，含用量与积分查看",
   "author": {
     "name": "local"
   },
@@ -26,7 +26,7 @@
           "en": "WorkBuddy Toolbox"
         },
         "description": {
-          "zh": "交互式面板按钮一键签到、账号绑定/切换、完整数据迁移（对话/空间/记忆/连接器）、积分池与积分接力，用量与积分查看；支持随电脑启动自动签到与本地界面登录自启。",
+          "zh": "交互式面板按钮一键签到、账号绑定/切换、完整数据迁移（对话/空间/记忆/连接器）、积分池与积分接力、派猫猫旅行（可选自动派出与定时领取）、上下文洞察、对话全文检索与查看会话；支持随电脑启动自动签到与本地界面登录自启。",
           "en": "WorkBuddy local toolbox with an interactive local UI: one-click check-in, account bind/switch, full data migration, credit pool & relay, and usage overview."
         }
       }

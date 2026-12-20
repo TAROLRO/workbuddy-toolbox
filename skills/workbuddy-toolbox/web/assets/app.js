@@ -819,7 +819,42 @@
     untraveled: " warm", traveling: "", arrived: " ok",
     finished: " plain", unsupported: " plain", error: " danger"
   };
-  var TRAVEL_FOOT = "手动版：只在你点「派出 / 领取」时操作，不做后台自动派发或自动领奖；仅国内版账号支持成长中心。";
+  var TRAVEL_FOOT_MANUAL = "手动模式：只在点「派出 / 领取」时操作；可在上方开启「自动派出 + 定时领取」。仅国内版账号支持成长中心。";
+
+  function travelFootText() {
+    var ta = state.data && state.data.travel_auto;
+    if (ta && ta.enabled) {
+      return "自动模式：登录后与每日 " + (ta.time || "08:00") + " 自动签到并派出，到达后约 10 分钟自动领取一次；仅国内版账号支持成长中心。";
+    }
+    return TRAVEL_FOOT_MANUAL;
+  }
+
+  function syncTravelAutoUi() {
+    var box = $("#travelAutoBox"), chk = $("#travelAutoChk"), tm = $("#travelAutoTime"), st = $("#travelAutoStatus");
+    if (!box || !chk || !tm || !st) return;
+    var ta = (state.data && state.data.travel_auto) || null;
+    var cfg = (state.data && state.data.config) || {};
+    var enabled = ta ? !!ta.enabled : !!cfg.travel_auto;
+    var time = (ta && ta.time) || cfg.travel_time || "08:00";
+    if (document.activeElement !== chk) chk.checked = enabled;
+    if (document.activeElement !== tm) tm.value = time;
+    var bits = [];
+    bits.push(enabled ? "自动模式已开启：登录后与每日 " + time + " 各触发一次（每日签到 + 派猫猫旅行）" : "自动模式未开启（当前为手动）");
+    if (ta && ta.pending && ta.pending.length) {
+      bits.push("待领取 " + ta.pending.length + " 个：" + ta.pending.map(function (p) {
+        return (p.name || "账号") + " 约 " + (p.claim_time || "—");
+      }).join("、"));
+    }
+    if (ta && ta.run_day) {
+      var tr = { startup: "登录后", scheduled: "每日定时", manual: "手动开启", retry: "失败重试" }[ta.last_trigger] || ta.last_trigger || "";
+      bits.push("最近一次触发：" + ta.run_day + (tr ? "（" + tr + "）" : "") + (ta.last_summary ? " · " + ta.last_summary : ""));
+    }
+    if (ta && ta.last_claim && ta.last_claim.at) {
+      bits.push("最近领取：" + (ta.last_claim.name || "账号") + " " + (ta.last_claim.report || ""));
+    }
+    bits.push("到点（到达时间 + 10 分钟）自动领取，一次领完即止、不轮询接口；依赖开机自启守护进程，改动后约 20 秒内生效。");
+    st.textContent = bits.join("；");
+  }
 
   function fmtEpoch(sec) {
     var n = Number(sec) || 0;
@@ -839,6 +874,8 @@
     if (eb) eb.textContent = mode === "travel" ? "派猫猫旅行" : "今日签到";
     var btn = $("#checkinBtn");
     if (btn) btn.setAttribute("data-act", mode === "travel" ? "travel_refresh" : "checkin");
+    var taBox = $("#travelAutoBox");
+    if (taBox) taBox.hidden = mode !== "travel";
     if (mode === "travel") {
       if (!state.travel && !state.travelLoading) loadTravel();
       else renderTravel();
@@ -879,6 +916,7 @@
     var btnText = $("#checkinBtnText"), list = $("#checkinList"), foot = $("#checkinFoot");
     if (!chip || !st || !meta || !list) return;
     if (btnText) btnText.textContent = state.travelLoading ? "正在读取…" : "刷新旅行状态";
+    syncTravelAutoUi();
 
     var t = state.travel;
     if (state.travelLoading && !t) {                       // 初始加载态
@@ -904,7 +942,7 @@
       st.textContent = "—";
       meta.textContent = "还没有可查询的账号";
       list.innerHTML = "";
-      if (foot) foot.textContent = TRAVEL_FOOT;
+      if (foot) foot.textContent = travelFootText();
       return;
     }
 
@@ -953,7 +991,7 @@
         '<span class="chip' + cls + '">' + esc(label) + "</span>" + act + "</div>";
     }).join("");
 
-    if (foot) foot.textContent = TRAVEL_FOOT;
+    if (foot) foot.textContent = travelFootText();
   }
 
   function renderStats(d, v) {
@@ -1673,7 +1711,8 @@
     sid: "", focus: "", more: { skill: false, tool: false, cmd: false },
     cal: null, calMonth: "", calPick: false, calPickYear: 0, calCache: {}, calLoading: "",
     beforeDay: null, pending: false,
-    openSids: {}, restoreScroll: 0
+    openSids: {}, restoreScroll: 0,
+    msgQuery: "", msgAny: false, msgData: null, msgLoading: false, msgSeq: 0, msgRetry: null, msgRetryN: 0
   };
   var TALLY_DEFAULT = 5;
   var COMP_COLORS = ["var(--ins-c1)", "var(--ins-c2)", "var(--ins-c3)", "var(--ins-c4)",
@@ -2093,7 +2132,9 @@
       (c.first_user ? '<div class="ins-prompt">' + esc(c.first_user) + "</div>" : "") +
       '<div class="ins-detail-rows">' + detail + "</div>" +
       '<p class="hint" style="margin:0">' + c.requests + " 次模型请求 · 活跃 " + fmtDur(c.active_ms) +
-      (c.comp_covered < 0.999 ? " · 构成覆盖 " + pct(c.comp_covered, 0) : "") + "</p></div></article>";
+      (c.comp_covered < 0.999 ? " · 构成覆盖 " + pct(c.comp_covered, 0) : "") + "</p></div>" +
+      '<div class="ins-card-actions"><button type="button" class="ins-view-btn" data-ins-view="' + esc(c.id) + '" title="打开这个会话，可滚动阅读、目录跳转与关键词查找">查看会话</button></div>' +
+      "</article>";
   }
 
   function weekStartIso(iso) {
@@ -2424,6 +2465,331 @@
     if (y > 0) INS.restoreScroll = y;
   }
 
+  /* ---------- 对话检索（全文关键词） ---------- */
+  function hlEscapeReg(s) { return String(s).replace(/[.*+?^${}()|[\]\\]/g, "\\$&"); }
+
+  function hlTerms(text, terms, markClass) {
+    var src = String(text == null ? "" : text);
+    var list = (terms || []).filter(function (t) { return t; }).map(String);
+    if (!list.length) return esc(src);
+    list.sort(function (a, b) { return b.length - a.length; });
+    var re = new RegExp(list.map(hlEscapeReg).join("|"), "ig");
+    var out = "", last = 0, m, guard = 0;
+    while ((m = re.exec(src)) !== null && guard < 500) {
+      guard++;
+      if (!m[0]) { re.lastIndex++; continue; }
+      out += esc(src.slice(last, m.index)) +
+        "<mark" + (markClass ? ' class="' + markClass + '"' : "") + ">" + esc(m[0]) + "</mark>";
+      last = m.index + m[0].length;
+    }
+    return out + esc(src.slice(last));
+  }
+
+  function fmtMsgTs(ms) {
+    var n = Number(ms) || 0;
+    if (!n) return "";
+    var d = new Date(n < 1e12 ? n * 1000 : n);
+    if (isNaN(d.getTime())) return "";
+    return d.getFullYear() + "-" + pad2(d.getMonth() + 1) + "-" + pad2(d.getDate()) + " " + pad2(d.getHours()) + ":" + pad2(d.getMinutes());
+  }
+
+  function copyPlainText(txt) {
+    function fallback() {
+      try {
+        var ta = document.createElement("textarea");
+        ta.value = txt; ta.style.position = "fixed"; ta.style.opacity = "0";
+        document.body.appendChild(ta); ta.select();
+        var ok = document.execCommand("copy");
+        document.body.removeChild(ta);
+        return ok;
+      } catch (e) { return false; }
+    }
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      return navigator.clipboard.writeText(txt).then(function () { return true; }).catch(function () { return fallback(); });
+    }
+    return Promise.resolve(fallback());
+  }
+
+  function msgSearchParams(q) {
+    var p = new URLSearchParams();
+    p.set("q", q);
+    if (INS.all) p.set("all", "1");
+    else if (INS.start && INS.end) { p.set("start", INS.start); p.set("end", INS.end); }
+    else p.set("days", String(INS.days || 7));
+    if (INS.uid) p.set("uid", INS.uid);
+    if (INS.msgAny) p.set("any", "1");
+    p.set("limit", "40");
+    p.set("per_session", "3");
+    return "/api/insights/search?" + p.toString();
+  }
+
+  function runMsgSearch() {
+    var inp = $("#insMsgSearch"), box = $("#insMsgResults"), clr = $("#insMsgClear");
+    var q = (inp ? inp.value : "").trim();
+    INS.msgQuery = q;
+    if (INS.msgRetry) { clearTimeout(INS.msgRetry); INS.msgRetry = null; }
+    if (!q) {
+      INS.msgData = null;
+      if (box) { box.hidden = true; box.innerHTML = ""; }
+      if (clr) clr.hidden = true;
+      return;
+    }
+    if (clr) clr.hidden = false;
+    var seq = ++INS.msgSeq;
+    INS.msgLoading = true;
+    if (box) { box.hidden = false; box.innerHTML = '<div class="msg-res-empty">正在检索全部账号的对话正文…</div>'; }
+    req(msgSearchParams(q)).then(function (d) {
+      if (seq !== INS.msgSeq) return;
+      INS.msgLoading = false;
+      if (d && d.ok) {
+        INS.msgData = d;
+        renderMsgResults(d);
+        var idx = d.index || {};
+        var needWait = idx.running && INS.msgRetryN < 12;
+        if (needWait) {
+          INS.msgRetryN++;
+          INS.msgRetry = setTimeout(function () { if (INS.msgQuery === q) runMsgSearch(); }, 2500);
+        }
+      } else {
+        INS.msgData = null;
+        if (box) box.innerHTML = '<div class="msg-res-empty">' + esc(msgOf(d || { ok: false })) + "</div>";
+      }
+    }).catch(function (e) {
+      if (seq !== INS.msgSeq) return;
+      INS.msgLoading = false;
+      if (e && e.unauthorized) return handleUnauthorized();
+      if (box) box.innerHTML = '<div class="msg-res-empty">检索失败：' + esc(String(e)) + "</div>";
+    });
+  }
+
+  function renderMsgResults(d) {
+    var box = $("#insMsgResults");
+    if (!box) return;
+    box.hidden = false;
+    var terms = d.terms || [];
+    var idx = d.index || {};
+    var head = '<div class="msg-res-head-line"><span>「' + esc(d.query) + "」命中 " + (d.total_hits || 0) +
+      " 条，涉及 " + (d.sessions_total || 0) + " 个会话" +
+      (d.truncated ? "（命中较多，仅按最近 4000 条聚合）" : "") + "</span>" +
+      "<span>" + (idx.running ? "索引后台更新中，结果稍后可能补齐…" : "") + "</span></div>";
+    var list = d.sessions || [];
+    if (!list.length) {
+      var empty = "没有找到包含这些关键词的对话。";
+      if (idx.running) empty = "全文索引正在后台建立（" + (idx.done || 0) + "/" + (idx.total || 0) + "），完成后会自动刷新…";
+      box.innerHTML = head + '<div class="msg-res-empty">' + esc(empty) + "</div>";
+      return;
+    }
+    box.innerHTML = head + list.map(function (s) {
+      var hits = (s.matches || []).map(function (m) {
+        return '<button type="button" class="msg-res-hit" data-msg-open="' + esc(s.id) + '" data-msg-idx="' + m.idx + '" title="在「查看会话」中定位到这条消息">' +
+          '<div class="msg-res-hit-meta"><span>' + (m.role === "user" ? "我" : "助手") + "</span><span>" + esc(fmtMsgTs(m.ts)) + "</span></div>" +
+          '<div class="msg-res-snip">' + hlTerms(m.snippet || "", terms) + "</div></button>";
+      }).join("");
+      var shown = (s.matches || []).length;
+      var more = s.hits > shown ? '<div class="msg-res-more">共命中 ' + s.hits + " 条，仅展示最近 " + shown + " 条；点「查看会话」可在会话内查找全部。</div>" : "";
+      return '<div class="msg-res">' +
+        '<div class="msg-res-title"><span>' + hlTerms(s.title || "(无标题)", terms) + "</span>" +
+        (s.account ? "<em>" + esc(s.account) + "</em>" : "") +
+        (s.workspace ? '<span class="tag">' + esc(s.workspace) + "</span>" : "") +
+        '<span class="tag">命中 ' + s.hits + "</span>" +
+        '<button type="button" class="ins-view-btn" data-msg-view="' + esc(s.id) + '">查看会话</button></div>' +
+        hits + more + "</div>";
+    }).join("");
+  }
+
+  function insRangeDesc() {
+    if (INS.all) return "全部日期";
+    if (INS.start && INS.end) return INS.start === INS.end ? INS.start : INS.start + " 至 " + INS.end;
+    return "近 " + (INS.days || 7) + " 天";
+  }
+
+  function insAccountDesc() {
+    if (!INS.uid) return "全部账号";
+    var d = INS.data || {};
+    var hit = (d.accounts || []).filter(function (a) { return a.uid === INS.uid; })[0];
+    return hit ? hit.label : INS.uid;
+  }
+
+  function buildAiSearchPrompt() {
+    var q = (($("#insMsgSearch") || {}).value || "").trim();
+    return "请用 workbuddy-toolbox 的对话检索命令（wb_toolbox.py search）帮我按语义筛选并汇总本机对话。\n\n" +
+      "我想查的内容：" + (q || "（在这里写你想找的内容）") + "\n" +
+      "范围：" + insRangeDesc() + "；账号：" + insAccountDesc() + "\n\n" +
+      "请这样做：\n" +
+      "1. 先运行 search 子命令检索（可换几组同义关键词；想放宽时加 --any 表示任一命中；限定日期用 --days 或 --start/--end，限定账号用 --account）。\n" +
+      "2. 命中疑似相关后，用 --sid 读取该会话完整内容再确认，不要只凭片段下结论。\n" +
+      "3. 最后按会话汇总：标题、账号、时间、相关要点（附原话短引），并列出你实际用过的关键词。";
+  }
+
+  /* ---------- 查看会话弹窗 ---------- */
+  var SESS = { id: "", data: null, seq: 0, term: "", marks: [], markIdx: -1, flashTimer: null, findTimer: null };
+
+  function sessMsgHtml(m, terms) {
+    return '<div class="sess-msg role-' + (m.role === "user" ? "user" : "assistant") + '" id="sess-m-' + m.idx + '">' +
+      '<div class="sess-msg-head"><b>' + (m.role === "user" ? "我" : "助手") + "</b><span>" + esc(fmtMsgTs(m.ts)) + "</span></div>" +
+      '<div class="sess-msg-text">' + hlTerms(m.text || "", terms, "sess-mark") + "</div></div>";
+  }
+
+  function tocLabel(text) {
+    var s = String(text || "").replace(/\s+/g, " ").trim();
+    return s.length > 26 ? s.slice(0, 26) + "…" : (s || "(空)");
+  }
+
+  function closeSessionViewer() {
+    var mask = $("#sessMask");
+    if (mask) mask.classList.remove("show");
+    SESS.seq++;
+    SESS.id = "";
+    SESS.data = null;
+    SESS.marks = [];
+    SESS.markIdx = -1;
+    SESS.term = "";
+    if (SESS.flashTimer) { clearTimeout(SESS.flashTimer); SESS.flashTimer = null; }
+    if (SESS.findTimer) { clearTimeout(SESS.findTimer); SESS.findTimer = null; }
+  }
+
+  function openSessionViewer(sid, opts) {
+    if (!sid) return;
+    opts = opts || {};
+    var mask = $("#sessMask");
+    if (!mask) return;
+    SESS.id = sid;
+    SESS.data = null;
+    SESS.term = "";
+    SESS.marks = [];
+    SESS.markIdx = -1;
+    $("#sessTitle").textContent = "正在读取会话…";
+    $("#sessSub").innerHTML = "";
+    $("#sessFind").hidden = true;
+    var fi = $("#sessFindInput");
+    if (fi) fi.value = "";
+    $("#sessFindCount").textContent = "0 / 0";
+    $("#sessToc").innerHTML = "";
+    $("#sessMsgs").innerHTML = '<div class="sess-empty">正在加载消息…</div>';
+    mask.classList.add("show");
+    loadSessionViewer(sid, opts, 0);
+  }
+
+  function loadSessionViewer(sid, opts, attempt) {
+    var seq = ++SESS.seq;
+    req("/api/insights/session?id=" + encodeURIComponent(sid)).then(function (d) {
+      if (seq !== SESS.seq || SESS.id !== sid) return;
+      if (!d || !d.ok) {
+        $("#sessTitle").textContent = "查看会话";
+        $("#sessMsgs").innerHTML = '<div class="sess-empty">' + esc(msgOf(d || { ok: false })) + "</div>";
+        return;
+      }
+      SESS.data = d;
+      renderSessionViewer(d, opts);
+      var idx = d.index || {};
+      if ((!d.messages || !d.messages.length) && idx.running && attempt < 12) {
+        setTimeout(function () {
+          if (SESS.id === sid && $("#sessMask").classList.contains("show")) loadSessionViewer(sid, opts, attempt + 1);
+        }, 2500);
+      }
+    }).catch(function (e) {
+      if (seq !== SESS.seq || SESS.id !== sid) return;
+      if (e && e.unauthorized) return handleUnauthorized();
+      $("#sessMsgs").innerHTML = '<div class="sess-empty">读取会话失败：' + esc(String(e)) + "</div>";
+    });
+  }
+
+  function renderSessionViewer(d, opts) {
+    opts = opts || {};
+    $("#sessTitle").textContent = d.title || "(无标题)";
+    var sub = [];
+    if (d.account) sub.push('<span class="tag">' + esc(d.account) + "</span>");
+    if (d.workspace) sub.push('<span class="tag">' + esc(d.workspace) + "</span>");
+    sub.push("<span>" + (d.total || (d.messages || []).length) + " 条消息</span>");
+    if (d.model) sub.push("<span>" + esc(d.model) + "</span>");
+    if (d.truncated) sub.push('<span class="chip plain">仅展示前 ' + (d.messages || []).length + " 条</span>");
+    $("#sessSub").innerHTML = sub.join("");
+    var msgs = d.messages || [];
+    var box = $("#sessMsgs");
+    if (!msgs.length) {
+      var run = d.index && d.index.running;
+      box.innerHTML = '<div class="sess-empty">这个会话还没有可显示的消息' + (run ? "；全文索引正在后台建立，稍后会自动重试…" : "。") + "</div>";
+      $("#sessToc").innerHTML = '<div class="sess-toc-empty">暂无目录</div>';
+      return;
+    }
+    var anchors = msgs.filter(function (m) { return m.role === "user"; });
+    if (!anchors.length) anchors = msgs;
+    $("#sessToc").innerHTML = '<div class="sess-toc-title">目录 · 点击跳转</div>' + anchors.map(function (m, i) {
+      return '<button type="button" class="sess-toc-item" data-sess-jump="' + m.idx + '" title="' + esc(String(m.text || "").slice(0, 160)) + '">' +
+        "<em>" + (i + 1) + ".</em>" + esc(tocLabel(m.text)) + "</button>";
+    }).join("");
+    box.innerHTML = msgs.map(function (m) { return sessMsgHtml(m, null); }).join("");
+    SESS.marks = [];
+    SESS.markIdx = -1;
+    if (opts.term) {
+      var fi = $("#sessFindInput");
+      if (fi) fi.value = opts.term;
+      $("#sessFind").hidden = false;
+      applySessFind(opts.term);
+    }
+    if (opts.idx != null && opts.idx !== "") {
+      setTimeout(function () { jumpToSessMsg(opts.idx, true); }, 40);
+    } else {
+      box.scrollTop = 0;
+    }
+  }
+
+  function jumpToSessMsg(idx, flash) {
+    var box = $("#sessMsgs");
+    if (!box) return;
+    var el = document.getElementById("sess-m-" + idx);
+    if (!el) return;
+    try { box.scrollTo({ top: Math.max(0, el.offsetTop - 10), behavior: "smooth" }); }
+    catch (e) { box.scrollTop = Math.max(0, el.offsetTop - 10); }
+    if (flash) {
+      el.classList.add("flash");
+      if (SESS.flashTimer) clearTimeout(SESS.flashTimer);
+      SESS.flashTimer = setTimeout(function () { el.classList.remove("flash"); }, 1800);
+    }
+  }
+
+  function applySessFind(term) {
+    var d = SESS.data;
+    if (!d) return;
+    var box = $("#sessMsgs");
+    var t = String(term || "").trim();
+    SESS.term = t;
+    SESS.marks = [];
+    SESS.markIdx = -1;
+    var msgs = d.messages || [];
+    if (!t) {
+      box.innerHTML = msgs.map(function (m) { return sessMsgHtml(m, null); }).join("");
+      $("#sessFindCount").textContent = "0 / 0";
+      return;
+    }
+    var terms = t.split(/\s+/).filter(function (x) { return x; });
+    box.innerHTML = msgs.map(function (m) { return sessMsgHtml(m, terms); }).join("");
+    SESS.marks = $$("mark.sess-mark", box);
+    if (!SESS.marks.length) {
+      $("#sessFindCount").textContent = "0 / 0";
+      return;
+    }
+    gotoSessMark(0);
+  }
+
+  function gotoSessMark(i) {
+    if (!SESS.marks.length) {
+      $("#sessFindCount").textContent = "0 / 0";
+      return;
+    }
+    if (SESS.markIdx >= 0 && SESS.marks[SESS.markIdx]) SESS.marks[SESS.markIdx].classList.remove("cur");
+    var n = SESS.marks.length;
+    SESS.markIdx = ((i % n) + n) % n;
+    var el = SESS.marks[SESS.markIdx];
+    el.classList.add("cur");
+    var box = $("#sessMsgs");
+    if (box) {
+      var top = Math.max(0, el.offsetTop - Math.round(box.clientHeight / 2));
+      try { box.scrollTo({ top: top, behavior: "smooth" }); } catch (e) { box.scrollTop = top; }
+    }
+    $("#sessFindCount").textContent = (SESS.markIdx + 1) + " / " + n;
+  }
+
   function insMonthRange(ym) {
     var b = monthBounds(ym);
     if (!b) return null;
@@ -2585,6 +2951,54 @@
     var clearBtn = t.closest("[data-ins-clear]");
     if (clearBtn) { insClear(clearBtn.getAttribute("data-ins-clear")); return; }
 
+    // ---- 对话检索 & 查看会话 ----
+    var insView = t.closest("[data-ins-view]");
+    if (insView) { ev.stopPropagation(); openSessionViewer(insView.getAttribute("data-ins-view")); return; }
+    var msgOpen = t.closest("[data-msg-open]");
+    if (msgOpen) {
+      var midx = msgOpen.getAttribute("data-msg-idx");
+      openSessionViewer(msgOpen.getAttribute("data-msg-open"), { idx: midx === null ? null : Number(midx), term: INS.msgQuery || "" });
+      return;
+    }
+    var msgView = t.closest("[data-msg-view]");
+    if (msgView) { openSessionViewer(msgView.getAttribute("data-msg-view"), { term: "" }); return; }
+    if (t.closest("#insMsgGo")) { INS.msgRetryN = 0; runMsgSearch(); return; }
+    if (t.closest("#insMsgClear")) {
+      var mi = $("#insMsgSearch");
+      if (mi) mi.value = "";
+      INS.msgQuery = ""; INS.msgRetryN = 0;
+      if (INS.msgRetry) { clearTimeout(INS.msgRetry); INS.msgRetry = null; }
+      $("#insMsgResults").hidden = true;
+      $("#insMsgResults").innerHTML = "";
+      $("#insMsgClear").hidden = true;
+      return;
+    }
+    if (t.closest("#insMsgCopy")) {
+      copyPlainText(buildAiSearchPrompt()).then(function (ok) {
+        showToast(ok ? "已复制给 AI 的检索指令，粘贴到 WorkBuddy 对话里即可让 AI 语义筛选并汇总。" : "复制失败，请手动复制检索框里的关键词。", ok ? "ok" : "err");
+      });
+      return;
+    }
+    if (t.closest("#sessCloseBtn")) { closeSessionViewer(); return; }
+    if (t.closest("#sessSearchBtn")) {
+      var sf = $("#sessFind");
+      if (sf) {
+        sf.hidden = !sf.hidden;
+        if (!sf.hidden) { var sfi = $("#sessFindInput"); if (sfi) { sfi.focus(); sfi.select(); } }
+      }
+      return;
+    }
+    if (t.closest("#sessFindPrev")) { gotoSessMark(SESS.markIdx - 1); return; }
+    if (t.closest("#sessFindNext")) { gotoSessMark(SESS.markIdx + 1); return; }
+    var tocJump = t.closest("[data-sess-jump]");
+    if (tocJump) {
+      $$(".sess-toc-item").forEach(function (b) { b.classList.remove("on"); });
+      tocJump.classList.add("on");
+      jumpToSessMsg(tocJump.getAttribute("data-sess-jump"), true);
+      return;
+    }
+    if (t.id === "sessMask") { closeSessionViewer(); return; }
+
     // ---- 月历热力图交互（翻月只换视图，不改整页范围） ----
     var calNav = t.closest("[data-cal-nav]");
     if (calNav) {
@@ -2652,6 +3066,7 @@
     }
     var card = t.closest(".ins-card");
     if (card) {
+      if (t.closest(".ins-prompt") || t.closest(".ins-card-actions")) return;
       card.classList.toggle("open");
       var csid = String(card.getAttribute("data-ins-sid") || "");
       if (csid) {
@@ -2791,6 +3206,47 @@
       }, 260);
     });
   })();
+
+  (function () {
+    var mm = $("#insMsgSearch");
+    if (mm) {
+      mm.addEventListener("keydown", function (ev) {
+        if (ev.key === "Enter") { ev.preventDefault(); INS.msgRetryN = 0; runMsgSearch(); }
+        if (ev.key === "Escape") {
+          ev.stopPropagation();
+          mm.value = ""; INS.msgQuery = ""; INS.msgRetryN = 0;
+          $("#insMsgResults").hidden = true;
+          $("#insMsgResults").innerHTML = "";
+          $("#insMsgClear").hidden = true;
+        }
+      });
+    }
+    var ma = $("#insMsgAny");
+    if (ma) ma.addEventListener("change", function () {
+      INS.msgAny = !!ma.checked;
+      if ((INS.msgQuery || "").trim()) { INS.msgRetryN = 0; runMsgSearch(); }
+    });
+    var sf = $("#sessFindInput");
+    if (sf) sf.addEventListener("input", function () {
+      if (SESS.findTimer) clearTimeout(SESS.findTimer);
+      var v = sf.value || "";
+      SESS.findTimer = setTimeout(function () { applySessFind(v); }, 180);
+    });
+  })();
+
+  document.addEventListener("keydown", function (ev) {
+    var mask = $("#sessMask");
+    if (!mask || !mask.classList.contains("show")) return;
+    if (ev.key === "Escape" || ev.key === "Esc") {
+      ev.preventDefault();
+      closeSessionViewer();
+      return;
+    }
+    if (document.activeElement && document.activeElement.id === "sessFindInput" && ev.key === "Enter") {
+      ev.preventDefault();
+      gotoSessMark(SESS.markIdx + (ev.shiftKey ? -1 : 1));
+    }
+  });
 
   (function () {
     var today = insTodayIso();
@@ -3436,6 +3892,46 @@
     var savedMode = "";
     try { savedMode = localStorage.getItem("wbt-card-mode") || ""; } catch (e) {}
     setCardMode(savedMode === "travel" ? "travel" : "checkin");
+
+  // 派猫猫旅行：自动模式开关与每日固定触发时间
+  var travelAutoSaving = false;
+  function saveTravelAutoSetting() {
+    var chk = $("#travelAutoChk"), tm = $("#travelAutoTime");
+    if (!chk || !tm || travelAutoSaving) return;
+    travelAutoSaving = true;
+    var payload = { action: "travel_auto", enabled: !!chk.checked, time: tm.value || "08:00" };
+    req("/api/action", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) })
+      .then(function (d) {
+        travelAutoSaving = false;
+        var ok = d && d.ok;
+        showToast(msgOf(d), ok ? "ok" : "err");
+        if (ok) {
+          if (state.data && state.data.config) {
+            state.data.config.travel_auto = !!chk.checked;
+            state.data.config.travel_time = tm.value || "08:00";
+          }
+          if (state.data) {
+            state.data.travel_auto = state.data.travel_auto || {};
+            state.data.travel_auto.enabled = !!chk.checked;
+            state.data.travel_auto.time = tm.value || "08:00";
+          }
+          syncTravelAutoUi();
+          loadState({ force: true });
+          setTimeout(function () { if (state.cardMode === "travel") loadTravel({ force: true }); }, 1500);
+        } else {
+          loadState({ force: true });
+        }
+      })
+      .catch(function (e) {
+        travelAutoSaving = false;
+        if (e && e.unauthorized) return handleUnauthorized();
+        showToast("无法连接本地服务：" + e, "err");
+        syncTravelAutoUi();
+      });
+  }
+  var taChk = $("#travelAutoChk"), taTm = $("#travelAutoTime");
+  if (taChk) taChk.addEventListener("change", saveTravelAutoSetting);
+  if (taTm) taTm.addEventListener("change", saveTravelAutoSetting);
   }
 
   // 登录弹窗按钮
