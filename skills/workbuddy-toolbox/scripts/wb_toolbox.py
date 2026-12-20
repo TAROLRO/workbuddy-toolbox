@@ -2064,17 +2064,20 @@ def _travel_auto_account(st, t, now, today):
 
 def _travel_auto_daily_run(st, trigger, today, now, only_uids=None):
     daily = st["daily"]
-    checkin_note = ""
-    if trigger in ("startup", "scheduled", "retry"):
+    checkin_note = daily.get("checkin") or ""
+    if trigger in ("startup", "scheduled") or (trigger == "retry" and not daily.get("checkin_ok")):
         rc = 1
         try:
             rc = main(["checkin", "--all", "--silent"])
         except Exception as e:  # noqa: BLE001
             _daemon_log("travel auto checkin error: %s: %s" % (type(e).__name__, e))
         checkin_note = "签到" + ("完成" if rc == 0 else "异常(rc=%s)" % rc)
+        daily["checkin_ok"] = (rc == 0)
+        daily["checkin"] = checkin_note
         _daemon_log("travel auto %s checkin rc=%s" % (trigger, rc))
     summary = []
     failed = []
+    pending_after = []
     for t in _travel_targets():
         if only_uids is not None and t["uid"] not in only_uids:
             continue
@@ -2088,6 +2091,13 @@ def _travel_auto_daily_run(st, trigger, today, now, only_uids=None):
         rec = st["accounts"].get(t["uid"]) or {}
         if rec.get("departed_day") != today and not isinstance(rec.get("pending"), dict):
             failed.append(t["uid"])
+        elif isinstance(rec.get("pending"), dict) and rec.get("departed_day") != today:
+            # 跨天待领取还没到领取点：等领取成功后，再用当天名额补一次派出
+            try:
+                due = float(rec["pending"].get("claim_after") or 0)
+            except (TypeError, ValueError):
+                due = now
+            pending_after.append(max(now, due) + 5)
     daily["run_day"] = today
     daily["last_trigger"] = trigger
     daily["last_at"] = now
@@ -2095,12 +2105,19 @@ def _travel_auto_daily_run(st, trigger, today, now, only_uids=None):
     daily["summary"] = "；".join(summary) if summary else checkin_note
     if daily.get("run_today") == today:
         daily.pop("run_today", None)
-    if failed:
-        cnt = int(daily.get("retry_count") or 0) + (1 if trigger == "retry" else 0)
+    retry_uids = list(failed) + [
+        t["uid"] for t in _travel_targets()
+        if (lambda r: isinstance(r.get("pending"), dict) and r.get("departed_day") != today)(st["accounts"].get(t["uid"]) or {})
+    ]
+    if retry_uids:
+        next_retry = now + TRAVEL_DAILY_RETRY_MIN * 60
+        if pending_after:
+            next_retry = min(next_retry, min(pending_after)) if failed else min(pending_after)
+        cnt = int(daily.get("retry_count") or 0) + (1 if trigger == "retry" and failed else 0)
         if cnt < TRAVEL_DAILY_RETRY_MAX:
-            daily["retry_uids"] = failed
+            daily["retry_uids"] = retry_uids
             daily["retry_count"] = cnt
-            daily["next_retry"] = now + TRAVEL_DAILY_RETRY_MIN * 60
+            daily["next_retry"] = next_retry
         else:
             daily.pop("retry_uids", None)
             daily.pop("next_retry", None)
