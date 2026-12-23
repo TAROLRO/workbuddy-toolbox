@@ -5710,23 +5710,67 @@
     }, true);
   })();
 
-  /* ---------- 主题 ---------- */
-  (function () {
+  /* ---------- 主题（白天 light / 黑夜 dark / 跟随系统 system，全页唯一控制器） ---------- */
+  var THEME_CTRL = (function () {
     var root = document.documentElement, key = "wbt-theme";
-    var saved = null;
-    try { saved = localStorage.getItem(key); } catch (e) {}
     var mq = window.matchMedia("(prefers-color-scheme: dark)");
-    var forced = null;
+    var saved = null, forced = null;
+    try { saved = localStorage.getItem(key); } catch (e) {}
     try { forced = new URLSearchParams(window.location.search).get("theme"); } catch (e) {}
-    function apply(t) { root.setAttribute("data-theme", t); }
-    apply(forced === "dark" || forced === "light" ? forced : (saved || (mq.matches ? "dark" : "light")));
+    if (forced !== "dark" && forced !== "light") forced = null;
+    function normMode(m) { return m === "light" || m === "dark" || m === "system" ? m : "system"; }
+    var mode = normMode(saved);
+    var listeners = [];
+    function resolve(m) { var v = m || mode; return v === "system" ? (mq.matches ? "dark" : "light") : v; }
+    function applyResolved() {
+      var t = forced || resolve(mode);
+      root.setAttribute("data-theme", t);
+      var btn = $("#themeToggle");
+      if (btn) {
+        var lbl = mode === "system" ? ("跟随系统（当前" + (t === "dark" ? "黑夜" : "白天") + "）") : (mode === "dark" ? "黑夜" : "白天");
+        btn.setAttribute("title", "当前主题：" + lbl + "，点击切换深浅色");
+        btn.setAttribute("aria-label", "当前主题：" + lbl + "，点击切换深浅色");
+      }
+    }
+    function notify() {
+      var snap = api.getState();
+      listeners.slice().forEach(function (fn) { try { fn(snap); } catch (e) {} });
+    }
+    function setMode(m, opts) {
+      mode = normMode(m);
+      if (!opts || !opts.fromStorage) { try { localStorage.setItem(key, mode); } catch (e) {} }
+      forced = null; /* 用户主动选主题后立即生效，不被初始 URL ?theme= 预览参数卡住 */
+      applyResolved();
+      notify();
+      return api.getState();
+    }
+    var api = {
+      getMode: function () { return mode; },
+      getResolved: function () { return root.getAttribute("data-theme") === "dark" ? "dark" : "light"; },
+      getState: function () { return { mode: mode, resolved: api.getResolved(), forced: !!forced }; },
+      setMode: setMode,
+      toggle: function () {
+        var cur = root.getAttribute("data-theme") === "dark" ? "dark" : "light";
+        return setMode(cur === "dark" ? "light" : "dark");
+      },
+      subscribe: function (fn) { if (typeof fn === "function") listeners.push(fn); }
+    };
+    applyResolved();
     var btn = $("#themeToggle");
-    if (btn) btn.addEventListener("click", function () {
-      var cur = root.getAttribute("data-theme") === "dark" ? "light" : "dark";
-      apply(cur);
-      try { localStorage.setItem(key, cur); } catch (e) {}
+    if (btn) btn.addEventListener("click", function () { api.toggle(); });
+    var onMq = function () { if (mode === "system" && !forced) { applyResolved(); notify(); } };
+    if (mq.addEventListener) mq.addEventListener("change", onMq);
+    else if (mq.addListener) mq.addListener(onMq);
+    window.addEventListener("storage", function (e) {
+      if (e && e.key === key) {
+        mode = normMode(e.newValue);
+        applyResolved();
+        notify();
+      }
     });
+    return api;
   })();
+  window.WBTTheme = THEME_CTRL;
 
   /* ---------- 自定义下拉：替换原生 <select> 弹层 ----------
      原生 select 保留在 DOM 里（视觉隐藏），现有代码读 .value / 监听 change 的逻辑全部照旧生效；
@@ -5972,7 +6016,10 @@
     setView: function (view) { setView(view); },
     setMgTab: function (tab) { setMgTab(tab); },
     enhanceSelectsIn: function (el) { enhanceSelectsIn(el); },
-    applyMigrationPrefs: function (cfg, force) { applyMigrationPrefs(cfg, force); }
+    applyMigrationPrefs: function (cfg, force) { applyMigrationPrefs(cfg, force); },
+    getThemeState: function () { return THEME_CTRL.getState(); },
+    setThemeMode: function (m) { return THEME_CTRL.setMode(m); },
+    copyText: function (t) { return copyPlainText(t); }
   };
 
   /* ---------- 初始化 ---------- */

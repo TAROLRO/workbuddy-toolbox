@@ -38,7 +38,8 @@ from datetime import datetime
 from string import Template
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "1.5.0"
+VERSION = "1.5.1"
+# 引导完成标记仍沿用 1.5.0：1.5.1 只新增「通用」设置页，不让已完成/跳过 1.5.0 引导的用户重复看引导
 GUIDE_VERSION = "1.5.0"
 
 _HELPER_LOCK = threading.Lock()
@@ -6554,6 +6555,173 @@ def save_settings_payload(payload):
     return {"ok": True, "config": load_config(), "report": "设置已保存并生效"}
 
 
+UPDATE_REPO_OWNER = "TAROLRO"
+UPDATE_REPO_NAME = "workbuddy-toolbox"
+UPDATE_BRANCH = "main"
+_UPDATE_CHECK_LOCK = threading.Lock()
+
+
+def _ver_key(v):
+    nums = [int(x) for x in re.findall(r"\d+", str(v or ""))[:4]]
+    while len(nums) < 4:
+        nums.append(0)
+    return tuple(nums)
+
+
+def _gh_exe():
+    p = shutil.which("gh")
+    if p:
+        return p
+    for cand in (r"C:\Program Files\GitHub CLI\gh.exe", r"C:\Program Files (x86)\GitHub CLI\gh.exe"):
+        if os.path.isfile(cand):
+            return cand
+    return None
+
+
+def _gh_env():
+    env = dict(os.environ)
+    for k in ("HTTP_PROXY", "HTTPS_PROXY", "http_proxy", "https_proxy"):
+        env.pop(k, None)
+    env["GIT_TERMINAL_PROMPT"] = "0"
+    env["GH_NO_UPDATE_NOTIFIER"] = "1"
+    env["NO_COLOR"] = "1"
+    return env
+
+
+def _run_gh(args_list, timeout=12):
+    exe = _gh_exe()
+    if not exe:
+        raise ToolError("GH_MISSING", "本机未找到 GitHub CLI（gh）")
+    proc = subprocess.run(
+        [exe] + args_list, env=_gh_env(), capture_output=True, text=True, encoding="utf-8",
+        errors="replace", timeout=timeout,
+        creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0)
+    if proc.returncode != 0:
+        msg = (proc.stderr or proc.stdout or "").strip()
+        raise ToolError("GH_FAILED", short(msg)[:260] or ("gh 退出码 %d" % proc.returncode))
+    return proc.stdout
+
+
+def _fetch_remote_update_info():
+    """查询 GitHub main 分支最新 plugin.json 版本与最近提交信息；优先 gh（私有仓库可读），匿名 raw 兜底。"""
+    gh_err = ""
+    exe = _gh_exe()
+    if exe:
+        try:
+            q = (
+                '{ repository(owner:"%s", name:"%s") { '
+                'c: object(expression:"%s") { ... on Commit { oid committedDate messageHeadline } } '
+                'f: object(expression:"%s:.codebuddy-plugin/plugin.json") { ... on Blob { text } } } }'
+            ) % (UPDATE_REPO_OWNER, UPDATE_REPO_NAME, UPDATE_BRANCH, UPDATE_BRANCH)
+            raw = _run_gh(["api", "graphql", "-f", "query=" + q], timeout=12)
+            j = json.loads(raw or "{}")
+            repo = ((j.get("data") or {}).get("repository")) or {}
+            commit = repo.get("c") or {}
+            text = (repo.get("f") or {}).get("text")
+            if text:
+                pj = json.loads(text)
+                return {
+                    "version": str(pj.get("version") or "").strip(),
+                    "sha": commit.get("oid") or "",
+                    "date": commit.get("committedDate") or "",
+                    "message": (commit.get("messageHeadline") or "").strip(),
+                }
+        except Exception as e:  # noqa: BLE001
+            gh_err = (e.message if isinstance(e, ToolError) else "%s: %s" % (type(e).__name__, short(e)))
+        # GraphQL 不可用时回退 REST contents（Accept: raw 直接拿文件内容）
+        try:
+            raw_pj = _run_gh(["api", "repos/%s/%s/contents/.codebuddy-plugin/plugin.json?ref=%s" % (
+                UPDATE_REPO_OWNER, UPDATE_REPO_NAME, UPDATE_BRANCH),
+                "-H", "Accept: application/vnd.github.raw"], timeout=12)
+            pj = json.loads(raw_pj)
+            sha, date, msg = "", "", ""
+            try:
+                cj = json.loads(_run_gh(["api", "repos/%s/%s/commits/%s" % (
+                    UPDATE_REPO_OWNER, UPDATE_REPO_NAME, UPDATE_BRANCH)], timeout=10) or "{}")
+                sha = cj.get("sha") or ""
+                cobj = cj.get("commit") or {}
+                date = (cobj.get("committer") or {}).get("date") or ""
+                msg = (cobj.get("message") or "").splitlines()[0] if cobj.get("message") else ""
+            except Exception:  # noqa: BLE001
+                pass
+            if str(pj.get("version") or "").strip():
+                return {"version": str(pj["version"]).strip(), "sha": sha, "date": date, "message": msg.strip()}
+        except Exception as e:  # noqa: BLE001
+            gh_err = (e.message if isinstance(e, ToolError) else "%s: %s" % (type(e).__name__, short(e)))
+
+    # 匿名只读兜底（仓库公开或未安装 gh 时可用；私有仓库无权限时返回明确原因）
+    raw_url = "https://raw.githubusercontent.com/%s/%s/%s/.codebuddy-plugin/plugin.json" % (
+        UPDATE_REPO_OWNER, UPDATE_REPO_NAME, UPDATE_BRANCH)
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        req = urllib.request.Request(raw_url, headers={"User-Agent": "workbuddy-toolbox-update-check"})
+        with opener.open(req, timeout=10) as resp:
+            pj = json.loads(resp.read().decode("utf-8", "replace"))
+        ver = str(pj.get("version") or "").strip()
+        if ver:
+            return {"version": ver, "sha": "", "date": "", "message": ""}
+    except urllib.error.HTTPError as e:
+        if e.code in (401, 403, 404) and gh_err:
+            raise ToolError(
+                "UPDATE_AUTH_REQUIRED",
+                "检查更新失败：GitHub 上最新提交暂时读不到（仓库为私有或接口限流）。请确认本机 GitHub CLI 已登录（gh auth login）且网络能连上 GitHub 后重试。")
+        raise ToolError("UPDATE_HTTP_%d" % e.code, "检查更新失败：访问 GitHub 返回 HTTP %d，请稍后重试。" % e.code)
+    except Exception as e:  # noqa: BLE001
+        raise ToolError("UPDATE_NETWORK_FAILED",
+                        "检查更新失败：连不上 GitHub（%s）。请检查网络或稍后重试。%s" % (
+                            short(e)[:120], ("；" + gh_err[:120]) if gh_err else ""))
+    if gh_err:
+        raise ToolError("UPDATE_GH_FAILED", "检查更新失败：%s" % gh_err)
+    raise ToolError("UPDATE_BAD_REMOTE", "检查更新失败：远端 plugin.json 里没有版本号，请稍后再试。")
+
+
+def check_update_payload(payload=None):
+    payload = payload or {}
+    if not _UPDATE_CHECK_LOCK.acquire(blocking=False):
+        return {"ok": False, "error": {"code": "UPDATE_BUSY", "message": "正在检查更新，请稍等片刻再点"}}
+    try:
+        info = _fetch_remote_update_info()
+        latest = str(info.get("version") or "").strip()
+        if not latest:
+            return {"ok": False, "error": {"code": "UPDATE_BAD_REMOTE", "message": "检查更新失败：远端版本号为空，请稍后再试"}}
+        cur = VERSION
+        cmp_v = (_ver_key(latest) > _ver_key(cur)) - (_ver_key(latest) < _ver_key(cur))
+        # latest > cur → update_available；latest <= cur → up_to_date（本机领先时 local_ahead=True 也如实说明）
+        update_available = cmp_v > 0
+        local_ahead = cmp_v < 0
+        repo_url = "https://github.com/%s/%s" % (UPDATE_REPO_OWNER, UPDATE_REPO_NAME)
+        if update_available:
+            report = "发现新版本 v%s（当前 v%s）" % (latest, cur)
+        elif local_ahead:
+            report = "本机 v%s 已高于 GitHub 最新版 v%s，无需更新" % (cur, latest)
+        else:
+            report = "已是最新版本（v%s）" % cur
+        return {
+            "ok": True, "action": "settings_check_update", "report": report,
+            "current_version": cur, "latest_version": latest,
+            "update_available": update_available, "up_to_date": not update_available,
+            "local_ahead": local_ahead,
+            "repo": "%s/%s" % (UPDATE_REPO_OWNER, UPDATE_REPO_NAME), "branch": UPDATE_BRANCH,
+            "repo_url": repo_url,
+            "commit_sha": (info.get("sha") or "")[:7], "commit_full_sha": info.get("sha") or "",
+            "commit_message": info.get("message") or "", "commit_date": info.get("date") or "",
+            "checked_at": now_iso(),
+        }
+    except ToolError as e:
+        return e.to_dict()
+    except subprocess.TimeoutExpired:
+        return {"ok": False, "error": {"code": "UPDATE_TIMEOUT", "message": "检查更新超时：连接 GitHub 超过 12 秒，请检查网络后重试"}}
+    except Exception as e:  # noqa: BLE001
+        return {"ok": False, "error": {"code": "UPDATE_ERROR", "message": "检查更新失败：%s" % short(e)}}
+    finally:
+        _UPDATE_CHECK_LOCK.release()
+
+
+def cmd_check_update(args):
+    out = check_update_payload({})
+    return emit(out, 0 if out.get("ok") else 1)
+
+
 def cmd_settings(args):
     act = getattr(args, "settings_action", None) or "list"
     if act in ("list", "status"):
@@ -8805,6 +8973,8 @@ def ui_action(payload):
         return _run_cli_json(argv)
     if action == "settings_save":
         return save_settings_payload(payload)
+    if action in ("settings_check_update", "check_update"):
+        return check_update_payload(payload)
     if action == "relay_auto":
         enable = bool(payload.get("enable"))
         argv = ["relay", "auto", "on" if enable else "off"]
@@ -9745,6 +9915,8 @@ def build_parser():
     p.add_argument("--all", action="store_true", help="签到全部绑定账号（含当前登录账号）")
     p.add_argument("--silent", action="store_true", help="无窗口运行模式：不打印，写入日志文件")
 
+    sub.add_parser("check-update", help="检查 GitHub 上是否有新版本（只查询，不修改文件）")
+
     p = sub.add_parser("settings", help="查看或修改面板设置（自动签到/派猫开关、默认时间、对话迁移偏好）")
     p.add_argument("settings_action", nargs="?", choices=["list", "set"], default="list", help="list=查看（默认），set=修改")
     p.add_argument("--json", dest="json_str", help='set 时的 JSON 设置项，如 {"auto_checkin":false,"travel_time":"09:30"}')
@@ -9962,6 +10134,8 @@ def main(argv=None):
             return cmd_checkin(args)
         if args.command == "settings":
             return cmd_settings(args)
+        if args.command == "check-update":
+            return cmd_check_update(args)
         if args.command == "travel":
             return cmd_travel(args)
         if args.command == "search":

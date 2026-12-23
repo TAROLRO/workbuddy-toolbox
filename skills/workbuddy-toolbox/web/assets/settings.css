@@ -175,6 +175,59 @@
 #stMask .st-hint { font-size: 12px; color: var(--brand-ink); line-height: 1.5; }
 #stMask .st-placeholder { padding: 4px 0 12px; }
 
+/* 通用页：主题三选卡与更新检查（仅 #stMask 作用域） */
+#stMask .st-theme-group { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 10px; margin: 6px 0 10px; }
+#stMask .st-theme-card {
+  appearance: none; text-align: left; cursor: pointer;
+  display: flex; flex-direction: column; align-items: flex-start; gap: 6px;
+  border: 1px solid var(--line-strong); background: var(--surface); color: var(--text);
+  border-radius: 12px; padding: 12px 13px; font: inherit;
+  transition: border-color .15s ease, background .15s ease, box-shadow .15s ease;
+}
+#stMask .st-theme-card:hover { border-color: var(--brand); background: var(--surface-2); }
+#stMask .st-theme-card.is-active {
+  border-color: var(--brand); background: var(--brand-soft);
+  box-shadow: 0 0 0 1px var(--brand) inset;
+}
+#stMask .st-theme-ic { color: var(--text-2); display: inline-flex; line-height: 1; }
+#stMask .st-theme-card.is-active .st-theme-ic { color: var(--brand-ink); }
+#stMask .st-theme-name { font-size: 13.5px; font-weight: 600; color: var(--text); line-height: 1.3; }
+#stMask .st-theme-card.is-active .st-theme-name { color: var(--brand-ink); }
+#stMask .st-theme-desc { font-size: 11.5px; color: var(--text-3); line-height: 1.45; }
+#stMask .st-theme-hint { font-size: 11.5px; color: var(--text-3); line-height: 1.5; margin-top: 2px; }
+
+#stMask .st-update-card { padding: 14px; }
+#stMask .st-update-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
+#stMask .st-update-ver { font-size: 12.5px; color: var(--text-2); display: flex; align-items: center; gap: 6px; }
+#stMask .st-update-ver b { font-size: 14px; font-weight: 650; color: var(--text); font-variant-numeric: tabular-nums; }
+#stMask .st-update-actions { display: flex; align-items: center; gap: 12px; flex: none; }
+#stMask a.link-btn { text-decoration: none; font-size: 12.5px; display: inline-flex; align-items: center; }
+#stMask a.link-btn:hover { text-decoration: underline; text-underline-offset: 3px; }
+#stMask .st-update-wrap { margin-top: 12px; }
+#stMask .st-update-box { border-radius: 10px; padding: 12px 13px; font-size: 12.5px; line-height: 1.55; border: 1px solid var(--line); background: var(--surface-2); color: var(--text); }
+#stMask .st-update-idle { color: var(--text-2); border-style: dashed; background: transparent; }
+#stMask .st-update-loading { display: flex; align-items: center; gap: 10px; color: var(--text-2); }
+#stMask .st-spin {
+  width: 14px; height: 14px; flex: none; border-radius: 50%;
+  border: 2px solid var(--line-strong); border-top-color: var(--brand);
+  animation: stSpin .8s linear infinite;
+}
+@keyframes stSpin { to { transform: rotate(360deg); } }
+#stMask .st-update-ok { background: var(--brand-soft); border-color: var(--brand); color: var(--text); }
+#stMask .st-update-ok .st-update-title { color: var(--brand-ink); font-weight: 650; }
+#stMask .st-update-new { background: var(--warm-soft); border-color: var(--warm); color: var(--text); }
+#stMask .st-update-new .st-update-title { color: var(--text); font-weight: 650; display: flex; align-items: center; gap: 8px; flex-wrap: wrap; }
+#stMask .st-update-err { background: var(--danger-soft); border-color: var(--danger); }
+#stMask .st-update-err b { color: var(--danger); display: block; margin-bottom: 4px; font-size: 12.5px; }
+#stMask .st-update-err p { margin: 0; color: var(--text-2); font-size: 12px; word-break: break-word; }
+#stMask .st-update-meta { margin-top: 5px; font-size: 11.5px; color: var(--text-3); line-height: 1.5; word-break: break-word; }
+#stMask .st-mono { font-family: ui-monospace, SFMono-Regular, Consolas, monospace; font-size: 11px; }
+#stMask .st-ver-pill { display: inline-flex; align-items: center; padding: 1px 8px; border-radius: 999px; background: var(--surface); color: var(--brand-ink); border: 1px solid var(--brand); font-size: 12px; font-weight: 650; }
+#stMask .st-ver-old { font-size: 12px; font-weight: 500; color: var(--text-3); }
+#stMask .st-update-ops { margin-top: 10px; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+#stMask .st-update-tip { margin-top: 8px; font-size: 11.5px; color: var(--text-2); line-height: 1.55; }
+#stMask .st-update-time { margin-top: 6px; font-size: 11px; color: var(--text-3); text-align: right; }
+
 /* 左侧入口按钮（ID 作用域，无全局污染） */
 .side-settings-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; }
 .side-settings-bar .side-ver { font-size: 11px; color: var(--text-3); font-variant-numeric: tabular-nums; white-space: nowrap; flex: none; padding-right: 2px; }
@@ -209,6 +262,8 @@
   #stMask .st-content { padding: 16px; }
   #stMask .st-foot { padding: 10px 16px; }
   #stMask .st-mode-group, #stGuideMask .st-mode-group { grid-template-columns: 1fr; }
+  #stMask .st-theme-group { grid-template-columns: 1fr; }
+  #stMask .st-update-actions { width: 100%; justify-content: space-between; }
   #stGuideMask .st-guide-modal { padding: 18px 16px; }
   #stGuideMask .st-guide-foot { flex-wrap: wrap; }
   #stGuideMask .st-time-note { display: none; }

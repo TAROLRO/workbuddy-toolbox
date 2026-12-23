@@ -4,6 +4,7 @@
 
   var GUIDE_VERSION = "1.5.0";
   var TABS = [
+    { key: "general", label: "通用", sub: "界面主题外观与版本更新检查" },
     { key: "overview", label: "总览", sub: "自动签到、派猫猫等后台任务的开关与时间" },
     { key: "accounts", label: "账号与接力", sub: "账号绑定、切换与积分接力入口" },
     { key: "insights", label: "上下文洞察", sub: "全文搜索、工作区统计与用量入口" },
@@ -31,8 +32,8 @@
     { key: "cloud_mapping", title: "云端同步映射", desc: "默认关；移动开启了云端同步的对话时会用到，可能弹出确认" }
   ];
 
-  var currentTab = "overview";
-  var lastTab = "overview";
+  var currentTab = "general";
+  var lastTab = "general";
   var draft = null;
   var settingsBuilt = false;
   var guideBuilt = false;
@@ -42,6 +43,8 @@
   var settingsSaving = false;
   var localCfgCache = null;
   var autoCheckStarted = false;
+  var themeSubscribed = false;
+  var updateState = { loading: false, result: null, error: "" };
 
   function bridge() { return window.WBTBridge || null; }
 
@@ -142,6 +145,236 @@
     }).join("");
   }
 
+  /* ---------------- 通用页：主题与检查更新 ---------------- */
+
+  function themeCtrl() { return window.WBTTheme || null; }
+
+  function themeMode() {
+    var tc = themeCtrl();
+    if (tc && typeof tc.getMode === "function") return tc.getMode();
+    try {
+      var s = localStorage.getItem("wbt-theme");
+      return (s === "light" || s === "dark" || s === "system") ? s : "system";
+    } catch (e) { return "system"; }
+  }
+
+  function themeResolved() {
+    var tc = themeCtrl();
+    if (tc && typeof tc.getResolved === "function") return tc.getResolved();
+    return document.documentElement.getAttribute("data-theme") === "dark" ? "dark" : "light";
+  }
+
+  function setThemeMode(mode) {
+    var tc = themeCtrl();
+    if (tc && typeof tc.setMode === "function") { tc.setMode(mode); return; }
+    try { localStorage.setItem("wbt-theme", mode); } catch (e) {}
+    var t = mode === "system" ? (window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light") : mode;
+    document.documentElement.setAttribute("data-theme", t);
+  }
+
+  function themeHintText() {
+    var m = themeMode();
+    if (m === "light") return "已自动保存：白天模式（固定使用浅色外观）";
+    if (m === "dark") return "已自动保存：黑夜模式（固定使用深色外观）";
+    return "已自动保存：跟随系统（电脑当前是" + (themeResolved() === "dark" ? "黑夜" : "白天") + "，电脑切换深浅色后会自动跟着变）";
+  }
+
+  function themeCardHtml(modeVal, title, desc, iconSvg) {
+    var on = themeMode() === modeVal;
+    return '<button type="button" class="st-theme-card' + (on ? " is-active" : "") + '" data-theme-pick="' + modeVal + '" aria-pressed="' + (on ? "true" : "false") + '">' +
+      '<span class="st-theme-ic">' + iconSvg + "</span>" +
+      '<span class="st-theme-name">' + esc(title) + "</span>" +
+      '<span class="st-theme-desc">' + esc(desc) + "</span></button>";
+  }
+
+  function themeGroupHtml() {
+    var svgOpen = '<svg viewBox="0 0 24 24" width="18" height="18" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">';
+    return '<div class="st-theme-group" role="group" aria-label="主题">' +
+      themeCardHtml("light", "白天", "明亮清爽的浅色界面", svgOpen + '<circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M4.93 4.93l1.41 1.41M17.66 17.66l1.41 1.41M2 12h2M20 12h2M4.93 19.07l1.41-1.41M17.66 6.34l1.41-1.41"/></svg>') +
+      themeCardHtml("dark", "黑夜", "深色背景，夜间更舒服", svgOpen + '<path d="M21 12.8A9 9 0 1 1 11.2 3a7 7 0 0 0 9.8 9.8z"/></svg>') +
+      themeCardHtml("system", "跟随系统", "跟着电脑深浅色自动变", svgOpen + '<rect x="3" y="4" width="18" height="12" rx="2"/><path d="M8 20h8M12 16v4"/></svg>') +
+      "</div>";
+  }
+
+  function refreshThemeCards() {
+    var root = document.getElementById("stContent");
+    if (!root) return;
+    var mode = themeMode();
+    var cards = root.querySelectorAll("[data-theme-pick]");
+    for (var i = 0; i < cards.length; i++) {
+      var on = cards[i].getAttribute("data-theme-pick") === mode;
+      cards[i].classList.toggle("is-active", on);
+      cards[i].setAttribute("aria-pressed", on ? "true" : "false");
+    }
+    var hint = document.getElementById("stThemeHint");
+    if (hint) hint.textContent = themeHintText();
+  }
+
+  function ensureThemeSubscribed() {
+    if (themeSubscribed) return;
+    var tc = themeCtrl();
+    if (tc && typeof tc.subscribe === "function") {
+      themeSubscribed = true;
+      tc.subscribe(function () {
+        if (isSettingsOpen() && currentTab === "general") refreshThemeCards();
+      });
+    }
+  }
+
+  function currentVerText() {
+    var st = null, b = bridge();
+    try { if (b && typeof b.getState === "function") st = b.getState(); } catch (e) {}
+    var v = (st && st.version) || (st && st.data && st.data.version) || "1.5.1";
+    v = String(v);
+    return v.charAt(0) === "v" ? v : ("v" + v);
+  }
+
+  function fmtCheckTime(iso) {
+    var d = iso ? new Date(iso) : null;
+    if (!d || isNaN(d.getTime())) d = new Date();
+    function p(n) { return (n < 10 ? "0" : "") + n; }
+    return p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " + p(d.getHours()) + ":" + p(d.getMinutes()) + ":" + p(d.getSeconds());
+  }
+
+  function renderUpdateResultHtml() {
+    if (updateState.loading) {
+      return '<div class="st-update-box st-update-loading"><span class="st-spin" aria-hidden="true"></span><span>正在连接 GitHub 检查最新版本，请稍候…</span></div>';
+    }
+    if (updateState.error) {
+      return '<div class="st-update-box st-update-err"><b>本次检查没有完成</b><p>' + esc(updateState.error) + "</p></div>";
+    }
+    var r = updateState.result;
+    if (!r) {
+      return '<div class="st-update-box st-update-idle">点右上角「检查更新」，查询 GitHub 仓库里是否有比你现在（' + esc(currentVerText()) + '）更新的版本。</div>';
+    }
+    var checkedLbl = "检查时间 " + fmtCheckTime(r.checked_at);
+    var commitLine = "";
+    if (r.commit_sha || r.commit_message) {
+      commitLine = '<div class="st-update-meta">最新提交：' + (r.commit_sha ? "<span class=\"st-mono\">" + esc(r.commit_sha) + "</span>" : "") +
+        (r.commit_message ? (r.commit_sha ? " · " : "") + esc(r.commit_message) : "") + "</div>";
+    }
+    if (r.update_available) {
+      return '<div class="st-update-box st-update-new" id="stUpdateResultBox" data-state="update">' +
+        '<div class="st-update-title">发现新版本 <span class="st-ver-pill">v' + esc(r.latest_version) + '</span><span class="st-ver-old">当前 v' + esc(r.current_version || r.latest_version) + "</span></div>" +
+        commitLine +
+        '<div class="st-update-ops">' +
+          '<button type="button" class="btn small primary" id="stCopyUpdBtn" data-stact="copy-update-prompt">复制给 AI 帮我更新</button>' +
+          '<a class="link-btn" href="' + esc(r.repo_url || "https://github.com/TAROLRO/workbuddy-toolbox") + '" target="_blank" rel="noopener noreferrer">去 GitHub 看看 →</a>' +
+        "</div>" +
+        '<div class="st-update-tip">点左边按钮复制一段更新说明，粘贴到 WorkBuddy 对话里发送，AI 会帮你下载并装好（不会动你的账号与配置）。</div>' +
+      "</div>" +
+      '<div class="st-update-time">' + esc(checkedLbl) + "</div>";
+    }
+    var okTitle = r.local_ahead
+      ? ("本机已是最新（当前 v" + esc(r.current_version) + "，比 GitHub 上的 v" + esc(r.latest_version) + " 更新）")
+      : ("已是最新版本（v" + esc(r.current_version) + "）");
+    return '<div class="st-update-box st-update-ok" id="stUpdateResultBox" data-state="ok">' +
+      '<div class="st-update-title">' + okTitle + "</div>" +
+      commitLine +
+    "</div>" +
+    '<div class="st-update-time">' + esc(checkedLbl) + "</div>";
+  }
+
+  function refreshUpdateBoxOnly() {
+    var box = document.getElementById("stUpdateResult");
+    if (box) box.innerHTML = renderUpdateResultHtml();
+    var btn = document.getElementById("stCheckUpdateBtn");
+    if (btn) {
+      btn.disabled = !!updateState.loading;
+      btn.textContent = updateState.loading ? "正在检查…" : (updateState.result || updateState.error ? "重新检查" : "检查更新");
+    }
+    var cv = document.getElementById("stCurVer");
+    if (cv && updateState.result && updateState.result.current_version) cv.textContent = "v" + updateState.result.current_version;
+  }
+
+  function runCheckUpdate() {
+    if (updateState.loading) return;
+    var b = bridge();
+    if (!b || typeof b.postAction !== "function") {
+      toast("本地服务连接未就绪，请稍后重试", "err");
+      return;
+    }
+    updateState.loading = true;
+    updateState.error = "";
+    refreshUpdateBoxOnly();
+    Promise.resolve(b.postAction({ action: "settings_check_update" })).then(function (d) {
+      updateState.loading = false;
+      if (d && d.ok) {
+        updateState.result = d;
+        updateState.error = "";
+        toast(d.report || "更新检查完成", d.update_available ? "warn" : "ok");
+      } else {
+        updateState.result = null;
+        updateState.error = (d && d.error && d.error.message) || "检查更新失败，请稍后重试";
+        toast(updateState.error, "err");
+      }
+      refreshUpdateBoxOnly();
+    }, function (err) {
+      updateState.loading = false;
+      updateState.result = null;
+      updateState.error = "连接本地服务失败：" + String(err && err.message || err || "");
+      toast(updateState.error, "err");
+      refreshUpdateBoxOnly();
+    });
+  }
+
+  function buildUpdatePrompt() {
+    var r = updateState.result || {};
+    var ver = r.latest_version ? ("（版本 v" + r.latest_version + "）") : "";
+    return "请帮我把本机 WorkBuddy 工具箱插件更新到 GitHub 最新版" + ver + "（私有仓库 " +
+      (r.repo || "TAROLRO/workbuddy-toolbox") + " 的 " + (r.branch || "main") +
+      " 分支）。要求：1）先拉取最新提交（推送/拉取时绕过本机失效代理 127.0.0.1:56969 直连 GitHub，用 gh auth git-credential 凭据），核对仓库里的 plugin.json 版本号；" +
+      "2）跑官方 validate_plugin.py 与 register_plugin.py 更新本地 marketplace 注册，并同步到插件缓存目录 cache/workbuddy-plugins-local/workbuddy-toolbox/<新版本号>、更新 installed_plugins.json 的 version 与 installPath（保留旧版本目录）；" +
+      "3）用 PowerShell 的 Stop-ScheduledTask / Start-ScheduledTask 平滑重启 WorkBuddyToolbox-Web 和 WorkBuddyToolbox-Daemon（不要在 Bash 里运行 schtasks.exe，不要重启 WorkBuddy 桌面客户端），确认 http://127.0.0.1:8765/api/health 返回新版本号。" +
+      "注意：绝不修改我的 ~/.workbuddy/toolbox/config.json 设置、账号快照或会话数据，完成后告诉我当前版本号。";
+  }
+
+  function legacyExecCopy(text) {
+    try {
+      var ta = document.createElement("textarea");
+      ta.value = text;
+      ta.style.cssText = "position:fixed;left:-9999px;top:0;opacity:0;pointer-events:none;";
+      document.body.appendChild(ta);
+      ta.select();
+      var ok = !!document.execCommand("copy");
+      document.body.removeChild(ta);
+      return ok;
+    } catch (e) { return false; }
+  }
+
+  function copyText(text) {
+    var b = bridge();
+    var p = (b && typeof b.copyText === "function") ? Promise.resolve(b.copyText(text)) : null;
+    if (!p) {
+      return new Promise(function (resolve) {
+        if (legacyExecCopy(text)) { resolve(true); return; }
+        if (navigator.clipboard && navigator.clipboard.writeText) {
+          navigator.clipboard.writeText(text).then(function () { resolve(true); }, function () { resolve(false); });
+        } else resolve(false);
+      });
+    }
+    // 防止个别嵌入 WebView 权限弹窗挂起导致按钮一直无反馈：1.5 秒未返回则尝试一次传统复制兜底
+    var timeoutP = new Promise(function (resolve) {
+      setTimeout(function () { resolve(legacyExecCopy(text)); }, 1500);
+    });
+    return Promise.race([p.catch(function () { return legacyExecCopy(text); }), timeoutP]);
+  }
+
+  function copyUpdatePrompt(btn) {
+    copyText(buildUpdatePrompt()).then(function (ok) {
+      if (ok) {
+        toast("更新说明已复制，粘贴到对话里发给我就能帮你更新", "ok");
+        if (btn && document.contains(btn)) {
+          var old = btn.textContent;
+          btn.textContent = "已复制 ✓";
+          setTimeout(function () { if (document.contains(btn)) btn.textContent = old; }, 1800);
+        }
+      } else {
+        toast("浏览器限制了自动复制，请点「去 GitHub 看看」手动更新", "err");
+      }
+    });
+  }
+
   /* ---------------- 弹窗骨架 ---------------- */
 
   function buildSettingsDom() {
@@ -191,6 +424,12 @@
     document.getElementById("stContent").addEventListener("click", function (e) {
       var t = e.target;
       if (!t || !t.closest) return;
+      var tp = t.closest("[data-theme-pick]");
+      if (tp) {
+        setThemeMode(tp.getAttribute("data-theme-pick"));
+        refreshThemeCards();
+        return;
+      }
       var card = t.closest(".st-mode-card");
       if (card) {
         var grp = card.parentNode;
@@ -208,6 +447,8 @@
       if (!actBtn) return;
       var act = actBtn.getAttribute("data-stact");
       if (act === "save") handleSave(actBtn);
+      else if (act === "check-update") runCheckUpdate();
+      else if (act === "copy-update-prompt") copyUpdatePrompt(actBtn);
       else if (act === "open-overview") { closeSettings(); goView("overview"); }
       else if (act === "open-accounts") { closeSettings(); goView("accounts"); }
       else if (act === "open-insights") { closeSettings(); goView("insights"); }
@@ -232,7 +473,7 @@
   function switchTab(tabKey) {
     var found = null;
     for (var i = 0; i < TABS.length; i++) if (TABS[i].key === tabKey) found = TABS[i];
-    if (!found) tabKey = "overview";
+    if (!found) tabKey = "general";
     if (draft) readDomIntoDraft(draft, document.getElementById("stContent"));
     currentTab = tabKey;
     lastTab = tabKey;
@@ -254,7 +495,25 @@
 
     var box = document.getElementById("stContent");
     var html = "";
-    if (currentTab === "overview") {
+    if (currentTab === "general") {
+      html =
+        '<div class="st-sec"><h4 class="st-sec-title">主题</h4>' +
+          '<p class="st-sec-desc">选一下马上换肤，并自动记在这台电脑上。选「跟随系统」时，电脑切换深浅色后这里也会自动跟着变。</p>' +
+          themeGroupHtml() +
+          '<div class="st-theme-hint" id="stThemeHint">' + esc(themeHintText()) + "</div></div>" +
+        '<div class="st-sec"><h4 class="st-sec-title">检查更新</h4>' +
+          '<div class="st-card st-update-card">' +
+            '<div class="st-update-head">' +
+              '<div class="st-update-ver">当前版本 <b id="stCurVer">' + esc(updateState.result && updateState.result.current_version ? ("v" + updateState.result.current_version) : currentVerText()) + '</b></div>' +
+              '<div class="st-update-actions">' +
+                '<a class="link-btn" href="https://github.com/TAROLRO/workbuddy-toolbox" target="_blank" rel="noopener noreferrer">GitHub 仓库 →</a>' +
+                '<button type="button" class="btn primary" id="stCheckUpdateBtn" data-stact="check-update"' + (updateState.loading ? " disabled" : "") + '>' +
+                  (updateState.loading ? "正在检查…" : (updateState.result || updateState.error ? "重新检查" : "检查更新")) + "</button>" +
+              "</div>" +
+            "</div>" +
+            '<div id="stUpdateResult" class="st-update-wrap">' + renderUpdateResultHtml() + "</div>" +
+          "</div></div>";
+    } else if (currentTab === "overview") {
       html = '<div class="st-sec"><h4 class="st-sec-title">自动任务（后台自动帮你做）</h4>' +
         '<p class="st-sec-desc">这里的开关管后台自动执行；总览页面的手动按钮任何时候都能点。</p>' +
         '<div class="st-card">' +
@@ -385,7 +644,7 @@
   function openSettings(tabKey) {
     buildSettingsDom();
     var mask = document.getElementById("stMask");
-    var target = tabKey || lastTab || "overview";
+    var target = tabKey || lastTab || "general";
     draft = clone(getConfig());
     switchTab(target);
     mask.hidden = false;
@@ -637,6 +896,7 @@
   function bindEntry() {
     buildSettingsDom();
     buildGuideDom();
+    ensureThemeSubscribed();
     var btn = document.getElementById("openSettingsBtn");
     if (btn && !btn.__stBound) {
       btn.__stBound = true;
