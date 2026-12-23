@@ -40,7 +40,7 @@
 
 **对话与接力**
 
-- 对话迁移：把对话连同空间、长期记忆、连接器、自动化任务一起迁到另一个账号，可回滚。
+- 对话迁移工作台（v1.4.0）：移动归属与真复制副本分离（复制生成新会话 ID、源保留、继承历史不计入 Token/积分统计）；会话护照与血缘账本（跨账号来源追踪、内容指纹三口径计数、五态差异与无损快进、历史清单自动回填）；会话分组随切随迁（手动切号/积分接力独立触发器、冲突策略与随附包按组精细设置）；按批次哈希守卫回滚与「仅重试切换」。
 - 积分接力：按「临期优先」给账号排序，余额不足时把当前对话交接给下一个账号并切换。
 - 自动接力（默认关闭）：由守护进程定时检查余额并接力。
 
@@ -157,7 +157,7 @@ git pull
 - 插件方式：`skills\workbuddy-toolbox\scripts\wb_toolbox.py`（对话里由技能调用）
 - 独立工具：`%LOCALAPPDATA%\WorkBuddyToolbox\scripts\wb_toolbox.py`
 
-**面板**：四个页面——总览、账号与接力、上下文洞察、对话迁移。危险操作（切换、迁移、回滚、移除）都有确认弹窗，默认焦点在「取消」。
+**面板**：四个主页面——总览、账号与接力、上下文洞察、对话迁移（内含「迁移工作台 / 血缘账本 / 分组与随迁 / 任务与回滚」四个二级页签）。危险操作（切换、迁移、复制、回滚、接力）都有确认弹窗，默认焦点在「取消」，未勾选任何对话时绝不执行迁移。
 
 **命令行**（输出 JSON，用 `ok` 判断成败）：
 
@@ -172,11 +172,14 @@ git pull
 | `search <关键词...>` | 跨全部账号搜对话正文（`--all` 不限时间，`--sid` 列出某会话消息） |
 | `accounts list` | 已绑定账号与当前登录账号 |
 | `accounts bind <名字>` | 把当前登录账号存成快照 |
-| `accounts switch <名字>` | 切换到指定账号（会重启 WorkBuddy） |
+| `accounts switch <名字> [--follow-groups\|--no-follow-groups]` | 切换到指定账号（会重启 WorkBuddy；默认跟随开启手动切号规则的分组） |
 | `accounts probe <名字>` | 只重新检查一个账号 |
 | `accounts login start --account <名字>` | 发起重新登录，拿到授权链接后用 `login poll <loginId>` 轮询 |
-| `sessions list` / `sessions migrate --to <账号> --all` | 对话列表 / 迁移 |
-| `sessions rollback` | 回滚最近一次迁移 |
+| `sessions list` / `sessions migrate --to <账号> --ids ... [--mode move\|copy]` | 对话列表 / 移动归属或复制副本 |
+| `sessions rollback [--op-id ID\|--manifest 路径] [--dry-run]` | 按批次哈希守卫回滚（可指定任意批次或预演） |
+| `lineage overview` / `lineage passport <ID>` / `lineage scan` / `lineage diff --a A --b B` | 三口径血缘账本 / 会话护照 / 重算指纹 / 五态差异对比 |
+| `lineage fast-forward --from-sid A --to-sid B` / `lineage batches` | 线性领先副本无损快进落后副本 / 批次列表 |
+| `groups list` / `groups save --json ...` / `groups preview` / `groups run` / `groups delete <ID>` | 会话分组规则增删查、预演与立即同步到目标（不切登录态） |
 | `pool` / `relay plan` | 积分池与接力顺序 |
 | `doctor --online` | 环境与链路自检 |
 | `ui start` / `ui status` / `ui stop` | 面板服务 |
@@ -186,7 +189,7 @@ git pull
 ## 数据与隐私
 
 - 账号快照：`~/.workbuddy/toolbox/accounts/`；备份：`~/.workbuddy/toolbox/backups/`；日志：`~/.workbuddy/toolbox/logs/`
-- 数据文件：`insights.db`（上下文洞察与全文检索索引，只存本地转录的统计与提取出的用户/助手文本）、`travel-auto.json`（自动旅行的待领取记录与最近结果）、`config.json`（开关与每日触发时间）
+- 数据文件：`lineage.db`（对话血缘、内容哈希、分组规则与批次的 sidecar 账本，不改 WorkBuddy 原生表结构）、`recycle/`（回滚时移入回收的克隆文件，可恢复，不物理删除）、`insights.db`（上下文洞察与全文检索索引，只存本地转录的统计与提取出的用户/助手文本）、`travel-auto.json`（自动旅行的待领取记录与最近结果）、`config.json`（开关与每日触发时间）
 - 令牌只在内存里解密用于请求官方接口，不打印、不写日志。面板接口不返回任何令牌。
 - 备份文件里含登录态，**不要外发或提交到仓库**。
 - 切换账号时会把服务端轮换后的新令牌重新封装写回该账号自己的快照（用客户端同一套本机密钥），全程不产生明文落盘。
@@ -205,6 +208,7 @@ workbuddy-toolbox/
 │  ├─ references/errors.md              错误码与处理方式
 │  ├─ scripts/wb_toolbox.py             主程序：命令行 + 本地服务 + 账号/签到/迁移/接力
 │  ├─ scripts/wb_insights.py            上下文洞察的本机统计
+│  ├─ scripts/wb_lineage.py             血缘账本、指纹五态、复制/移动引擎、分组随迁与哈希回滚
 │  └─ web/                              面板前端（index.html + app.js + app.css）
 ├─ docs/screenshots/                    README 截图
 ├─ docs/mock/                           截图用的演示页面与生成脚本（数据全部虚构）

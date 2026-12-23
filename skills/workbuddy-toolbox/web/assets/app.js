@@ -7,7 +7,8 @@
     query: "", sort: "time", convTab: "top", pendingSelect: "", pendingUid: "", sessionsReq: 0,
     fromUid: "", toName: "", sessions: [], sessionsUid: "", sessionsLoading: false, sessionsError: "",
     reqSeq: 0, watch: null, login: null, loginBusy: false,
-    cardMode: "checkin", travel: null, travelAt: 0, travelLoading: false, travelError: "", travelSeq: 0
+    cardMode: "checkin", travel: null, travelAt: 0, travelLoading: false, travelError: "", travelSeq: 0,
+    relayChecked: new Set(), relayScope: "picked", relayMode: "move", relayUid: "", relaySessions: []
   };
   var lastLoadedAt = 0;
   var lastInsAt = 0;
@@ -16,7 +17,7 @@
     overview: { title: "总览", sub: "积分、签到与用量一览" },
     accounts: { title: "账号与接力", sub: "绑定、切换账号，管理积分池与接力顺序" },
     insights: { title: "上下文洞察", sub: "本机全部会话的用量、构成与活动分布" },
-    migration: { title: "对话迁移", sub: "把对话连同数据迁移到另一个绑定账号" }
+    migration: { title: "对话迁移", sub: "移动/复制会话、血缘护照与分组随切随迁" }
   };
 
   var EXTRA_LABEL = {
@@ -205,6 +206,7 @@
       $("#modalMsg").textContent = text;
       ok.textContent = okText || "确认";
       mask.setAttribute("data-danger", danger ? "1" : "0");
+      mask.style.zIndex = "95";
       mask.classList.add("show");
       function done(v) {
         mask.classList.remove("show");
@@ -223,6 +225,49 @@
       mask.addEventListener("click", onMask);
       document.addEventListener("keydown", onKey);
       (danger ? cancel : ok).focus();
+    });
+  }
+
+  // 带可勾选项的确认框：返回 Promise<{ok:boolean, checked:boolean}>
+  function uiConfirmCheck(text, okText, checkboxLabel, defaultChecked, danger) {
+    return new Promise(function (resolve) {
+      var mask = $("#modalMask"), ok = $("#modalOk"), cancel = $("#modalCancel");
+      var old = $("#modalExtraCheck"); if (old) old.remove();
+      $("#modalMsg").textContent = text;
+      ok.textContent = okText || "确认";
+      var wrap = document.createElement("label");
+      wrap.className = "check-label mg-modal-check";
+      wrap.id = "modalExtraCheck";
+      wrap.style.marginTop = "12px";
+      wrap.style.display = "flex";
+      var cb = document.createElement("input");
+      cb.type = "checkbox"; cb.className = "chk"; cb.checked = !!defaultChecked;
+      wrap.appendChild(cb);
+      var sp = document.createElement("span");
+      sp.textContent = checkboxLabel || "本次同时按规则随迁分组会话";
+      wrap.appendChild(sp);
+      $("#modalMsg").parentNode.insertBefore(wrap, $("#modalMsg").nextSibling);
+      mask.setAttribute("data-danger", danger ? "1" : "0");
+      mask.style.zIndex = "95";
+      mask.classList.add("show");
+      function done(v) {
+        mask.classList.remove("show");
+        if (wrap.parentNode) wrap.parentNode.removeChild(wrap);
+        ok.removeEventListener("click", onOk);
+        cancel.removeEventListener("click", onNo);
+        mask.removeEventListener("click", onMask);
+        document.removeEventListener("keydown", onKey);
+        resolve({ ok: v, checked: !!cb.checked });
+      }
+      function onOk() { done(true); }
+      function onNo() { done(false); }
+      function onMask(e) { if (e.target === mask) done(false); }
+      function onKey(e) { if (e.key === "Escape") done(false); }
+      ok.addEventListener("click", onOk);
+      cancel.addEventListener("click", onNo);
+      mask.addEventListener("click", onMask);
+      document.addEventListener("keydown", onKey);
+      (danger === false ? ok : cancel).focus();
     });
   }
 
@@ -260,7 +305,7 @@
   }
 
   var SWITCH_STAGE_FALLBACK = {
-    queued: "排队中", closing: "正在关闭客户端", writing: "正在写入登录态",
+    queued: "排队中", closing: "正在关闭客户端", transferring: "正在随迁分组会话", writing: "正在写入登录态",
     launching: "正在启动客户端", verifying: "等待客户端确认登录", done: "已完成", failed: "失败"
   };
   function stageLabel(st) {
@@ -1180,22 +1225,20 @@
     state.pendingSelect = sid || "";
     state.pendingUid = uid || "";
     if (uid) state.fromUid = uid;
-    var fromSel = $("#migrateFrom");
-    if (fromSel && state.fromUid) fromSel.value = state.fromUid;
-    renderRouteMeta();
+    MG.tab = "workbench";
     try {
-      history.replaceState(null, "", "?view=migration&from=" + encodeURIComponent(state.fromUid || "") +
+      history.replaceState(null, "", "?view=migration&mtab=workbench&from=" + encodeURIComponent(state.fromUid || "") +
         (sid ? "&sel=" + encodeURIComponent(sid) : ""));
     } catch (e) {}
     setView("migration");
-    loadSessions(state.fromUid, true);
+    syncWbFromToInputs();
+    if (state.fromUid) loadSessions(state.fromUid, true);
   }
 
   function applyPendingSelect() {
     var sid = state.pendingSelect;
     if (!sid) return;
-    if (state.sessionsLoading) return;                       // 列表还在加载，等它稳定
-    // 列表还没切到目标账号时不消费待预选状态，否则会被上一份（别的账号）列表误判为「找不到」
+    if (state.sessionsLoading) return;
     if (state.pendingUid && state.sessionsUid && String(state.sessionsUid) !== String(state.pendingUid)) return;
     var all = state.sessions || [];
     if (!all.length) return;
@@ -1205,17 +1248,16 @@
     state.pendingUid = "";
     if (!hit) { showToast("这条对话不在当前来源账号的列表里，已跳到迁移页。", "info"); return; }
     state.checked.add(hit.id);
+    MG.idempotencyKey = newIdemKey();
     renderSessions();
-    var boxes = $$(".sess-check");
-    for (var j = 0; j < boxes.length; j++) {
-      if (String(boxes[j].getAttribute("data-id")) !== String(hit.id)) continue;
-      var row = boxes[j].closest(".sess-row");
-      if (row) {
-        row.classList.add("flash");
-        if (row.scrollIntoView) row.scrollIntoView({ block: "center" });
-      }
-      break;
+    renderPrecheck();
+    schedulePrecheck(30);
+    var row = document.querySelector('.mg-cand-row[data-row-sid="' + cssEsc(hit.id) + '"]');
+    if (row) {
+      row.classList.add("flash");
+      if (row.scrollIntoView) row.scrollIntoView({ block: "center" });
     }
+    showToast("已加入草稿：" + (hit.title || hit.id), "ok");
   }
 
   /* ---------- 渲染：账号与接力 ---------- */
@@ -1328,99 +1370,308 @@
     return ((state.data && state.data.accounts) || []).filter(function (a) { return !a.active; });
   }
 
+  /* ================= 对话迁移 v1.4 模块 ================= */
+  var MG = {
+    tab: "workbench", mode: "copy", filter: "all", sort: "time",
+    decisions: {}, extras: { spaces: true, memory: false, connectors: true, automations: false, cloud_mapping: false },
+    confirmMap: false, precheck: null, preMap: {}, precheckLoading: false, precheckSeq: 0, precheckTimer: null,
+    idempotencyKey: "", wbGroups: null, wbGroupsLoading: false, wbInflightUid: "", wbLoadedAt: 0,
+    overview: null, overviewLoading: false, confFilter: "all", sameTitleOnly: false, ledgerQuery: "", scanTimer: null,
+    passport: { key: "", loadedKey: "", data: null, a: "", b: "" },
+    groups: [], groupsLoaded: false, gSelectedId: "", gDraft: null, gDirty: false,
+    gPreview: null, gPreviewLoading: false, gPreviewSeq: 0, gOverrides: {},
+    addPick: null, addSessions: [], addUid: "", addQuery: "",
+    batches: null, batchSummary: {}, histFilter: "all", histQuery: "", highlightOp: "", rollbackRef: null,
+    relayGroups: null, relayGroupsAt: 0, pendingPassport: ""
+  };
+  MG.idempotencyKey = newIdemKey();
+  window.__WBT_MG = MG;
+
+  function cssEsc(s) {
+    if (window.CSS && window.CSS.escape) return window.CSS.escape(String(s));
+    return String(s == null ? "" : s).replace(/\\/g, "\\\\").replace(/"/g, '\\"');
+  }
+  function newIdemKey() { return "draft_" + Date.now() + "_" + Math.random().toString(36).slice(2, 11); }
+  function deepCopy(o) { return JSON.parse(JSON.stringify(o == null ? {} : o)); }
+  function shortId(s) { s = String(s || ""); return s.length > 10 ? s.slice(0, 8) + "…" : s; }
+  function postAction(payload) {
+    return req("/api/action", {
+      method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload)
+    });
+  }
+  function confClass(c) {
+    return c === "observed" ? "observed" : (c === "manifest" ? "manifest" : (c === "inferred" ? "inferred" : "unknown"));
+  }
+  function confChipHtml(f) {
+    var c = (f && f.origin_confidence) || "unknown";
+    var lbl = (f && f.origin_confidence_label) || { observed: "实时观测", manifest: "清单回溯", inferred: "指纹推测", unknown: "来源未知" }[c] || "来源未知";
+    return '<span class="chip conf-chip ' + confClass(c) + '">' + esc(lbl) + "</span>";
+  }
+  function originKindText(r) {
+    if (r && r.transport === "cloud") return "云端";
+    var k = (r && r.origin_kind) || "";
+    if (k === "copy" || (r && r.is_clone)) return "复制而来";
+    if (k === "move") return "移动归属";
+    if (k === "fast_forward") return "快进更新";
+    return "原始 / 直接";
+  }
+  function pairSid(x) { return typeof x === "string" ? x : (x && (x.sid || x.id)) || ""; }
+  function kindLabel(k) {
+    k = String(k || "");
+    if (k === "fast_forward") return "快进更新";
+    if (k === "group_follow" || k === "group_manual" || k === "group_switch" || k.indexOf("group") === 0) return "分组随迁";
+    if (k === "relay" || k.indexOf("relay") === 0) return "积分接力";
+    if (k === "legacy_manifest") return "历史清单";
+    if (k === "copy" || k === "manual") return "手动迁移";
+    return "手动迁移";
+  }
+  function extraFlags() {
+    return {
+      spaces: !!MG.extras.spaces, memory: !!MG.extras.memory, connectors: !!MG.extras.connectors,
+      automations: !!MG.extras.automations, cloud_mapping: !!MG.extras.cloud_mapping
+    };
+  }
+
+  function allBoundAccounts() {
+    var d = state.data || {}, out = [], seen = {};
+    (d.accounts || []).forEach(function (a) {
+      var k = String(a.uid || a.name || "");
+      if (!k || seen[k]) return;
+      seen[k] = true;
+      out.push({ name: a.name || "", uid: a.uid || "", nickname: a.nickname || "", active: !!a.active, state: a.state || "" });
+    });
+    poolAccounts(d).forEach(function (a) {
+      if (a.bound === false) return;
+      var k = String(a.uid || a.name || "");
+      if (!k || seen[k]) return;
+      seen[k] = true;
+      out.push({ name: a.name || "", uid: a.uid || "", nickname: a.nickname || "", active: !!a.active, state: acctState(a) });
+    });
+    return out;
+  }
+  function boundAccountByName(name) {
+    var list = allBoundAccounts();
+    for (var i = 0; i < list.length; i++) if (list[i].name === name) return list[i];
+    return null;
+  }
+  function activeLocalUid() {
+    var d = state.data || {};
+    if (d.account && d.account.uid) return d.account.uid;
+    var locs = localAccounts();
+    for (var i = 0; i < locs.length; i++) if (locs[i].active) return locs[i].uid;
+    return locs.length ? locs[0].uid : "";
+  }
+
   function renderSelects(d) {
+    d = d || state.data || {};
     var pool = d.pool || {};
-    var targets = boundTargets();
-
-    // 来源：本机所有留有会话的账号（含未绑定）
-    var fromSel = $("#migrateFrom");
-    var locals = localAccounts().filter(function (a) { return a.session_count > 0; });
+    // 工作台来源：本机全部 local 账号（含未绑定）
+    var fromSel = $("#wbFrom"), toSel = $("#wbTo");
+    var locals = localAccounts().slice();
+    locals.sort(function (a, b) { return (b.active ? 1 : 0) - (a.active ? 1 : 0) || Number(b.session_count || 0) - Number(a.session_count || 0); });
     if (fromSel) {
-      var prevFrom = state.fromUid || fromSel.value;
-      fromSel.innerHTML = locals.length ? locals.map(function (a) {
+      var optsFrom = locals.length ? locals.map(function (a) {
         var tag = a.bound ? "" : " · 未绑定";
-        return '<option value="' + esc(a.uid) + '">' + esc(a.label || a.name || a.uid) + "（" + a.session_count + " 个对话" + tag + "）</option>";
-      }).join("") : '<option value="">本机没有可迁移的对话</option>';
-      var keep = locals.some(function (a) { return String(a.uid) === String(prevFrom); });
-      if (!keep) {
-        var cur = locals.filter(function (a) { return a.active; })[0] || locals[0];
-        prevFrom = cur ? cur.uid : "";
+        return '<option value="' + esc(a.uid) + '">' + esc(a.label || a.name || a.uid) + "（" + (a.session_count || 0) + " 个" + tag + "）</option>";
+      }).join("") : '<option value="">本机没有 local 账号记录</option>';
+      if (fromSel.innerHTML !== optsFrom) fromSel.innerHTML = optsFrom;
+      var curFrom = state.fromUid;
+      if (locals.length && (!curFrom || !locals.some(function (a) { return String(a.uid) === String(curFrom); }))) {
+        var def = locals.filter(function (a) { return a.active; })[0] || locals.filter(function (a) { return Number(a.session_count) > 0; })[0] || locals[0];
+        curFrom = def ? def.uid : "";
+        state.fromUid = curFrom;
       }
-      fromSel.value = prevFrom;
-      state.fromUid = prevFrom;
+      if (fromSel.value !== curFrom) fromSel.value = curFrom;
     }
-
-    // 目标：已绑定且非当前登录的账号
-    var toSel = $("#migrateTo");
+    // 目标：所有已绑定账号（含当前登录号，便于从未绑定历史号复制回当前号）
+    var targets = allBoundAccounts();
     if (toSel) {
-      var prevTo = state.toName || toSel.value;
-      var opts = targets.map(function (a) {
-        return '<option value="' + esc(a.name) + '">' + esc(a.name) + (a.nickname ? "（" + esc(a.nickname) + "）" : "") + "</option>";
-      }).join("");
-      toSel.innerHTML = (targets.length ? "" : '<option value="">先绑定另一个账号</option>') + opts;
-      if (targets.some(function (a) { return a.name === prevTo; })) {
-        toSel.value = prevTo;
-      } else if (targets.length) {
-        toSel.value = targets[0].name;
+      var optsTo = targets.length ? targets.map(function (a) {
+        return '<option value="' + esc(a.name) + '">' + esc(a.name) + (a.nickname ? "（" + esc(a.nickname) + "）" : "") + (a.active ? " · 当前登录" : "") + "</option>";
+      }).join("") : '<option value="">请先在「账号与接力」绑定目标账号</option>';
+      if (toSel.innerHTML !== optsTo) toSel.innerHTML = optsTo;
+      var curTo = state.toName;
+      var found = targets.filter(function (a) { return a.name === curTo; })[0];
+      if (!found && targets.length) {
+        var defT = targets.filter(function (a) { return String(a.uid) !== String(state.fromUid); })[0] || targets[0];
+        curTo = defT ? defT.name : "";
+        state.toName = curTo;
       }
-      state.toName = toSel.value || "";
+      if (toSel.value !== curTo) toSel.value = curTo;
     }
 
     renderRouteMeta();
+    syncWbStaticControls();
 
     var relaySel = $("#relayTo");
-    var prevRelay = relaySel.value;
-    var head = pool.recommended_next ? "自动：接力下一站（" + pool.recommended_next + "）" : "自动按临期优先选择";
-    relaySel.innerHTML = '<option value="">' + esc(head) + "</option>" + targets.map(function (a) {
-      return '<option value="' + esc(a.name) + '">' + esc(a.name) + (a.nickname ? "（" + esc(a.nickname) + "）" : "") + "</option>";
-    }).join("");
-    if (prevRelay && targets.some(function (a) { return a.name === prevRelay; })) relaySel.value = prevRelay;
+    if (relaySel) {
+      var nonActive = targets.filter(function (a) { return !a.active; });
+      var rHead = pool.recommended_next ? "自动：接力下一站（" + pool.recommended_next + "）" : "自动按临期优先选择";
+      var optsR = '<option value="">' + esc(rHead) + "</option>" + (nonActive.length ? nonActive : targets).map(function (a) {
+        return '<option value="' + esc(a.name) + '">' + esc(a.name) + (a.nickname ? "（" + esc(a.nickname) + "）" : "") + "</option>";
+      }).join("");
+      if (relaySel.innerHTML !== optsR) relaySel.innerHTML = optsR;
+    }
+    syncGroupPreviewSelects();
   }
 
   function renderRouteMeta() {
-    var from = accountByUid(state.fromUid);
-    var toName = state.toName;
-    var toAcc = boundTargets().filter(function (a) { return a.name === toName; })[0];
-    var fm = $("#fromMeta"), tm = $("#toMeta"), hint = $("#routeHint"), note = $("#routeNote");
-    if (fm) {
-      fm.innerHTML = from
-        ? (from.active ? '<span class="dot live"></span>当前登录' : (from.bound ? '<span class="dot"></span>已绑定' : '<span class="dot warn"></span>未绑定（仅本机记录）')) +
-          " · " + from.session_count + " 个对话" + (from.last_updated_text ? " · 最近 " + esc(String(from.last_updated_text).slice(5, 16)) : "")
-        : "—";
+    var from = accountByUid(state.fromUid), toAcc = boundAccountByName(state.toName);
+    var pill = $("#wbRoutePill"), meta = $("#wbRouteMeta");
+    var fromLabel = from ? (from.label || from.name || from.uid) : (state.fromUid ? shortId(state.fromUid) : "未选来源");
+    var toLabel = toAcc ? (toAcc.name + (toAcc.nickname ? "（" + toAcc.nickname + "）" : "")) : (state.toName || "未选目标");
+    if (pill) pill.textContent = fromLabel + " → " + toLabel;
+    if (meta) {
+      meta.textContent = from
+        ? (from.active ? "当前登录" : (from.bound ? "已绑定" : "未绑定（仅本机记录）")) + " · " + (from.session_count || 0) + " 个本地对话"
+        : "来源为本地账号，目标为已绑定账号";
     }
-    if (tm) {
-      tm.innerHTML = toAcc
-        ? '<span class="dot"></span>已绑定' + (toAcc.nickname ? " · " + esc(toAcc.nickname) : "")
-        : "请先绑定另一个账号";
-    }
-    var same = from && toAcc && String(from.uid) === String(toAcc.uid);
-    if (hint) {
-      hint.textContent = same ? "来源与目标相同" : (from && toAcc ? "就绪：" + (from.label || from.name) + " → " + toAcc.name : "选择来源与目标账号");
-      hint.className = "chip " + (same ? "warn" : (from && toAcc ? "ok" : "plain"));
-    }
-    if (note) {
-      note.textContent = from && !from.bound
-        ? "「" + (from.label || from.name) + "」没有绑定登录态，但对话记录在本机数据库里，可以直接迁移到已绑定账号。迁移后用目标账号登录即可看到这些对话。"
-        : "来源可以是本机任意留有对话的账号（包括未绑定的历史账号）；目标必须是已绑定账号，迁移后用该账号登录即可看到。";
+    if (pill) pill.className = "mg-route-pill" + (from && toAcc && String(from.uid) === String(toAcc.uid) ? " mg-same" : "");
+  }
+
+  function syncWbFromToInputs() {
+    var f = $("#wbFrom"), t = $("#wbTo");
+    if (f && state.fromUid && f.value !== state.fromUid) f.value = state.fromUid;
+    if (t && state.toName && t.value !== state.toName) t.value = state.toName;
+    renderRouteMeta();
+  }
+
+  function syncWbStaticControls() {
+    $$("[data-wbmode]").forEach(function (b) { b.classList.toggle("active", b.getAttribute("data-wbmode") === MG.mode); });
+    $$("[data-wbfilter]").forEach(function (b) { b.classList.toggle("active", b.getAttribute("data-wbfilter") === MG.filter); });
+    var sort = $("#wbSort");
+    if (sort && sort.value !== MG.sort) sort.value = MG.sort;
+    var si = $("#wbSearch");
+    if (si && document.activeElement !== si && si.value !== MG.query) si.value = MG.query || "";
+    $$("[data-wbextra]").forEach(function (cb) {
+      var k = cb.getAttribute("data-wbextra");
+      cb.checked = !!MG.extras[k];
+    });
+    var cm = $("#wbConfirmMap");
+    if (cm) cm.checked = !!MG.confirmMap;
+  }
+
+  /* ---------- 二级页签与视图进入 ---------- */
+  function setMgTab(tab, skipUrl) {
+    if (["workbench", "ledger", "groups", "history"].indexOf(tab) < 0) tab = "workbench";
+    MG.tab = tab;
+    activateMgTab(tab);
+    if (!skipUrl) {
+      try {
+        var u = new URL(window.location.href);
+        u.searchParams.set("view", "migration");
+        u.searchParams.set("mtab", tab);
+        history.replaceState(null, "", u.pathname + u.search);
+      } catch (e) {}
     }
   }
 
-  function loadSessions(uid, force) {
+  function activateMgTab(tab) {
+    $$(".mg-subnav [data-mgtab]").forEach(function (b) {
+      b.classList.toggle("active", b.getAttribute("data-mgtab") === tab);
+      b.setAttribute("aria-selected", b.getAttribute("data-mgtab") === tab ? "true" : "false");
+    });
+    ["workbench", "ledger", "groups", "history"].forEach(function (k) {
+      var el = $("#mgPane-" + k);
+      if (el) el.hidden = k !== tab;
+    });
+    if (tab !== "ledger" && MG.scanTimer) { clearTimeout(MG.scanTimer); MG.scanTimer = null; }
+    if (tab === "workbench") {
+      renderSelects(state.data || {});
+      syncWbFromToInputs();
+      loadWbGroups(false);
+      if (state.fromUid) loadSessions(state.fromUid, false);
+      renderPrecheck();
+      schedulePrecheck(80);
+    } else if (tab === "ledger") {
+      if (MG.overview) renderLedger();
+      loadOverview(true);
+    } else if (tab === "groups") {
+      syncGroupPreviewSelects();
+      loadGroups(!MG.groupsLoaded).then(function () {
+        if (MG.groups.length || (MG.gDraft && MG.gDraft.group_id)) runGroupPreview({ skipSave: true, silent: true });
+        else renderGroupPreviewPlaceholder();
+      });
+    } else if (tab === "history") {
+      if (MG.batches) renderHistory();
+      loadBatches(true);
+    }
+  }
+
+  /* ---------- 左栏分组并入草稿 ---------- */
+  function loadWbGroups(force) {
+    if (MG.wbGroupsLoading) return Promise.resolve();
+    if (!force && MG.wbGroups) { renderWbGroupList(); return Promise.resolve(); }
+    MG.wbGroupsLoading = true;
+    return req("/api/groups").then(function (d) {
+      MG.wbGroupsLoading = false;
+      if (d && d.ok) MG.wbGroups = d.groups || [];
+      renderWbGroupList();
+    }).catch(function () {
+      MG.wbGroupsLoading = false;
+      renderWbGroupList();
+    });
+  }
+
+  function renderWbGroupList() {
+    var box = $("#wbGroupList");
+    if (!box) return;
+    var list = MG.wbGroups || [];
+    if (!list.length) {
+      box.innerHTML = '<div class="mg-mini-empty">' + (MG.wbGroups ? "暂无分组，可到「分组与随迁」新建。" : "暂无分组数据。") + "</div>";
+      return;
+    }
+    box.innerHTML = list.map(function (g) {
+      var n = Number(g.local_resolved_count != null ? g.local_resolved_count : (g.resolved_members || []).length || (g.resolved_count || 0));
+      return '<div class="mg-wb-grp-item">' +
+        '<div class="mg-wb-grp-name" title="' + esc(g.name) + '">' + esc(g.name) + "<small>" + n + " 个本地成员 · " + (g.mode === "move" ? "移动" : "复制") + "</small></div>" +
+        '<button type="button" class="btn small ghost" data-act="mg_draft_group" data-gid="' + esc(g.group_id) + '">并入草稿</button></div>';
+    }).join("");
+  }
+
+  function addGroupToDraft(gid) {
+    var g = (MG.wbGroups || []).filter(function (x) { return String(x.group_id) === String(gid); })[0];
+    if (!g) return;
+    var mems = (g.resolved_members || []).filter(function (m) { return m && m.sid && m.transport !== "cloud"; });
+    if (!mems.length) { showToast("分组「" + g.name + "」当前没有可并入的本地成员。", "info"); return; }
+    var added = 0;
+    mems.forEach(function (m) { if (!state.checked.has(m.sid)) { state.checked.add(m.sid); added++; } });
+    touchDraft();
+    renderSessions();
+    renderPrecheck();
+    schedulePrecheck(20);
+    showToast("已将分组「" + g.name + "」的 " + mems.length + " 个成员并入草稿" + (added < mems.length ? "（" + (mems.length - added) + " 个已在草稿中）" : "") + "。", "ok");
+  }
+
+  /* ---------- 候选列表与预检 ---------- */
+  function loadSessions(uid, force, opts) {
+    opts = opts || {};
+    var silent = !!opts.silent;
     if (!uid) {
-      state.sessionsReq = (state.sessionsReq || 0) + 1;   // 作废在途请求
+      state.sessionsReq = (state.sessionsReq || 0) + 1;
       state.sessions = []; state.sessionsUid = ""; state.sessionsLoading = false;
-      renderSessions();
+      if (state.view === "migration" && MG.tab === "workbench") renderSessions();
       return Promise.resolve();
     }
-    if (!force && state.sessionsUid === String(uid) && state.sessions.length) { applyPendingSelect(); return Promise.resolve(); }
+    var uidChanged = String(state.sessionsUid) !== String(uid);
+    if (uidChanged) { state.sessions = []; state.sessionsError = ""; }
+    var cachedFresh = state.sessionsUid === String(uid) && state.sessions.length && (Date.now() - (MG.wbLoadedAt || 0) < 15000);
+    if (!force && !silent && cachedFresh) {
+      if (state.view === "migration" && MG.tab === "workbench") { renderSessions(); applyPendingSelect(); }
+      return Promise.resolve();
+    }
+    if (silent && MG.wbInflightUid === String(uid)) return Promise.resolve();
     var reqId = state.sessionsReq = (state.sessionsReq || 0) + 1;
-    state.sessionsLoading = true;
-    state.sessionsError = "";
-    renderSessions();
-    return req("/api/sessions?uid=" + encodeURIComponent(uid) + "&limit=300")
+    state.sessionsLoading = !silent;
+    if (!silent) state.sessionsError = "";
+    MG.wbInflightUid = String(uid);
+    if (state.view === "migration" && MG.tab === "workbench" && !silent) renderSessions();
+    return req("/api/sessions?uid=" + encodeURIComponent(uid) + "&limit=500&include_cloud=1&lineage=1")
       .then(function (d) {
-        if (reqId !== state.sessionsReq) return;           // 已有更新的请求，丢弃过期响应
+        if (reqId !== state.sessionsReq) return;
         state.sessionsLoading = false;
+        MG.wbInflightUid = "";
+        MG.wbLoadedAt = Date.now();
         if (d && d.ok) {
           state.sessions = d.sessions || [];
           state.sessionsUid = String(uid);
@@ -1430,38 +1681,46 @@
           state.sessionsUid = String(uid);
           state.sessionsError = msgOf(d);
         }
-        renderSessions();
+        var navC = $("#navSessions");
+        if (navC) navC.textContent = state.sessions.length;
+        // 搜索输入或行内下拉持有焦点时，静默轮询只刷新数据，不重绘行 DOM
+        var busyFocus = silent && (document.activeElement === $("#wbSearch") || ($("#wbList") && $("#wbList").contains(document.activeElement)));
+        if (state.view === "migration" && MG.tab === "workbench" && !busyFocus) renderSessions();
         applyPendingSelect();
       })
       .catch(function (e) {
         if (reqId !== state.sessionsReq) return;
         state.sessionsLoading = false;
+        MG.wbInflightUid = "";
         state.sessions = [];
         state.sessionsUid = String(uid);
         state.sessionsError = "读取会话失败：" + (e && e.message ? e.message : e);
         if (e && e.unauthorized) return handleUnauthorized();
-        renderSessions();
+        if (state.view === "migration" && MG.tab === "workbench") renderSessions();
       });
   }
 
-  /* ---------- 渲染：对话迁移 ---------- */
   function visibleSessions() {
     var list = (state.sessions || []).slice();
-    var q = (state.query || "").trim().toLowerCase();
+    var f = MG.filter;
+    if (f === "local") list = list.filter(function (s) { return s.transport !== "cloud"; });
+    else if (f === "cloud") list = list.filter(function (s) { return s.transport === "cloud"; });
+    else if (f === "issue") list = list.filter(function (s) {
+      var fm = s.family || {};
+      return !!(fm.has_duplicates || fm.has_divergence || fm.replica_count > 1 || s.is_clone);
+    });
+    else if (f === "same_title") list = list.filter(function (s) { return Number((s.family || {}).same_title_count || 0) > 1; });
+    var q = String(MG.query || state.query || "").trim().toLowerCase();
     if (q) {
       list = list.filter(function (s) {
-        return String(s.title || "").toLowerCase().indexOf(q) >= 0 ||
-          String(s.space || "").toLowerCase().indexOf(q) >= 0 ||
-          String(s.preview || "").toLowerCase().indexOf(q) >= 0;
+        return [s.title, s.custom_title, s.space, s.preview, s.code, s.hash_short].some(function (v) {
+          return String(v || "").toLowerCase().indexOf(q) >= 0;
+        });
       });
     }
-    if (state.sort === "title") {
-      list.sort(function (a, b) { return String(a.title || "").localeCompare(String(b.title || ""), "zh-CN"); });
-    } else if (state.sort === "messages") {
-      list.sort(function (a, b) { return Number(b.messages || 0) - Number(a.messages || 0); });
-    } else {
-      list.sort(function (a, b) { return Number(b.updated_at || 0) - Number(a.updated_at || 0); });
-    }
+    if (MG.sort === "title") list.sort(function (a, b) { return String(a.title || "").localeCompare(String(b.title || ""), "zh-CN"); });
+    else if (MG.sort === "messages") list.sort(function (a, b) { return Number(b.messages || 0) - Number(a.messages || 0); });
+    else list.sort(function (a, b) { return Number(b.updated_at || 0) - Number(a.updated_at || 0); });
     return list;
   }
 
@@ -1473,79 +1732,1828 @@
     return safe.replace(new RegExp(needle, "gi"), function (m) { return '<mark class="hit">' + m + "</mark>"; });
   }
 
-  function updatePicked() {
-    var vis = visibleSessions();
-    var total = vis.length;
-    var picked = vis.filter(function (s) { return state.checked.has(s.id); }).length;
-    var none = state.checked.size === 0;
-    $("#pickChip").textContent = none ? "已选 0 个 · 未选择不会迁移任何内容" : "已选 " + state.checked.size + " 个";
-    var ca = $("#checkAll");
-    if (ca) ca.checked = total > 0 && picked === total;
-    // 未勾选时禁用「预览」「迁移所选」：空选择不再等同于「全部」，全量迁移走独立的「迁移全部…」
-    ["#migratePreviewBtn", "#migrateBtn"].forEach(function (id) {
-      var b = $(id);
-      if (!b) return;
-      b.disabled = none;
-      b.title = none ? "请先在上方勾选要迁移的对话；全量迁移请用「迁移全部…」" : "";
-    });
+  function wbPillHtml(s, it) {
+    if (it) {
+      var st = it.status || "";
+      var map = {
+        ready: ["ok", "干净落地"],
+        conflict: ["warm", it.relation_label ? ("目标分叉 · " + it.relation_label) : (it.status_label || "目标有分叉/不同版本")],
+        skip_identical: ["plain", "目标已有相同副本"],
+        same_content_move: ["ok", "移动后并存"],
+        already_in_target: ["plain", "已在目标账号"],
+        cloud_skipped: ["cloud", "云端只读 · 跳过"],
+        same_title: ["warm", "同名不同源 · 不合并"],
+        edge_blocked: ["bad", "映射守卫 · 待确认"]
+      };
+      if (it.planned_action === "blocked" || it.blocked || st === "blocked") {
+        return '<span class="mg-pill bad" title="' + esc(it.reason || it.status_label || "阻断") + '">' + esc(it.edge_mapped && MG.mode === "move" ? "映射守卫待确认" : (it.status_label || "待处理阻断")) + "</span>";
+      }
+      var m = map[st] || ["ok", it.status_label || "可执行"];
+      return '<span class="mg-pill ' + m[0] + '" title="' + esc(it.reason || it.status_label || m[1]) + '">' + esc(m[1]) + "</span>";
+    }
+    if (s.transport === "cloud") return '<span class="mg-pill cloud">云端只读</span>';
+    if (MG.confirmMap && s.edge_mapped && MG.mode === "move") return '<span class="mg-pill ok">已确认映射</span>';
+    return '<span class="mg-pill plain">' + (state.checked.has(s.id) ? "预检排队中" : "未选入草稿") + "</span>";
+  }
+
+  function rowDecHtml(sid, it) {
+    if (!it || it.status !== "conflict" || !(it.allowed_decisions || []).length) return "";
+    var cur = MG.decisions[sid] != null ? MG.decisions[sid] : (it.decision || it.allowed_decisions[0].value);
+    var opts = it.allowed_decisions.map(function (o) {
+      return '<option value="' + esc(o.value) + '"' + (o.value === cur ? " selected" : "") + ">" + esc(o.label || o.value) + "</option>";
+    }).join("");
+    return '<select class="mg-sel mg-cand-dec" data-dec-sid="' + esc(sid) + '" aria-label="冲突处理方式">' + opts + "</select>";
   }
 
   function renderSessions() {
+    var box = $("#wbList");
+    if (!box) return;
     var all = state.sessions || [];
     var list = visibleSessions();
-    var box = $("#sessList");
-    var empty = $("#sessEmpty");
-    var navCount = $("#navSessions");
-    if (navCount) navCount.textContent = all.length;
-    if (state.sessionsLoading) {
+    var navC = $("#navSessions");
+    if (navC) navC.textContent = all.length;
+    if (state.sessionsLoading && !all.length) {
       box.innerHTML = '<div class="sess-loading"><span class="spin"></span>正在读取该账号的对话记录…</div>';
-      if (empty) empty.hidden = true;
+      $("#wbEmpty").hidden = true;
     } else if (state.sessionsError) {
       box.innerHTML = '<div class="empty" style="padding:14px 2px">' + esc(state.sessionsError) + "</div>";
-      if (empty) empty.hidden = true;
+      $("#wbEmpty").hidden = true;
     } else if (!all.length) {
-      box.innerHTML = '<div class="empty" style="padding:14px 2px">该账号没有本地对话。</div>';
-      if (empty) empty.hidden = true;
+      box.innerHTML = '<div class="empty" style="padding:14px 2px">' + (state.fromUid ? "该账号暂无本地或云端对话。" : "请先在左侧选择来源账号。") + "</div>";
+      $("#wbEmpty").hidden = true;
     } else if (!list.length) {
       box.innerHTML = "";
-      if (empty) empty.hidden = false;
+      $("#wbEmpty").hidden = false;
     } else {
-      var q = (state.query || "").trim();
+      var q = String(MG.query || "").trim();
       box.innerHTML = list.map(function (s) {
-        var meta = [esc(String(s.updated || "").slice(5, 16))];
-        if (s.messages) meta.push(esc(s.messages) + " 条消息");
-        if (s.space) meta.push('<span class="space-tag">' + highlight(s.space, q) + "</span>");
-        return '<label class="sess-row"><input type="checkbox" class="chk sess-check" data-id="' + esc(s.id) + '"' + (state.checked.has(s.id) ? " checked" : "") + ">" +
-          '<div class="sess-main"><span class="sess-title">' + highlight(s.title || "(无标题)", q) + "</span>" +
-          (s.preview ? '<span class="sess-preview">' + highlight(s.preview, q) + "</span>" : "") +
-          '<span class="sess-meta">' + meta.join(" · ") + "</span></div></label>";
+        var it = MG.preMap[s.id];
+        var fm = s.family || {};
+        var tags = "";
+        if (s.code) tags += '<span class="mg-mono mg-small">' + esc(s.code) + "</span>";
+        if (s.transport === "cloud") tags += '<span class="chip plain">云端</span>';
+        else if (s.is_clone) tags += '<span class="chip plain">副本</span>';
+        if (Number(fm.same_title_count || 0) > 1) tags += '<span class="chip warm">同名不同源</span>';
+        if (s.origin_confidence_label) tags += '<span class="chip plain">' + esc(s.origin_confidence_label) + "</span>";
+        var meta = [];
+        if (s.space) meta.push(highlight(s.space, q));
+        if (s.transport !== "cloud" && s.messages != null) meta.push(esc(s.messages) + " 条消息");
+        if (s.hash_short) meta.push('<span class="mg-mono">hash ' + esc(s.hash_short) + "</span>");
+        if (s.updated) meta.push(esc(String(s.updated).slice(5, 16)));
+        if (s.origin_history_label) meta.push(esc(s.origin_history_label));
+        var key = s.logical_id || s.id;
+        return '<div class="mg-cand-row' + (state.checked.has(s.id) ? " is-checked" : "") + '" data-row-sid="' + esc(s.id) + '">' +
+          '<input type="checkbox" class="chk sess-check" data-id="' + esc(s.id) + '"' + (state.checked.has(s.id) ? " checked" : "") + ' aria-label="选择该会话">' +
+          '<div class="mg-cand-body" data-act="mg_row_toggle" data-sid="' + esc(s.id) + '">' +
+            '<div class="mg-cand-title-line"><span class="mg-cand-title">' + highlight(s.title || "(无标题)", q) + "</span>" + tags + "</div>" +
+            (s.preview ? '<div class="mg-cand-preview">' + highlight(s.preview, q) + "</div>" : "") +
+            '<div class="mg-cand-meta">' + meta.join("<span>·</span>") + "</div>" +
+          "</div>" +
+          '<div class="mg-cand-ops"><span data-wb-pill="' + esc(s.id) + '">' + wbPillHtml(s, it) + "</span>" +
+            '<div style="display:flex;gap:4px;justify-content:flex-end;flex-wrap:wrap">' +
+              '<button type="button" class="btn small ghost" data-act="mg_passport" data-key="' + esc(key) + '">护照</button>' +
+            "</div>" +
+            '<span data-wb-decsel="' + esc(s.id) + '">' + rowDecHtml(s.id, it) + "</span>" +
+          "</div></div>";
       }).join("");
-      if (empty) empty.hidden = true;
+      $("#wbEmpty").hidden = true;
     }
-    var ids = new Set(all.map(function (s) { return s.id; }));
-    state.checked.forEach(function (id) { if (!ids.has(id)) state.checked.delete(id); });
-    $("#sessCount").textContent = (state.query ? "匹配 " + list.length + " / 共 " + all.length : "共 " + all.length) + " 个对话";
     updatePicked();
+    renderPrecheckPills();
   }
 
-  /* ---------- 迁移预览 ---------- */
-  var pendingMigrate = null;
-  function closePreview() {
-    var mask = $("#previewMask");
-    if (mask) mask.classList.remove("show");
-    pendingMigrate = null;
+  function renderPrecheckPills() {
+    var all = state.sessions || [];
+    var byId = {};
+    all.forEach(function (s) { byId[s.id] = s; });
+    $$("[data-wb-pill]").forEach(function (el) {
+      var sid = el.getAttribute("data-wb-pill");
+      if (byId[sid]) el.innerHTML = wbPillHtml(byId[sid], MG.preMap[sid]);
+    });
+    $$("[data-wb-decsel]").forEach(function (el) {
+      if (el.contains(document.activeElement)) {
+        $$("[data-dec-sid]", el).forEach(function (sel) {
+          var sid = sel.getAttribute("data-dec-sid"), v = MG.decisions[sid];
+          if (v != null) sel.value = v;
+        });
+        return;
+      }
+      var sid = el.getAttribute("data-wb-decsel");
+      el.innerHTML = rowDecHtml(sid, MG.preMap[sid]);
+    });
   }
-  function openPreview(d, payload) {
-    pendingMigrate = payload;
-    $("#previewSummary").textContent = "将把 " + d.count + " 个对话从「" + ((d.from || {}).name || "当前账号") + "」迁移到「" + ((d.to || {}).name || "") + "」。预览未做任何写入。";
-    var extras = (d.extras || []).map(function (k) { return '<span class="chip plain">' + esc(EXTRA_LABEL[k] || k) + "</span>"; }).join("");
-    $("#previewExtras").innerHTML = extras;
-    $("#previewList").innerHTML = (d.sessions || []).map(function (s) {
-      return '<div class="preview-row"><span>' + esc(s.title || "(无标题)") + "</span><small>" + esc(String(s.updated || "").slice(5, 16)) + "</small></div>";
+
+  function updatePicked() {
+    var vis = visibleSessions();
+    var pickedVis = vis.filter(function (s) { return state.checked.has(s.id); }).length;
+    var n = state.checked.size;
+    var pc = $("#wbPickedChip"), dc = $("#wbDraftChip"), ca = $("#wbCheckAll"), lbl = $("#wbSelAllLbl"), cc = $("#wbCandCount");
+    if (pc) { pc.textContent = "草稿 " + n + " 项"; pc.className = "chip" + (n ? " ok" : " plain"); }
+    if (dc) dc.textContent = "草稿 " + n + " 项";
+    if (ca) { ca.checked = vis.length > 0 && pickedVis === vis.length; ca.indeterminate = pickedVis > 0 && pickedVis < vis.length; }
+    if (lbl) lbl.textContent = "全选当前筛选 " + vis.length + " 个";
+    if (cc) cc.textContent = (MG.query ? "匹配 " + vis.length + " / 共 " + (state.sessions || []).length : "共 " + (state.sessions || []).length) + " 个候选";
+  }
+
+  function buildPrecheckSpec() {
+    var toAcc = boundAccountByName(state.toName);
+    return {
+      to: state.toName || "",
+      to_uid: toAcc ? toAcc.uid : "",
+      from_uid: state.fromUid || "",
+      ids: Array.from(state.checked),
+      all: false,
+      group_ids: [],
+      mode: MG.mode,
+      decisions: Object.assign({}, MG.decisions),
+      extras: extraFlags(),
+      confirm_mapping_move: !!MG.confirmMap
+    };
+  }
+
+  function touchDraft() {
+    MG.idempotencyKey = newIdemKey();
+    updateExecBtn();
+  }
+
+  function schedulePrecheck(delay) {
+    clearTimeout(MG.precheckTimer);
+    MG.precheckTimer = setTimeout(function () { runPrecheck(false); }, delay == null ? 250 : delay);
+  }
+
+  function runPrecheck(force) {
+    clearTimeout(MG.precheckTimer);
+    if (!state.checked.size) {
+      MG.precheck = { ok: true, summary: { selected: 0, execute: 0, skip: 0, conflict: 0, cloud_skipped: 0, blocked_items: 0, identical_skip: 0, keep_both: 0 }, items: [], gates: [], blocked: true, block_reasons: ["尚未勾选会话：草稿为空，未选择不会写入任何内容"] };
+      MG.preMap = {};
+      MG.precheckLoading = false;
+      renderPrecheck();
+      renderPrecheckPills();
+      return Promise.resolve(MG.precheck);
+    }
+    if (!state.toName && !allBoundAccounts().length) {
+      MG.precheck = { ok: true, summary: { selected: state.checked.size, execute: 0, skip: 0, conflict: 0, cloud_skipped: 0 }, items: [], gates: [], blocked: true, block_reasons: ["还没有已绑定的目标账号：请先到「账号与接力」绑定目标"] };
+      MG.preMap = {};
+      renderPrecheck();
+      renderPrecheckPills();
+      return Promise.resolve(MG.precheck);
+    }
+    var seq = ++MG.precheckSeq;
+    MG.precheckLoading = true;
+    var stEl = $("#wbPreState");
+    if (stEl) stEl.textContent = "预检中…";
+    updateExecBtn();
+    return postAction(Object.assign({ action: "sessions_precheck" }, buildPrecheckSpec())).then(function (d) {
+      if (seq !== MG.precheckSeq) return MG.precheck;
+      MG.precheckLoading = false;
+      if (d && d.ok) {
+        MG.precheck = d;
+      } else {
+        MG.precheck = { ok: false, summary: { selected: state.checked.size, execute: 0, skip: 0, conflict: 0, cloud_skipped: 0 }, items: [], gates: [], blocked: true, block_reasons: [msgOf(d)] };
+      }
+      var map = {};
+      (MG.precheck.items || []).forEach(function (it) { if (it && it.src_sid) map[it.src_sid] = it; });
+      MG.preMap = map;
+      renderPrecheck();
+      renderPrecheckPills();
+      return MG.precheck;
+    }).catch(function (e) {
+      if (seq !== MG.precheckSeq) return MG.precheck;
+      MG.precheckLoading = false;
+      if (e && e.unauthorized) { handleUnauthorized(); return MG.precheck; }
+      MG.precheck = { ok: false, summary: { selected: state.checked.size, execute: 0, skip: 0, conflict: 0, cloud_skipped: 0 }, items: [], gates: [], blocked: true, block_reasons: ["预检请求失败：" + (e && e.message ? e.message : e)] };
+      MG.preMap = {};
+      renderPrecheck();
+      renderPrecheckPills();
+      return MG.precheck;
+    });
+  }
+
+  function renderPrecheck() {
+    var p = MG.precheck;
+    var stEl = $("#wbPreState");
+    if (stEl) stEl.textContent = MG.precheckLoading ? "预检中…" : (p && !MG.precheckLoading ? "已更新" : "");
+    var s = (p && p.summary) || {};
+    var sumBox = $("#wbPreSummary");
+    if (sumBox) {
+      var cells = [
+        [s.execute || 0, "直接执行"],
+        [s.identical_skip != null && s.skip === s.identical_skip ? s.identical_skip : (s.skip != null ? s.skip : (s.identical_skip || 0)), "幂等跳过"],
+        [s.keep_both != null ? s.keep_both : (s.conflict || 0), "分叉并存"],
+        [(s.cloud_skipped || 0), "云端/无效跳过"]
+      ];
+      sumBox.innerHTML = cells.map(function (c) { return '<div class="c"><b>' + c[0] + "</b><span>" + c[1] + "</span></div>"; }).join("");
+    }
+    var gate = $("#wbGates");
+    if (gate) {
+      var gates = (p && p.gates) || [];
+      var warnGate = gates.some(function (g) { return g && g.warn; });
+      var failGate = gates.some(function (g) { return g && g.ok === false && !g.warn; });
+      var isBad = !p || p.blocked || p.ok === false || failGate;
+      var isWarn = !isBad && (warnGate || (p.warnings || []).length > 0);
+      gate.className = "mg-gate-box " + (isBad ? "is-bad" : (isWarn ? "is-warn" : "is-ok"));
+      var reasons = (p && p.block_reasons) || [];
+      var title = !p ? "勾选左侧会话后自动预检" : (isBad ? "暂不可执行（已安全阻断）" : (isWarn ? "可执行（有提示需留意）" : "预检通过，可直接执行"));
+      var html = '<div class="mg-gate-title">' + esc(title) + "</div>";
+      if (reasons.length) html += "<ul>" + reasons.slice(0, 4).map(function (r) { return "<li>" + esc(r) + "</li>"; }).join("") + "</ul>";
+      if (gates.length) {
+        html += '<div class="mg-gate-chips">' + gates.map(function (g) {
+          var cls = g.warn ? "warm" : (g.ok === false ? "danger" : "ok");
+          return '<span class="chip ' + cls + '">' + esc(g.label || g.key) + "</span>";
+        }).join("") + "</div>";
+      }
+      if (p && (p.warnings || []).length) html += "<ul>" + p.warnings.slice(0, 3).map(function (w) { return "<li>" + esc(w) + "</li>"; }).join("") + "</ul>";
+      gate.innerHTML = html;
+      var sw = $("#wbSnapWarn");
+      if (sw) {
+        var snapWarn = gates.some(function (g) { return g && g.warn && (String(g.key || "").indexOf("snap") >= 0 || /登录态|快照|未授权|401|授权/.test(g.label || "")); });
+        sw.hidden = !snapWarn;
+      }
+    }
+    var cn = $("#wbClientNote");
+    if (cn) cn.hidden = !((p && p.client_running) || (state.data && state.data.client_running));
+
+    // E3 守卫
+    var edgeItems = (p && p.items || []).filter(function (it) { return it.edge_mapped && it.planned_action !== "skip"; });
+    var showEdge = MG.mode === "move" && edgeItems.length > 0;
+    var ew = $("#wbEdgeWrap");
+    if (ew) ew.hidden = !showEdge;
+    var cm = $("#wbConfirmMap");
+    if (cm) cm.checked = !!MG.confirmMap;
+
+    // 待处理决策
+    var confs = (p && p.items || []).filter(function (it) { return it.status === "conflict" && (it.allowed_decisions || []).length; });
+    var dw = $("#wbDecisionsWrap"), dl = $("#wbDecisions");
+    if (dw) dw.hidden = !confs.length;
+    if (dl && confs.length) {
+      var curVals = {};
+      $$("[data-dec-sid]", dl).forEach(function (sel) { curVals[sel.getAttribute("data-dec-sid")] = sel.value; });
+      if (!dl.contains(document.activeElement)) {
+        dl.innerHTML = confs.map(function (it) {
+          var cur = MG.decisions[it.src_sid] != null ? MG.decisions[it.src_sid] : (it.decision || (it.allowed_decisions[0] && it.allowed_decisions[0].value));
+          var opts = it.allowed_decisions.map(function (o) {
+            return '<option value="' + esc(o.value) + '"' + (o.value === cur ? " selected" : "") + ">" + esc(o.label || o.value) + "</option>";
+          }).join("");
+          return '<div class="mg-dec-item"><b title="' + esc(it.title) + '">' + esc(it.title || shortId(it.src_sid)) + '</b>' +
+            '<select class="mg-sel" data-dec-sid="' + esc(it.src_sid) + '">' + opts + "</select></div>";
+        }).join("");
+      }
+    }
+    updateExecBtn();
+  }
+
+  function updateExecBtn() {
+    var btn = $("#wbExecBtn");
+    if (!btn) return;
+    var p = MG.precheck, s = (p && p.summary) || {};
+    var m = Number(s.execute || 0);
+    btn.disabled = !!(state.busy || MG.precheckLoading || !state.checked.size || !p || p.blocked || p.ok === false || m <= 0);
+    btn.textContent = (MG.mode === "copy" ? "执行复制" : "执行移动") + "（实写 " + m + " 项）";
+  }
+
+  /* ---------- 通用宽弹窗与确认 ---------- */
+  var mgModalCloser = null;
+  function openMgModal(opts) {
+    opts = opts || {};
+    var mask = $("#mgModal"), box = $("#mgModalBox"), foot = $("#mgModalFoot");
+    if (!mask) return;
+    if (mgModalCloser) { var f = mgModalCloser; mgModalCloser = null; f(false); }
+    box.className = "modal" + (opts.wide ? " mg-modal-xl" : "");
+    if (opts.width) box.style.maxWidth = opts.width; else box.style.maxWidth = "";
+    $("#mgModalTitle").textContent = opts.title || "详情";
+    $("#mgModalBody").innerHTML = opts.html || "";
+    foot.innerHTML = "";
+    (opts.buttons || [{ label: "关闭", cls: "btn ghost" }]).forEach(function (b, i) {
+      var btn = document.createElement("button");
+      btn.type = "button";
+      btn.className = b.cls || "btn";
+      if (b.id) btn.id = b.id;
+      btn.textContent = b.label;
+      if (b.disabled) btn.disabled = true;
+      btn.addEventListener("click", function () {
+        if (b.onClick) {
+          var r = b.onClick(btn);
+          if (r === false) return;
+        }
+        if (b.close !== false) closeMgModal(true);
+      });
+      foot.appendChild(btn);
+    });
+    mask.classList.add("show");
+    mgModalCloser = function (byUser) { mask.classList.remove("show"); if (opts.onClose) opts.onClose(byUser); };
+    (function () {
+      var target = null;
+      if (opts.focusId) target = document.getElementById(opts.focusId);
+      if (!target) {
+        var btns = foot.querySelectorAll("button");
+        target = btns[btns.length - 1] || $("#mgModalX");
+        if (opts.defaultCancel !== false) {
+          for (var i = 0; i < btns.length; i++) if (btns[i].className.indexOf("ghost") >= 0) { target = btns[i]; break; }
+        }
+      }
+      if (target && target.focus) target.focus();
+    })();
+  }
+
+  function closeMgModal(fromButton) {
+    var mask = $("#mgModal");
+    if (!mask) return;
+    mask.classList.remove("show");
+    var cb = mgModalCloser;
+    mgModalCloser = null;
+    if (cb) cb(false);
+  }
+
+  function mgRichConfirm(opts) {
+    return new Promise(function (resolve) {
+      var settled = false;
+      function fin(v) { if (settled) return; settled = true; resolve(v); }
+      openMgModal({
+        title: opts.title || "请确认", html: opts.html || "", wide: !!opts.wide,
+        buttons: [
+          { label: opts.cancelText || "取消", cls: "btn ghost", onClick: function () { fin(false); } },
+          { label: opts.okText || "确认执行", cls: opts.okCls || "btn primary", close: false, onClick: function (btn) {
+            btn.disabled = true;
+            Promise.resolve(opts.onOk ? opts.onOk() : true).then(function (ok) {
+              if (ok !== false) { closeMgModal(true); fin(true); }
+              else { btn.disabled = false; }
+            }).catch(function (e) {
+              btn.disabled = false;
+              showToast("操作异常：" + (e && e.message ? e.message : e), "err");
+            });
+          } }
+        ],
+        onClose: function () { fin(false); }
+      });
+    });
+  }
+
+  /* ---------- 工作台执行流程 ---------- */
+  function startWorkbenchExecute() {
+    if (state.busy) return;
+    runPrecheck(true).then(function (p) {
+      if (!p || p.ok === false || p.blocked || !p.summary || !(p.summary.execute > 0)) {
+        showToast((p && p.block_reasons && p.block_reasons[0]) || "当前预检未通过，未执行任何写入。", "err");
+        renderPrecheck();
+        return;
+      }
+      var s = p.summary || {};
+      var spec = buildPrecheckSpec();
+      var modeTxt = MG.mode === "copy"
+        ? '<div class="mg-banner copy"><b>复制副本：源账号保留这些对话，目标生成新副本</b>（相同内容副本自动幂等跳过）</div>'
+        : '<div class="mg-banner warn"><b>移动归属：原账号将不再显示这些对话</b>（源归属直接改为目标账号，写入前自动备份数据库）</div>';
+      var items = (p.items || []).slice().sort(function (a, b) { return (b.executable ? 1 : 0) - (a.executable ? 1 : 0); });
+      var rows = items.slice(0, 8).map(function (it) {
+        var act = it.planned_action === "copy" ? "复制" : (it.planned_action === "move" ? "移动" : (it.planned_action === "skip" ? "跳过" : "阻断"));
+        return '<tr><td><b>' + esc(it.title || shortId(it.src_sid)) + '</b><span class="sub">' + esc(it.reason || it.status_label || "") + "</span></td>" +
+          "<td>" + esc(it.from_label || shortId(it.from_uid)) + " → " + esc(it.to_label || state.toName) + "</td>" +
+          '<td><span class="chip ' + (it.planned_action === "copy" || it.planned_action === "move" ? "ok" : "plain") + '">' + act + "</span></td></tr>";
+      }).join("");
+      var html = modeTxt +
+        '<p>路线：<b>' + esc(p.from_label || "所选来源") + " → " + esc(p.to_label || state.toName) + "</b>　草稿共勾选 " + spec.ids.length + " 项</p>" +
+        '<div class="mg-kpi4 mg-mb10"><div class="c"><b>' + (s.execute || 0) + '</b><span>直接执行</span></div><div class="c"><b>' + (s.skip || 0) + '</b><span>幂等/跳过</span></div><div class="c"><b>' + (s.conflict || 0) + '</b><span>冲突处理</span></div><div class="c"><b>' + (s.cloud_skipped || 0) + '</b><span>云端跳过</span></div></div>' +
+        '<div class="mg-table-wrap"><table class="mg-table"><thead><tr><th>会话与原因（前 8 条）</th><th>方向</th><th>计划动作</th></tr></thead><tbody>' + (rows || '<tr><td colspan="3">无明细</td></tr>') + "</tbody></table></div>" +
+        '<p class="mg-card-sub">随附项：' + Object.keys(extraFlags()).filter(function (k) { return extraFlags()[k]; }).map(function (k) { return EXTRA_LABEL[k] || k; }).join("、") + "。执行前自动备份 workbuddy.db；所有写入支持在「任务与回滚」中按批撤回（副本软删除并移入回收区，绝不硬删用户数据）。</p>";
+      mgRichConfirm({
+        title: (MG.mode === "copy" ? "确认执行复制" : "确认执行移动"), wide: true, html: html,
+        okText: "确认执行（实写 " + s.execute + " 项）", defaultCancel: true,
+        onOk: function () { return performWorkbenchExecute(spec); }
+      });
+    });
+  }
+
+  function performWorkbenchExecute(spec) {
+    setBusy(true);
+    var payload = Object.assign({ action: "sessions_execute", idempotency_key: MG.idempotencyKey }, spec);
+    var toast = showToast("正在写入并备份，请稍候…", "info", true);
+    return postAction(payload).then(function (d) {
+      setBusy(false);
+      if (!d || !d.ok) {
+        updateToast(toast, msgOf(d), "err");
+        runPrecheck(false);
+        return false;
+      }
+      removeToast(toast);
+      var warns = d.warnings || [];
+      showToast(msgOf(d), warns.length ? "warn" : "ok", true);
+      if (warns.length) showToast("随附提醒：" + warns.slice(0, 2).join("；"), "warn", true);
+      spec.ids.forEach(function (id) { state.checked.delete(id); });
+      MG.decisions = {};
+      MG.idempotencyKey = newIdemKey();
+      MG.batches = null;
+      MG.overview = null;
+      MG.wbLoadedAt = 0;
+      loadSessions(state.fromUid, true, { silent: true });
+      renderSessions();
+      schedulePrecheck(80);
+      var copied = d.copied != null ? d.copied : 0, moved = d.moved != null ? d.moved : 0, skipped = d.skipped != null ? d.skipped : 0;
+      openMgModal({
+        title: "迁移执行完成", wide: false,
+        html: '<div class="mg-banner info"><b>' + esc(d.report || msgOf(d)) + "</b></div>" +
+          '<div class="mg-kpi4"><div class="c"><b>' + copied + '</b><span>复制写入</span></div><div class="c"><b>' + moved + '</b><span>移动归属</span></div><div class="c"><b>' + skipped + '</b><span>跳过</span></div><div class="c"><b>' + (d.op_id ? "✓" : "—") + '</b><span>已记录批次</span></div></div>' +
+          (d.manifest ? '<div class="mg-path-row"><code>' + esc(d.manifest) + "</code></div>" : "") +
+          '<p class="mg-card-sub mg-mt10">批次号 <span class="mg-mono">' + esc(d.op_id || "") + '</span> 已入库，可随时查看清单或安全回滚。</p>',
+        buttons: [
+          { label: "关闭", cls: "btn ghost" },
+          { label: "前往任务与回滚", cls: "btn primary", onClick: function () {
+            setView("migration");
+            setMgTab("history");
+          } }
+        ]
+      });
+      return true;
+    }).catch(function (e) {
+      setBusy(false);
+      if (e && e.unauthorized) { handleUnauthorized(); return false; }
+      updateToast(toast, "无法连接本地服务：" + e, "err");
+      return false;
+    });
+  }
+
+  /* ---------- 血缘账本 ---------- */
+  function loadOverview(force) {
+    if (MG.overviewLoading) return Promise.resolve();
+    if (state.view !== "migration" || MG.tab !== "ledger") return Promise.resolve();
+    MG.overviewLoading = true;
+    return req("/api/lineage/overview").then(function (d) {
+      MG.overviewLoading = false;
+      if (d && d.ok) {
+        MG.overview = d;
+        renderLedger();
+        if (d.summary && d.summary.scanning) scheduleScanPoll();
+      } else {
+        showToast(msgOf(d), "err");
+      }
+    }).catch(function (e) {
+      MG.overviewLoading = false;
+      if (!(e && e.unauthorized)) showToast("读取血缘账本失败：" + e, "err");
+    });
+  }
+
+  function scheduleScanPoll() {
+    if (MG.scanTimer) clearTimeout(MG.scanTimer);
+    MG.scanTimer = setTimeout(function () {
+      MG.scanTimer = null;
+      if (state.view === "migration" && MG.tab === "ledger" && MG.overview && MG.overview.summary && MG.overview.summary.scanning) {
+        MG.overviewLoading = false;
+        loadOverview(true);
+      }
+    }, 1800);
+  }
+
+  function scanLineage() {
+    var btn = $("#mgScanBtn");
+    if (btn) btn.disabled = true;
+    var line = $("#mgScanLine");
+    if (line) { line.hidden = false; line.innerHTML = '<span class="spin"></span>正在扫描并计算本地副本内容指纹…'; }
+    postAction({ action: "lineage_scan" }).then(function (d) {
+      if (btn) btn.disabled = false;
+      if (d && d.ok) {
+        showToast(d.report || "指纹扫描完成", "ok");
+        MG.overviewLoading = false;
+        loadOverview(true);
+      } else {
+        if (line) line.hidden = true;
+        showToast(msgOf(d), "err");
+      }
+    }).catch(function (e) {
+      if (btn) btn.disabled = false;
+      if (line) line.hidden = true;
+      showToast("扫描请求失败：" + e, "err");
+    });
+  }
+
+  function renderLedger() {
+    var o = MG.overview;
+    if (!o) return;
+    var s = o.summary || {}, kpis = $("#mgLedgerKpis");
+    if (kpis) {
+      kpis.innerHTML = [
+        ["逻辑会话族数", s.logical_count || 0, "同一来源血缘归一族"],
+        ["本地副本总数", s.replica_count || 0, "存活本地副本（不含云端 " + (s.cloud_count || 0) + "）"],
+        ["不同内容版本总数", s.version_sum || 0, "按规范化内容指纹统计"],
+        ["最大相同份数", s.max_identical || 0, "同族单版本最大副本数"]
+      ].map(function (c) { return '<div class="mg-kpi-cell"><span>' + c[0] + "</span><b>" + c[1] + "</b><small>" + c[2] + "</small></div>"; }).join("");
+    }
+    $$("#mgConfChips [data-mgconf]").forEach(function (b) {
+      var k = b.getAttribute("data-mgconf");
+      var on = k === "sametitle" ? MG.sameTitleOnly : (!MG.sameTitleOnly && MG.confFilter === k);
+      b.classList.toggle("active", !!on);
+    });
+    var hb = $("#mgHashBar");
+    if (hb) {
+      hb.hidden = !(s.unhashed_replicas > 0);
+      if (!hb.hidden) hb.innerHTML = '<span>还有 <b>' + s.unhashed_replicas + '</b> 个副本未计算内容指纹，相关分组暂按不同版本/待确认计数。</span><button type="button" class="btn small" data-act="mg_scan">立即计算指纹</button>';
+    }
+    var sl = $("#mgScanLine");
+    if (sl && s.scanning) { sl.hidden = false; sl.innerHTML = '<span class="spin"></span>正在后台计算本地副本内容指纹，完成后自动刷新…'; }
+    else if (sl) sl.hidden = true;
+    renderLedgerList();
+  }
+
+  function renderLedgerList() {
+    var box = $("#mgLedgerList");
+    if (!box || !MG.overview) return;
+    var fams = (MG.overview.families || []).slice();
+    if (MG.sameTitleOnly) fams = fams.filter(function (f) { return Number(f.same_title_count || 0) > 1; });
+    if (MG.confFilter && MG.confFilter !== "all") fams = fams.filter(function (f) { return (f.origin_confidence || "unknown") === MG.confFilter; });
+    var q = String(MG.ledgerQuery || "").trim().toLowerCase();
+    if (q) {
+      fams = fams.filter(function (f) {
+        var ac = (f.accounts || []).map(function (a) { return a.label; }).join(" ");
+        return [f.title, f.code, f.origin_label, f.space_names && f.space_names.join(" "), ac].join(" ").toLowerCase().indexOf(q) >= 0;
+      });
+    }
+    if (!fams.length) { box.innerHTML = '<div class="empty">没有符合筛选条件的会话家族。</div>'; return; }
+    box.innerHTML = '<div class="mg-fam-list">' + fams.map(function (f) {
+      var tags = "";
+      if (f.has_divergence) tags += '<span class="chip warm">有分叉</span>';
+      if (f.has_duplicates) tags += '<span class="chip mg-tag-copy">有重复</span>';
+      if (f.is_move_chain) tags += '<span class="chip plain">纯移动链</span>';
+      if (Number(f.same_title_count || 0) > 1) tags += '<span class="chip warm">同名不同源 ×' + f.same_title_count + "</span>";
+      if (f.cloud_count) tags += '<span class="chip plain">云端 ' + f.cloud_count + "</span>";
+      var accts = (f.accounts || []).map(function (a) {
+        return '<span class="mg-acct-pill">' + esc(a.label || shortId(a.uid)) + (a.active ? " · 当前" : "") + " ×" + (a.count || 1) + "</span>";
+      }).join("");
+      var firstLocal = (f.replicas || []).filter(function (r) { return r.transport !== "cloud"; })[0] || (f.replicas || [])[0] || {};
+      return '<article class="mg-fam-card" data-fam-code="' + esc(f.code || "") + '">' +
+        '<div class="mg-fam-top"><div class="mg-fam-main"><div class="mg-fam-title-row"><span class="mg-fam-title">' + esc(f.title || "(无标题)") + '</span><span class="chip plain mg-mono">' + esc(f.code || "") + "</span>" + confChipHtml(f) + "</div>" +
+        '<div class="mg-fam-tags">' + tags + (f.origin_label ? '<span class="mg-small">' + esc(f.origin_label) + "</span>" : "") + "</div></div>" +
+        '<div class="mg-fam-acts"><button type="button" class="btn small" data-act="mg_passport" data-key="' + esc(f.logical_id || f.code || firstLocal.sid || "") + '">护照</button>' +
+        '<button type="button" class="btn small ghost" data-act="mg_family_to_wb" data-key="' + esc(f.logical_id || "") + '" data-sid="' + esc(firstLocal.sid || "") + '" data-uid="' + esc(firstLocal.uid || "") + '">在工作台处理</button></div></div>' +
+        '<div class="mg-fam-bottom"><span><b>' + (f.replica_count || 0) + "</b> 副本 · <b>" + (f.version_count || 0) + "</b> 内容版本 · 最多 <b>" + (f.max_identical || 0) + "</b> 份相同</span>" +
+        '<div class="mg-fam-accts">' + accts + "</div><span>" + esc(f.latest_updated_text || "") + "</span></div></article>";
+    }).join("") + "</div>";
+  }
+
+  function familyToWorkbench(famKey, sid, uid) {
+    setView("migration");
+    setMgTab("workbench", true);
+    var targetUid = uid || state.fromUid;
+    var switchSrc = targetUid && String(targetUid) !== String(state.fromUid);
+    if (targetUid) {
+      state.fromUid = targetUid;
+      syncWbFromToInputs();
+    }
+    if (sid) state.checked.add(sid);
+    touchDraft();
+    loadSessions(state.fromUid, switchSrc, { silent: !switchSrc && !!state.sessions.length }).then(function () {
+      renderSessions();
+      var row = sid && document.querySelector('.mg-cand-row[data-row-sid="' + cssEsc(sid) + '"]');
+      if (row) { row.classList.add("flash"); row.scrollIntoView({ block: "center" }); }
+      applyPendingSelect();
+    });
+    schedulePrecheck(80);
+    showToast("已把该家族副本加入工作台草稿。", "ok");
+  }
+
+  /* ---------- 会话护照抽屉与差异对比 ---------- */
+  function openPassportDrawer(key) {
+    if (!key) return;
+    MG.passport.key = String(key);
+    var mask = $("#mgDrawerMask");
+    if (!mask) return;
+    mask.hidden = false;
+    document.body.classList.add("mg-lock-scroll");
+    $("#mgDrawerTitle").textContent = "会话护照";
+    $("#mgDrawerBody").innerHTML = '<div class="sess-loading"><span class="spin"></span>正在读取护照与血缘事件…</div>';
+    req("/api/lineage/passport?key=" + encodeURIComponent(key)).then(function (d) {
+      if (MG.passport.key !== String(key)) return;
+      if (!d || !d.ok) {
+        $("#mgDrawerBody").innerHTML = '<div class="empty">' + esc(msgOf(d)) + "</div>";
+        return;
+      }
+      MG.passport.data = d;
+      MG.passport.loadedKey = String(key);
+      var pick = pickDefaultComparePair(d);
+      MG.passport.a = pick[0];
+      MG.passport.b = pick[1];
+      renderPassport();
+    }).catch(function (e) {
+      if (MG.passport.key !== String(key)) return;
+      $("#mgDrawerBody").innerHTML = '<div class="empty">读取护照失败：' + esc(String(e)) + "</div>";
+    });
+  }
+
+  function closePassportDrawer() {
+    var mask = $("#mgDrawerMask");
+    if (!mask || mask.hidden) return;
+    mask.hidden = true;
+    document.body.classList.remove("mg-lock-scroll");
+    MG.passport.key = "";
+  }
+
+  function pickDefaultComparePair(d) {
+    var f = d.family || {};
+    var locs = (f.replicas || []).filter(function (r) { return r.transport !== "cloud"; });
+    if (locs.length < 2) return [locs[0] ? locs[0].sid : "", ""];
+    var ps = (d.pair_states || []).filter(function (p) {
+      return pairSid(p.a) && pairSid(p.b) && p.state !== "Identical";
+    })[0];
+    if (ps) return [pairSid(ps.a), pairSid(ps.b)];
+    for (var i = 1; i < locs.length; i++) {
+      if ((locs[i].hash || locs[i].hash_short || i) !== (locs[0].hash || locs[0].hash_short || "x")) return [locs[0].sid, locs[i].sid];
+    }
+    return [locs[0].sid, locs[1].sid];
+  }
+
+  function renderPassport() {
+    var d = MG.passport.data;
+    if (!d) return;
+    var f = d.family || {};
+    $("#mgDrawerTitle").textContent = "会话护照 · " + (f.title || f.code || "");
+    var locs = (f.replicas || []).filter(function (r) { return r.transport !== "cloud"; });
+    var ps = d.pair_states || [];
+    var rel = "单一副本";
+    if (locs.length >= 2) {
+      var states = {};
+      ps.forEach(function (p) { states[p.state] = (states[p.state] || 0) + 1; });
+      rel = states.Identical === ps.length ? "全部内容一致" : ((states.Diverge || states.Unknown) ? "存在分叉 / 差异" : "线性先后版本");
+    }
+    var groupsHtml = (d.replica_groups || []).map(function (g) {
+      var rows = (g.replicas || []).map(function (r) {
+        return '<div class="mg-pp-rep"><span class="chip plain">' + esc(r.account_label || shortId(r.uid)) + "</span>" +
+          '<div class="mg-pp-rep-main">' + esc(r.title || "") + "<small>hash " + esc(r.hash_short || "未计算") + " · " + (r.transport === "cloud" ? "云端记录" : (r.messages || 0) + " 条消息") + " · " + esc(r.updated_text || "") + "</small></div>" +
+          '<span class="chip plain">' + esc(originKindText(r)) + "</span></div>";
+      }).join("");
+      return '<div class="mg-pp-group"><div class="mg-pp-group-h"><span>' + esc(g.label || (g.kind === "identical" ? "内容完全一致" : "分支 / 不同版本")) + '</span><span class="chip plain">' + (g.count || (g.replicas || []).length) + " 份</span></div>" + rows + "</div>";
     }).join("");
-    $("#previewMask").classList.add("show");
-    $("#previewClose").focus();   // 危险操作：默认焦点在「关闭」，回车不会直接执行迁移
+
+    var aVal = MG.passport.a, bVal = MG.passport.b;
+    var repOpts = function (selSid) {
+      return locs.map(function (r) {
+        return '<option value="' + esc(r.sid) + '"' + (r.sid === selSid ? " selected" : "") + '>' + esc((r.account_label || "") + " · " + (r.hash_short || "无hash") + " · " + (r.messages || 0) + " 条") + "</option>";
+      }).join("");
+    };
+    var cmpHtml = '<div class="mg-pp-cmp-box"><div class="mg-sec-title" style="margin-top:0">选择两个副本对比</div>';
+    if (locs.length >= 2) {
+      cmpHtml += '<div class="mg-pp-cmp-grid"><label class="mini-field"><span>副本 A</span><select id="ppCmpA" class="mg-sel" data-pp-side="a">' + repOpts(aVal) + '</select></label>' +
+        '<label class="mini-field"><span>副本 B</span><select id="ppCmpB" class="mg-sel" data-pp-side="b">' + repOpts(bVal) + "</select></label></div>" +
+        '<div style="margin-top:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap"><button type="button" class="btn small primary" data-act="mg_diff">对比差异</button><span class="mg-small">对比仅读取转录序列，不做任何写入</span></div>';
+      if (ps.length) {
+        cmpHtml += '<div class="mg-pp-pair-chips">' + ps.slice(0, 12).map(function (p) {
+          var lbl = p.label || p.state;
+          return '<button type="button" class="mg-chip" data-act="mg_pair_pick" data-a="' + esc(pairSid(p.a)) + '" data-b="' + esc(pairSid(p.b)) + '">' + esc(lbl) + "</button>";
+        }).join("") + "</div>";
+      }
+    } else {
+      cmpHtml += '<p class="mg-card-sub">当前家族只有 ' + locs.length + " 个本地副本，暂无对比对象（至少需要 2 个本地副本）。</p>";
+    }
+    cmpHtml += "</div>";
+
+    var evs = (d.events || []).map(function (ev) {
+      return '<li class="mg-tl-item"><div class="mg-tl-meta"><span class="chip plain">' + esc(ev.type_label || ev.type || "事件") + "</span>" +
+        (ev.confidence_label ? '<span class="chip conf-chip ' + confClass(ev.confidence) + '">' + esc(ev.confidence_label) + "</span>" : "") +
+        (ev.from_label || ev.to_label ? '<span class="mg-small">' + esc(ev.from_label || "—") + " → " + esc(ev.to_label || "—") + "</span>" : "") + "</div>" +
+        '<div class="mg-tl-desc">' + esc(ev.description || "") + '</div><div class="mg-tl-time">' + esc(fmtWhen(ev.at) || ev.at || "") + "</div></li>";
+    }).join("");
+
+    var bch = (d.batches || []).map(function (b) {
+      var bid = b.op_id || b.manifest_path || "";
+      return '<button type="button" class="mg-chip" data-act="mg_passport_batch" data-opid="' + esc(bid) + '" title="跳转到任务与回滚">' + esc(b.status_label || b.op_id || "批次") + " · " + esc(b.created_at ? fmtWhen(b.created_at) : "") + "</button>";
+    }).join("");
+
+    var html = '<div class="mg-fam-title-row"><h3 style="font-size:16px;font-weight:650">' + esc(f.title || "(无标题)") + '</h3><span class="chip plain mg-mono">' + esc(f.code || "") + "</span>" + confChipHtml(f) + "</div>" +
+      (f.origin_label ? '<p class="mg-card-sub mg-mt10">' + esc(f.origin_label) + "</p>" : "") +
+      '<div class="mg-pp-metrics"><div class="mg-pp-metric"><span>本地副本数（云端另计 ' + (f.cloud_count || 0) + '）</span><b>' + (f.replica_count != null ? f.replica_count : locs.length) + '</b></div>' +
+      '<div class="mg-pp-metric"><span>不同内容版本数</span><b>' + (f.version_count || 0) + '</b></div><div class="mg-pp-metric"><span>关系结论</span><b>' + esc(rel) + "</b></div></div>" +
+      '<div class="mg-pp-sec"><h4>副本分组（' + (d.replica_groups || []).length + ' 组）</h4>' + (groupsHtml || '<div class="mg-mini-empty">暂无副本记录</div>') + cmpHtml + "</div>" +
+      (d.notes && d.notes.length ? '<div class="mg-banner warn mg-mt10">' + d.notes.map(function (n) { return "<div>" + esc(n) + "</div>"; }).join("") + "</div>" : "") +
+      '<div class="mg-pp-sec"><h4>流转时间线（新 → 旧）</h4><ul class="mg-tl">' + (evs || '<li class="mg-mini-empty">暂无流转事件</li>') + "</ul></div>" +
+      (bch ? '<div class="mg-pp-sec"><h4>关联批次</h4><div class="mg-chips">' + bch + "</div></div>" : "");
+    $("#mgDrawerBody").innerHTML = html;
   }
+
+  function runLineageDiff() {
+    var a = MG.passport.a, b = MG.passport.b;
+    if (!a || !b) { showToast("请选择两个本地副本进行对比。", "err"); return; }
+    if (a === b) { showToast("请分别选择两个不同的副本。", "err"); return; }
+    openMgModal({
+      title: "副本差异对比", wide: true,
+      html: '<div class="sess-loading"><span class="spin"></span>正在逐条比对规范化消息序列…</div>',
+      buttons: [{ label: "关闭", cls: "btn ghost" }]
+    });
+    postAction({ action: "lineage_diff", a: a, b: b }).then(function (d) {
+      if (!$("#mgModal").classList.contains("show")) return;
+      if (!d || !d.ok) {
+        $("#mgModalBody").innerHTML = '<div class="mg-banner danger">' + esc(msgOf(d)) + "</div>";
+        return;
+      }
+      var st = d.state || "Unknown";
+      var stLabel = d.state_label || { Identical: "完全一致", FastForward: "B 可快进（B 领先）", Ahead: "A 可快进（A 领先）", Diverge: "同族分叉", Unknown: "来源未知 / 证据不足" }[st] || st;
+      var html = '<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px"><span class="mg-state-badge ' + esc(st) + '">' + esc(st) + '</span><b style="color:var(--text)">' + esc(stLabel) + '</b></div>' +
+        (d.summary_text ? '<p style="color:var(--text)">' + esc(d.summary_text) + "</p>" : "");
+      var aInfo = d.a || {}, bInfo = d.b || {};
+      html += '<div class="mg-table-wrap"><table class="mg-table"><thead><tr><th>对比方</th><th>账号 / 会话</th><th>指纹 / 条数</th></tr></thead><tbody>' +
+        "<tr><td><b>A</b></td><td>" + esc(aInfo.account_label || "") + " · " + esc(aInfo.title || shortId(aInfo.sid)) + '</td><td><span class="mg-mono">' + esc(aInfo.hash_short || "—") + "</span> · " + (aInfo.messages || aInfo.entries || 0) + " 条</td></tr>" +
+        "<tr><td><b>B</b></td><td>" + esc(bInfo.account_label || "") + " · " + esc(bInfo.title || shortId(bInfo.sid)) + '</td><td><span class="mg-mono">' + esc(bInfo.hash_short || "—") + "</span> · " + (bInfo.messages || bInfo.entries || 0) + " 条</td></tr></tbody></table></div>";
+
+      if (st === "Identical") {
+        html += '<div class="mg-banner info" style="font-size:14px;text-align:center;padding:18px">两份副本规范化内容完全一致（共 ' + (d.common_prefix != null ? d.common_prefix : (aInfo.entries || aInfo.messages || 0)) + " 条规范化记录）· 无需任何处理</div>";
+      } else if (st === "Unknown") {
+        html += '<div class="mg-banner danger"><b>证据不足或跨族同名不同源：禁止任何自动覆盖/快进。</b><br>只能人工查看下方摘录，或在「血缘账本」中确认来源后再处理。</div>';
+      } else {
+        var samples = (d.common_samples || []).slice(0, 3).map(function (m) {
+          return '<div class="mg-diff-msg"><div class="mg-diff-msg-head">' + roleChip(m.role) + "<span>" + esc(m.at || "") + "</span></div><div class=\"mg-diff-msg-txt\">" + esc(m.text || "") + "</div></div>";
+        }).join("");
+        html += '<details class="mg-fold"><summary>共同前缀 ' + (d.common_prefix || 0) + " 条规范化记录（点击展开抽样示例）</summary>" + (samples || '<div class="mg-mini-empty">无抽样内容</div>') + "</details>";
+      }
+      if (st !== "Identical") {
+        var uniq = function (arr) {
+          if (!arr || !arr.length) return '<div class="mg-mini-empty">无额外消息</div>';
+          return arr.map(function (m) {
+            return '<div class="mg-diff-msg"><div class="mg-diff-msg-head">' + roleChip(m.role) + "<span>" + esc(m.at || "") + '</span></div><div class="mg-diff-msg-txt">' + esc(m.text || "") + "</div></div>";
+          }).join("");
+        };
+        html += '<div class="mg-diff-cols"><div class="mg-diff-col"><h5>左栏 · A 独有（' + ((d.a_unique || []).length) + ' 条摘录）</h5>' + uniq(d.a_unique) + '</div><div class="mg-diff-col"><h5>右栏 · B 独有（' + ((d.b_unique || []).length) + ' 条摘录）</h5>' + uniq(d.b_unique) + "</div></div>";
+      }
+      $("#mgModalBody").innerHTML = html;
+      var foot = $("#mgModalFoot");
+      foot.innerHTML = "";
+      var closeBtn = document.createElement("button");
+      closeBtn.type = "button"; closeBtn.className = "btn ghost"; closeBtn.textContent = "关闭";
+      closeBtn.addEventListener("click", function () { closeMgModal(true); });
+      foot.appendChild(closeBtn);
+      if (d.can_fast_forward) {
+        var aheadIsA = d.ahead_side !== "b"; // 'a' 表示 A 领先
+        var fromR = aheadIsA ? aInfo : bInfo, toR = aheadIsA ? bInfo : aInfo;
+        var fromSid = aheadIsA ? a : b, toSid = aheadIsA ? b : a;
+        var dirText = (aheadIsA ? "用 A 更新 B" : "用 B 更新 A") + "（" + (fromR.account_label || "") + " → " + (toR.account_label || "") + "）";
+        var ffBtn = document.createElement("button");
+        ffBtn.type = "button"; ffBtn.className = "btn primary"; ffBtn.id = "mgFfBtn";
+        ffBtn.textContent = "快进更新落后副本（先备份 JSONL）";
+        ffBtn.addEventListener("click", function () { runFastForward(fromSid, toSid, dirText); });
+        foot.appendChild(ffBtn);
+        var dirLine = document.createElement("p");
+        dirLine.className = "mg-card-sub";
+        dirLine.style.width = "100%";
+        dirLine.textContent = "快进方向：" + dirText + "；源为 " + (aheadIsA ? "A" : "B") + "，目标为 " + (aheadIsA ? "B" : "A") + "，只追加缺失尾部，不改写公共前缀。";
+        foot.parentNode.insertBefore(dirLine, foot);
+        setTimeout(function () { if (dirLine.parentNode) dirLine.parentNode.removeChild(dirLine); }, 0);
+        // 将方向说明直接放进 modalBody 末尾，避免生命周期残留
+        var noteP = document.createElement("p");
+        noteP.className = "mg-card-sub mg-mt10";
+        noteP.textContent = "可安全快进：" + dirText + "。仅追加领先方尾部多出的消息，写入前先备份目标 JSONL。";
+        $("#mgModalBody").appendChild(noteP);
+      }
+    }).catch(function (e) {
+      $("#mgModalBody").innerHTML = '<div class="mg-banner danger">对比失败：' + esc(String(e)) + "</div>";
+    });
+  }
+
+  function roleChip(role) {
+    var r = String(role || "");
+    return '<span class="chip plain">' + (r === "user" ? "用户" : (r === "assistant" ? "助手" : esc(r || "消息"))) + "</span>";
+  }
+
+  function runFastForward(fromSid, toSid, dirText) {
+    uiConfirm("确认执行快进更新？\n\n方向：" + dirText + "\n\n操作会先备份落后副本的 JSONL 文件，再把领先副本多出的消息追加到目标文件末尾。完成后可在「任务与回滚」中回滚本批次。", "确认快进更新", { danger: true }).then(function (ok) {
+      if (!ok) return;
+      var t = showToast("正在备份并执行快进…", "info", true);
+      postAction({ action: "lineage_fast_forward", from_sid: fromSid, to_sid: toSid }).then(function (d) {
+        if (d && d.ok) {
+          updateToast(t, msgOf(d), "ok");
+          closeMgModal(true);
+          var key = MG.passport.loadedKey || MG.passport.key;
+          if (key) openPassportDrawer(key);
+          if (MG.overview) { MG.overviewLoading = false; loadOverview(true); }
+          MG.batches = null;
+        } else {
+          updateToast(t, msgOf(d), "err");
+        }
+      }).catch(function (e) {
+        if (e && e.unauthorized) return handleUnauthorized();
+        updateToast(t, "快进请求失败：" + e, "err");
+      });
+    });
+  }
+
+  /* ---------- 分组与随迁 ---------- */
+  function defaultGroupExtras(ex) {
+    var d = { spaces: true, memory: false, connectors: true, automations: false };
+    if (ex) Object.keys(d).forEach(function (k) { if (ex[k] != null) d[k] = !!ex[k]; });
+    return d;
+  }
+
+  function loadGroups(force) {
+    if (MG.groupsLoading) return MG.groupsLoadingPromise || Promise.resolve();
+    if (MG.groupsLoaded && !force) { renderGroupList(); renderGroupEditor(); return Promise.resolve(); }
+    MG.groupsLoading = true;
+    var p = req("/api/groups").then(function (d) {
+      MG.groupsLoading = false;
+      if (!d || !d.ok) { showToast(msgOf(d), "err"); return; }
+      MG.groupsLoaded = true;
+      MG.groups = d.groups || [];
+      if (!MG.gDraft) {
+        var first = MG.groups[0];
+        if (first) selectGroup(first.group_id);
+        else renderGroupEditor();
+      } else if (MG.gDraft.group_id) {
+        var fresh = MG.groups.filter(function (g) { return g.group_id === MG.gDraft.group_id; })[0];
+        if (fresh && !MG.gDirty) { MG.gDraft = deepCopy(fresh); renderGroupEditor(); }
+      }
+      renderGroupList();
+      // 编辑中有未保存修改时绝不重绘编辑器 DOM，避免抢走输入框焦点
+      syncGroupPreviewSelects();
+    }).catch(function (e) {
+      MG.groupsLoading = false;
+      if (!(e && e.unauthorized)) showToast("加载分组失败：" + e, "err");
+    });
+    MG.groupsLoadingPromise = p;
+    return p;
+  }
+
+  function renderGroupList() {
+    var box = $("#grpList");
+    if (!box) return;
+    if (!MG.groups.length) {
+      box.innerHTML = '<div class="mg-mini-empty">' + (MG.groupsLoaded ? "还没有分组。点上方「新建分组」创建第一个随切随迁规则。" : "正在加载分组…") + "</div>";
+      return;
+    }
+    box.innerHTML = MG.groups.map(function (g) {
+      var on = (MG.gSelectedId && MG.gSelectedId === g.group_id) || (MG.gDraft && MG.gDraft.group_id === g.group_id);
+      var memN = g.local_resolved_count != null ? g.local_resolved_count : (g.resolved_count || (g.resolved_members || []).length);
+      var trg = (g.trigger_manual ? '<span class="chip plain">切号</span>' : "") + (g.trigger_relay ? '<span class="chip plain">接力</span>' : "");
+      return '<button type="button" class="mg-grp-item' + (on ? " active" : "") + '" data-act="mg_grp_select" data-gid="' + esc(g.group_id) + '">' +
+        '<div class="mg-grp-item-top"><span class="mg-grp-dot" style="background:' + esc(g.color || "#00BE97") + '"></span><b>' + esc(g.name) + "</b>" +
+        '<span class="chip ' + (g.enabled !== false ? "ok" : "plain") + '">' + (g.enabled !== false ? "启用" : "停用") + "</span></div>" +
+        '<div class="mg-grp-item-meta"><span>' + memN + ' 个成员</span><span>· ' + (g.mode === "move" ? "移动" : "复制") + '</span>' + trg + "</div></button>";
+    }).join("");
+  }
+
+  function selectGroup(gid) {
+    var g = MG.groups.filter(function (x) { return String(x.group_id) === String(gid); })[0];
+    if (!g) return;
+    MG.gSelectedId = g.group_id;
+    MG.gDraft = deepCopy(g);
+    MG.gDraft.filter = Object.assign({ space: "", keyword: "" }, g.filter || {});
+    MG.gDraft.extras = defaultGroupExtras(g.extras);
+    MG.gDirty = false;
+    MG.gOverrides = {};
+    renderGroupList();
+    renderGroupEditor();
+  }
+
+  function newGroupDraft() {
+    var g = {
+      group_id: "", name: "新分组", color: "#00BE97", mode: "copy", target_policy: "to_target", fixed_target_uid: "",
+      trigger_manual: true, trigger_relay: false, conflict_policy: "pause", cloud_policy: "skip",
+      extras: defaultGroupExtras(), enabled: true, member_sids: [], excluded_sids: [], filter: { space: "", keyword: "" },
+      resolved_members: []
+    };
+    MG.gSelectedId = "__new__";
+    MG.gDraft = g;
+    MG.gDirty = true;
+    MG.gPreview = null;
+    MG.gOverrides = {};
+    renderGroupList();
+    renderGroupEditor();
+    renderGroupPreviewPlaceholder();
+  }
+
+  function renderGroupEditor() {
+    var box = $("#grpEditor");
+    if (!box) return;
+    var g = MG.gDraft;
+    if (!g) {
+      box.innerHTML = '<div class="empty">在左侧选择一个分组进行编辑，或点击「新建分组」。</div>';
+      return;
+    }
+    g.extras = defaultGroupExtras(g.extras);
+    g.filter = Object.assign({ space: "", keyword: "" }, g.filter || {});
+    var bound = allBoundAccounts();
+    var fixedOpts = bound.map(function (a) {
+      return '<option value="' + esc(a.uid) + '"' + (String(a.uid) === String(g.fixed_target_uid || "") ? " selected" : "") + ">" + esc(a.name + (a.nickname ? "（" + a.nickname + "）" : "")) + "</option>";
+    }).join("");
+    var mems = g.resolved_members || [];
+    var memHtml = mems.length ? mems.map(function (m) {
+      return '<div class="mg-ge-mem"><div class="mg-ge-mem-main"><b>' + esc(m.title || shortId(m.sid)) + '</b><small>' + esc(m.account_label || shortId(m.uid)) + (m.space ? " · " + esc(m.space) : "") + "</small></div>" +
+        '<button type="button" class="btn small ghost" data-act="mg_passport" data-key="' + esc(m.sid) + '">护照</button>' +
+        '<button type="button" class="btn small danger-ghost" data-act="mg_grp_remove_member" data-sid="' + esc(m.sid) + '">移出</button></div>';
+    }).join("") : '<div class="mg-mini-empty">暂无钉选成员。可「添加会话到组」或填写下方动态条件。</div>';
+
+    box.innerHTML =
+      '<div class="mg-ge-head"><div style="flex:1;min-width:180px"><label class="mini-field"><span>分组名称（1–40 字）</span><input class="input" id="geName" data-ge-name="1" value="' + esc(g.name) + '" maxlength="40"></label></div>' +
+      '<div style="display:flex;flex-direction:column;align-items:flex-end;gap:6px"><span class="mg-dirty-pill' + (MG.gDirty ? " is-dirty" : "") + '" id="geDirtyHint">' + (MG.gDirty ? "有未保存修改" : "已保存") + '</span>' +
+      '<label class="switch" title="启用此分组"><input type="checkbox" data-ge="enabled"' + (g.enabled !== false ? " checked" : "") + '><span></span></label></div></div>' +
+      '<div class="mg-ge-row2 mg-mb10">' +
+        '<label class="mini-field"><span>随迁模式</span><select class="mg-sel" data-ge="mode"><option value="copy"' + (g.mode !== "move" ? " selected" : "") + '>复制副本（源保留）</option><option value="move"' + (g.mode === "move" ? " selected" : "") + '>移动归属（源不再显示）</option></select></label>' +
+        '<label class="mini-field"><span>目标策略</span><select class="mg-sel" data-ge="target_policy"><option value="to_target"' + (g.target_policy !== "fixed" && g.target_policy !== "next_pool" ? " selected" : "") + '>跟随本次切号目标</option><option value="fixed"' + (g.target_policy === "fixed" ? " selected" : "") + '>固定绑定账号</option><option value="next_pool"' + (g.target_policy === "next_pool" ? " selected" : "") + '>跟随积分池下一站</option></select></label>' +
+      "</div>" +
+      '<div class="mg-mb10" id="geFixedWrap"' + (g.target_policy === "fixed" ? "" : " hidden") + '><label class="mini-field"><span>固定目标账号（已绑定）</span><select class="mg-sel" data-ge="fixed_target_uid">' + (fixedOpts || '<option value="">无可用绑定账号</option>') + "</select></label></div>" +
+      '<div class="mg-sec-title">成员与动态条件（手动排除优先于包含规则）</div>' +
+      '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:7px;flex-wrap:wrap"><span class="mg-card-sub">已解析本地成员 ' + (g.local_resolved_count != null ? g.local_resolved_count : mems.length) + " 个 · 钉选 " + (g.member_sids || []).length + " · 排除 " + (g.excluded_sids || []).length + '</span><button type="button" class="btn small" data-act="mg_grp_add_member">添加会话到组</button></div>' +
+      '<div class="mg-ge-mem-list" id="geMembers">' + memHtml + "</div>" +
+      '<div class="mg-ge-row2 mg-mt10">' +
+        '<label class="mini-field"><span>空间名称包含</span><input class="input" data-ge-filter="space" value="' + esc(g.filter.space) + '" placeholder="如：工作空间（可留空）"></label>' +
+        '<label class="mini-field"><span>标题 / 关键词包含</span><input class="input" data-ge-filter="keyword" value="' + esc(g.filter.keyword) + '" placeholder="如：周报（可留空）"></label>' +
+      "</div>" +
+      '<div class="mg-sec-title">触发器与冲突处理</div>' +
+      '<div class="mg-ge-switches">' +
+        '<div class="mg-ge-sw-item"><div>手动切号时跟随<small>账号卡点击切换时预演</small></div><label class="switch"><input type="checkbox" data-ge="trigger_manual"' + (g.trigger_manual ? " checked" : "") + '><span></span></label></div>' +
+        '<div class="mg-ge-sw-item"><div>积分接力时跟随<small>接力交接时自动并入</small></div><label class="switch"><input type="checkbox" data-ge="trigger_relay"' + (g.trigger_relay ? " checked" : "") + '><span></span></label></div>' +
+      "</div>" +
+      '<label class="mini-field mg-mt10"><span>冲突策略（目标有同族副本时）</span><select class="mg-sel" data-ge="conflict_policy">' +
+        '<option value="pause"' + (g.conflict_policy === "pause" ? " selected" : "") + ">暂停询问（默认，切号前拦截）</option>" +
+        '<option value="skip_identical"' + (g.conflict_policy === "skip_identical" ? " selected" : "") + ">相同跳过 / 分叉再问</option>" +
+        '<option value="keep_both"' + (g.conflict_policy === "keep_both" ? " selected" : "") + ">分叉并存保留</option>" +
+        '<option value="overwrite_clone"' + (g.conflict_policy === "overwrite_clone" ? " selected" : "") + ">仅覆盖本工具克隆副本</option></select></label>" +
+      '<div class="mg-sec-title">随附包开关</div>' +
+      '<div class="mg-ge-switches">' +
+        geExtraSw("spaces", "空间映射", "同名空间复用/创建", g.extras.spaces) +
+        geExtraSw("connectors", "连接器", "合并连接器配置", g.extras.connectors) +
+        geExtraSw("memory", "长期记忆", "合并记忆文件", g.extras.memory) +
+        geExtraSw("automations", "自动化（防重复调度）", "默认关闭，谨慎开启", g.extras.automations) +
+      "</div>" +
+      '<div class="mg-ge-actions">' + (g.group_id ? '<button type="button" class="btn danger-ghost small" data-act="mg_grp_del" data-gid="' + esc(g.group_id) + '">删除分组</button>' : "<span></span>") +
+      '<div class="mg-ge-actions-r"><button type="button" class="btn small ghost" data-act="mg_grp_reload">放弃未保存修改</button>' +
+      '<button type="button" class="' + (MG.gDirty ? "btn small primary" : "btn small") + '" id="geSaveBtn" data-act="mg_grp_save">保存分组</button></div></div>';
+  }
+
+  function geExtraSw(key, label, sub, on) {
+    return '<div class="mg-ge-sw-item"><div>' + label + "<small>" + sub + '</small></div><label class="switch"><input type="checkbox" data-ge-extra="' + key + '"' + (on ? " checked" : "") + "><span></span></label></div>";
+  }
+
+  function renderGroupMemberList() {
+    var g = MG.gDraft, el = $("#geMembers");
+    if (!g || !el) return;
+    var mems = g.resolved_members || [];
+    el.innerHTML = mems.length ? mems.map(function (m) {
+      return '<div class="mg-ge-mem"><div class="mg-ge-mem-main"><b>' + esc(m.title || shortId(m.sid)) + '</b><small>' + esc(m.account_label || shortId(m.uid)) + "</small></div>" +
+        '<button type="button" class="btn small ghost" data-act="mg_passport" data-key="' + esc(m.sid) + '">护照</button>' +
+        '<button type="button" class="btn small danger-ghost" data-act="mg_grp_remove_member" data-sid="' + esc(m.sid) + '">移出</button></div>';
+    }).join("") : '<div class="mg-mini-empty">暂无成员，点击「添加会话到组」选择会话。</div>';
+  }
+
+  function markGroupDirty() {
+    MG.gDirty = true;
+    var el = $("#geDirtyHint");
+    if (el) { el.className = "mg-dirty-pill is-dirty"; el.textContent = "有未保存修改"; }
+    var btn = $("#geSaveBtn");
+    if (btn) btn.className = "btn small primary";
+  }
+
+  function collectGroupDraft() {
+    var g = deepCopy(MG.gDraft || {});
+    var nm = $("#geName");
+    if (nm) g.name = nm.value.trim();
+    $$("[data-ge]", $("#grpEditor")).forEach(function (el) {
+      var k = el.getAttribute("data-ge");
+      g[k] = el.type === "checkbox" ? el.checked : el.value;
+    });
+    $$("[data-ge-filter]", $("#grpEditor")).forEach(function (el) {
+      g.filter = g.filter || {};
+      g.filter[el.getAttribute("data-ge-filter")] = el.value.trim();
+    });
+    $$("[data-ge-extra]", $("#grpEditor")).forEach(function (el) {
+      g.extras = g.extras || {};
+      g.extras[el.getAttribute("data-ge-extra")] = el.checked;
+    });
+    g.extras = defaultGroupExtras(g.extras);
+    g.member_sids = (g.member_sids || []).slice();
+    g.excluded_sids = (g.excluded_sids || []).slice();
+    return g;
+  }
+
+  function saveGroupDraft(fromPreview) {
+    var g = collectGroupDraft();
+    if (!g.name || g.name.length < 1 || g.name.length > 40) { showToast("分组名称需为 1–40 个字符。", "err"); return Promise.resolve(false); }
+    if (g.target_policy === "fixed" && !g.fixed_target_uid) { showToast("选择「固定绑定账号」策略时需指定固定目标账号。", "err"); return Promise.resolve(false); }
+    MG.gDraft = g;
+    if (fromPreview) var t = showToast("检测到未保存的分组修改，正在先保存…", "info", true);
+    return postAction({ action: "groups_save", group: g }).then(function (d) {
+      if (t) removeToast(t);
+      if (!d || !d.ok || !d.group) {
+        showToast("保存分组失败：" + msgOf(d), "err");
+        return false;
+      }
+      var saved = d.group;
+      MG.gSelectedId = saved.group_id;
+      MG.gDraft = deepCopy(saved);
+      MG.gDirty = false;
+      var idx = -1;
+      MG.groups.forEach(function (x, i) { if (x.group_id === saved.group_id) idx = i; });
+      if (idx >= 0) MG.groups[idx] = saved; else MG.groups.unshift(saved);
+      renderGroupList();
+      renderGroupEditor();
+      if (!fromPreview) showToast("分组「" + saved.name + "」已保存。", "ok");
+      return true;
+    }).catch(function (e) {
+      if (t) removeToast(t);
+      showToast("保存分组请求失败：" + e, "err");
+      return false;
+    });
+  }
+
+  function removeGroupMember(sid) {
+    var g = MG.gDraft;
+    if (!g) return;
+    var mem = (g.resolved_members || []).filter(function (m) { return m.sid === sid; })[0] || {};
+    // 同族成员一并从钉选移除并加入排除，保证手动排除优先语义稳定
+    var lids = {};
+    if (mem.logical_id) lids[mem.logical_id] = true;
+    (g.resolved_members || []).forEach(function (m) { if (m.sid === sid && m.logical_id) lids[m.logical_id] = true; });
+    var rem = [];
+    (g.member_sids || []).forEach(function (id) {
+      var mm = (g.resolved_members || []).filter(function (m) { return m.sid === id; })[0];
+      if (id === sid || (mm && mm.logical_id && lids[mm.logical_id])) {
+        if (g.excluded_sids.indexOf(id) < 0) g.excluded_sids.push(id);
+      } else rem.push(id);
+    });
+    if (rem.indexOf(sid) >= 0) rem = rem.filter(function (x) { return x !== sid; });
+    if (g.excluded_sids.indexOf(sid) < 0) g.excluded_sids.push(sid);
+    g.member_sids = rem;
+    g.resolved_members = (g.resolved_members || []).filter(function (m) { return m.sid !== sid && !(m.logical_id && lids[m.logical_id]); });
+    markGroupDirty();
+    renderGroupMemberList();
+  }
+
+  function openAddMemberModal() {
+    if (!MG.gDraft) { showToast("请先选择或新建一个分组。", "info"); return; }
+    MG.addPick = new Set(MG.gDraft.member_sids || []);
+    (MG.gDraft.resolved_members || []).forEach(function (m) { MG.addPick.add(m.sid); });
+    MG.addQuery = "";
+    MG.addUid = state.fromUid || activeLocalUid();
+    openMgModal({
+      title: "添加会话到分组", wide: true,
+      html: '<div class="mg-cand-toolbar mg-mb10"><label class="mini-field" style="flex:1"><span>来源账号</span><select id="gaUid" class="mg-sel">' +
+        localAccounts().map(function (a) { return '<option value="' + esc(a.uid) + '"' + (String(a.uid) === String(MG.addUid) ? " selected" : "") + ">" + esc(a.label || a.name) + "</option>"; }).join("") +
+        '</select></label><label class="mini-field" style="flex:1"><span>筛选</span><input class="input slim" id="gaSearch" placeholder="搜索标题或空间" value=""></label></div>' +
+        '<div class="mg-card-sub" id="gaCount">正在读取会话…</div><div class="mg-ge-mem-list" id="gaList" style="max-height:380px;margin-top:8px"><div class="sess-loading">正在加载…</div></div>',
+      buttons: [
+        { label: "取消", cls: "btn ghost" },
+        { label: "添加所选到组", cls: "btn primary", onClick: confirmAddMembers }
+      ]
+    });
+    loadAddCandidates(MG.addUid);
+  }
+
+  function loadAddCandidates(uid) {
+    MG.addUid = uid || MG.addUid;
+    req("/api/sessions?uid=" + encodeURIComponent(MG.addUid) + "&limit=500").then(function (d) {
+      if (!$("#gaList")) return;
+      if (!d || !d.ok) { $("#gaList").innerHTML = '<div class="empty">' + esc(msgOf(d)) + "</div>"; return; }
+      MG.addSessions = (d.sessions || []).map(function (s) { s._uidLabel = acctLabelOfUid(s.uid || MG.addUid); return s; });
+      renderAddMemberList();
+    }).catch(function () {
+      if ($("#gaList")) $("#gaList").innerHTML = '<div class="empty">读取会话失败</div>';
+    });
+  }
+
+  function acctLabelOfUid(uid) {
+    var a = accountByUid(uid);
+    return a ? (a.label || a.name) : shortId(uid);
+  }
+
+  function renderAddMemberList() {
+    var listEl = $("#gaList");
+    if (!listEl) return;
+    var q = String(MG.addQuery || "").trim().toLowerCase();
+    var memSids = new Set(((MG.gDraft || {}).member_sids || []));
+    var rows = MG.addSessions.filter(function (s) {
+      if (!q) return true;
+      return String(s.title || "").toLowerCase().indexOf(q) >= 0 || String(s.space || "").toLowerCase().indexOf(q) >= 0;
+    });
+    listEl.innerHTML = rows.length ? rows.map(function (s) {
+      var inGrp = memSids.has(s.id);
+      var ck = MG.addPick.has(s.id) || inGrp;
+      return '<label class="mg-relay-item" style="padding:8px 0"><input type="checkbox" class="chk" data-ga-sid="' + esc(s.id) + '"' + (ck ? " checked" : "") + (inGrp ? " disabled" : "") + ">" +
+        '<span title="' + esc(s.title) + '">' + esc(s.title || "(无标题)") + (inGrp ? "（已在钉选中）" : "") + '</span><small>' + esc(s.space || "") + "</small></label>";
+    }).join("") : '<div class="empty">没有匹配的本地会话</div>';
+    var c = $("#gaCount");
+    if (c) c.textContent = "共 " + MG.addSessions.length + " 个本地会话，当前列表 " + rows.length + " 个 · 已选 " + MG.addPick.size + " 个";
+  }
+
+  function confirmAddMembers() {
+    if (!MG.gDraft) return;
+    MG.gDraft = collectGroupDraft();
+    MG.gDraft.member_sids = MG.gDraft.member_sids || [];
+    MG.gDraft.excluded_sids = MG.gDraft.excluded_sids || [];
+    MG.gDraft.resolved_members = MG.gDraft.resolved_members || [];
+    var added = 0;
+    MG.addPick.forEach(function (sid) {
+      if (MG.gDraft.member_sids.indexOf(sid) < 0) { MG.gDraft.member_sids.push(sid); added++; }
+      MG.gDraft.excluded_sids = MG.gDraft.excluded_sids.filter(function (x) { return x !== sid; });
+      if (!MG.gDraft.resolved_members.some(function (m) { return m.sid === sid; })) {
+        var s = MG.addSessions.filter(function (x) { return x.id === sid; })[0];
+        if (s) MG.gDraft.resolved_members.push({ sid: s.id, title: s.title || "(无标题)", uid: s.uid || MG.addUid, account_label: s._uidLabel || acctLabelOfUid(s.uid || MG.addUid), space: s.space || "", logical_id: s.logical_id || "" });
+      }
+    });
+    markGroupDirty();
+    renderGroupEditor();
+    return true;
+  }
+
+  function syncGroupPreviewSelects() {
+    var f = $("#gpFrom"), t = $("#gpTarget");
+    if (!f || !t) return;
+    var locs = localAccounts();
+    var fHtml = locs.map(function (a) { return '<option value="' + esc(a.uid) + '">' + esc(a.label || a.name) + "</option>"; }).join("");
+    var fChanged = f.innerHTML !== fHtml;
+    if (fChanged) f.innerHTML = fHtml;
+    // innerHTML 重建 options 后浏览器会自动选中第一项，不能把那个自动值当成用户已选值。
+    var curF = MG.gpFrom || (!fChanged ? f.value : "") || activeLocalUid();
+    if (locs.some(function (a) { return String(a.uid) === String(curF); })) f.value = curF;
+    else if (locs.length) f.value = locs[0].uid;
+
+    var bound = allBoundAccounts();
+    var tHtml = bound.map(function (a) { return '<option value="' + esc(a.uid) + '">' + esc(a.name + (a.nickname ? "（" + a.nickname + "）" : "")) + "</option>"; }).join("");
+    var tChanged = t.innerHTML !== tHtml;
+    if (tChanged) t.innerHTML = tHtml;
+    var curT = MG.gpTarget || (!tChanged ? t.value : "") || "";
+    if (!curT || !bound.some(function (a) { return String(a.uid) === String(curT); })) {
+      var next = (state.data && state.data.pool && state.data.pool.recommended_next) || "";
+      var rec = bound.filter(function (a) { return a.name === next; })[0];
+      var other = bound.filter(function (a) { return String(a.uid) !== String(f.value); })[0];
+      if (rec && String(rec.uid) === String(f.value)) rec = null;
+      curT = (rec || other || bound[0] || {}).uid || "";
+      if (String(curT) === String(f.value) && other) curT = other.uid;
+    }
+    if (curT && t.value !== curT) t.value = curT;
+  }
+
+  function renderGroupPreviewPlaceholder() {
+    var out = $("#grpPreviewOut"), rb = $("#grpRunBtn");
+    if (out) out.innerHTML = '<div class="mg-mini-empty">点击「计算预演」查看命中组与去重后明细（0 写入）。若有未保存修改会先自动保存。</div>';
+    if (rb) rb.disabled = true;
+  }
+
+  function groupPreviewSpec() {
+    var tUid = ($("#gpTarget") || {}).value || "";
+    var tAcc = allBoundAccounts().filter(function (a) { return String(a.uid) === String(tUid); })[0];
+    var onlySel = $("#gpOnlySel") && $("#gpOnlySel").checked && MG.gDraft && MG.gDraft.group_id;
+    return {
+      trigger: ($("#gpTrigger") || {}).value || "manual",
+      target_uid: tUid,
+      target_name: tAcc ? tAcc.name : "",
+      from_uid: ($("#gpFrom") || {}).value || "",
+      group_ids: onlySel ? [MG.gDraft.group_id] : [],
+      item_overrides: Object.assign({}, MG.gOverrides)
+    };
+  }
+
+  function runGroupPreview(opts) {
+    opts = opts || {};
+    var doReq = function () {
+      var spec = groupPreviewSpec();
+      if (!spec.target_uid && !spec.target_name) {
+        if (!opts.silent) showToast("请先选择预演目标账号。", "err");
+        return Promise.resolve();
+      }
+      var seq = ++MG.gPreviewSeq;
+      MG.gPreviewLoading = true;
+      if (!opts.silent) $("#grpPreviewOut").innerHTML = '<div class="sess-loading"><span class="spin"></span>正在计算分组预演…</div>';
+      return postAction(Object.assign({ action: "groups_preview" }, spec)).then(function (d) {
+        if (seq !== MG.gPreviewSeq) return;
+        MG.gPreviewLoading = false;
+        MG.gPreview = (d && d.ok) ? d : { ok: false, summary: {}, items: [], blocked_reason: msgOf(d), can_execute: false };
+        renderGroupPreview();
+      }).catch(function (e) {
+        if (seq !== MG.gPreviewSeq) return;
+        MG.gPreviewLoading = false;
+        if (e && e.unauthorized) return handleUnauthorized();
+        MG.gPreview = { ok: false, summary: {}, items: [], blocked_reason: "预演请求失败：" + e, can_execute: false };
+        renderGroupPreview();
+      });
+    };
+    if (!opts.skipSave && MG.gDraft && MG.gDirty) {
+      return saveGroupDraft(true).then(function (ok) { if (ok) return doReq(); });
+    }
+    return doReq();
+  }
+
+  function renderGroupPreview() {
+    var out = $("#grpPreviewOut"), rb = $("#grpRunBtn"), p = MG.gPreview;
+    if (!out) return;
+    if (!p) { renderGroupPreviewPlaceholder(); return; }
+    var s = p.summary || {};
+    var matched = (p.matched_groups || []).map(function (g) {
+      return '<span class="chip ok">' + esc(g.name) + "（" + (g.mode === "move" ? "移动" : "复制") + "）</span>";
+    }).join("");
+    var other = (p.other_target_groups || []).map(function (g) {
+      return '<div class="mg-gp-item-meta">固定目标组「' + esc(g.name) + "」目标为 " + esc(g.fixed_target_label || shortId(g.fixed_target_uid)) + "，本次不混入执行计划</div>";
+    }).join("");
+    var rows = (p.items || []).map(function (it) {
+      var stCls = it.planned_action === "blocked" ? "bad" : (it.planned_action === "skip" ? "plain" : "ok");
+      var stTxt = it.status_label || (it.planned_action === "skip" ? "跳过" : (it.item_mode === "move" ? "移动" : "复制"));
+      var ctrl = "";
+      var showOvSel = (it.status === "conflict" || it.decision === "ask" || MG.gOverrides[it.src_sid] != null) && it.status !== "skip_identical";
+      if (showOvSel) {
+        var cur = MG.gOverrides[it.src_sid] != null ? MG.gOverrides[it.src_sid] : (it.decision || "");
+        ctrl = '<select class="mg-sel mg-mt10" data-gov-sid="' + esc(it.src_sid) + '">' +
+          '<option value=""' + (cur === "" ? " selected" : "") + '>请选择处理方式</option>' +
+          '<option value="keep_both"' + (cur === "keep_both" ? " selected" : "") + '>并存保留</option>' +
+          '<option value="skip"' + (cur === "skip" ? " selected" : "") + '>本次跳过</option>' +
+          (cur === "overwrite_clone" ? '<option value="overwrite_clone" selected>覆盖克隆副本</option>' : "") + "</select>";
+      }
+      return '<div class="mg-gp-item"><div class="mg-gp-item-top"><span class="chip ' + stCls + '">' + esc(stTxt) + '</span><span class="chip ' + (it.item_mode === "move" ? "warm" : "plain") + '">' + (it.item_mode === "move" ? "移动" : "复制") + "</span>" +
+        (it.group_names || []).map(function (n) { return '<span class="chip plain">' + esc(n) + "</span>"; }).join("") + "</div>" +
+        '<div class="mg-gp-item-t">' + esc(it.title || shortId(it.src_sid)) + "</div>" +
+        '<div class="mg-gp-item-meta">' + esc(it.actual_from_label || it.from_label || shortId(it.actual_from_uid || it.from_uid)) + " → " + esc(it.to_label || "") + "</div>" +
+        (it.reason ? '<div class="mg-gp-item-reason">' + esc(it.reason) + "</div>" : "") + ctrl + "</div>";
+    }).join("");
+
+    var blockedNote = "";
+    if ((s.pause_blocked || 0) > 0 || p.ok === false) {
+      blockedNote = '<div class="mg-banner warn mg-mt10">' + esc(p.blocked_reason || ("有 " + (s.pause_blocked || 0) + " 项冲突暂停")) +
+        ((s.pause_blocked || 0) > 0 ? '<br><b>正式切号会在第 ① 步前被安全拦截，不会关掉客户端。</b>' : "") + "</div>";
+    } else if (p.blocked_reason) {
+      blockedNote = '<div class="mg-banner info mg-mt10">' + esc(p.blocked_reason) + "</div>";
+    }
+    out.innerHTML =
+      '<div class="mg-sec-title" style="margin-top:4px">命中分组（' + (s.groups_matched != null ? s.groups_matched : (p.matched_groups || []).length) + '）</div>' +
+      '<div class="mg-chips">' + (matched || '<span class="mg-mini-empty">当前触发场景下没有命中分组</span>') + "</div>" + other +
+      '<div class="mg-gp-sum">' +
+        '<div class="c"><b>' + (s.candidate_families != null ? s.candidate_families : (p.items || []).length) + '</b><span>候选家族</span></div>' +
+        '<div class="c"><b>' + (s.copy || 0) + '</b><span>复制</span></div>' +
+        '<div class="c"><b>' + (s.move || 0) + '</b><span>移动</span></div>' +
+        '<div class="c"><b>' + (s.skip != null ? s.skip : (s.skip_identical || 0)) + '</b><span>跳过</span></div>' +
+        '<div class="c"><b>' + (s.pause_blocked || 0) + '</b><span>暂停冲突</span></div>' +
+        '<div class="c"><b>' + (s.cloud_skipped || 0) + '</b><span>云端跳过</span></div>' +
+      "</div>" + blockedNote +
+      '<div class="mg-gp-items">' + (rows || '<div class="mg-mini-empty">无可列出的候选明细</div>') + "</div>";
+    if (rb) rb.disabled = !(p.ok && p.can_execute);
+  }
+
+  function runGroupPlan() {
+    var spec = groupPreviewSpec();
+    var p = MG.gPreview;
+    if (!p || !p.can_execute) { showToast((p && p.blocked_reason) || "当前预演不可执行，请先处理暂停冲突。", "err"); return; }
+    var s = p.summary || {};
+    var pairs = {};
+    (p.items || []).forEach(function (it) {
+      if (it.planned_action === "skip" || it.planned_action === "blocked") return;
+      var k = (it.actual_from_label || shortId(it.actual_from_uid)) + " → " + (it.to_label || spec.target_name);
+      pairs[k] = (pairs[k] || 0) + 1;
+    });
+    var pairList = Object.keys(pairs).map(function (k) { return "<li>" + esc(k) + "：" + pairs[k] + " 项</li>"; }).join("");
+    var html = '<div class="mg-banner info"><b>立即同步到目标（不切登录态）</b>：本次只写入对话与归属数据，<b>不切换登录账号、不重启 WorkBuddy 客户端</b>。</div>' +
+      '<p>触发场景：' + (spec.trigger === "relay" ? "积分接力场景" : "手动切号场景") + '　目标：' + esc(p.target_label || p.target_name || spec.target_name) + "</p>" +
+      '<div class="mg-kpi4 mg-mb10"><div class="c"><b>' + (s.copy || 0) + '</b><span>复制</span></div><div class="c"><b>' + (s.move || 0) + '</b><span>移动</span></div><div class="c"><b>' + (s.skip || s.skip_identical || 0) + '</b><span>跳过</span></div><div class="c"><b>' + (p.items || []).length + '</b><span>明细总数</span></div></div>' +
+      (pairList ? "<p>各来源方向：</p><ul>" + pairList + "</ul>" : "");
+    mgRichConfirm({
+      title: "确认立即同步分组到目标", wide: true, html: html, okText: "立即同步（不切登录态）",
+      onOk: function () {
+        var t = showToast("正在执行分组同步…", "info", true);
+        return postAction(Object.assign({ action: "groups_run", idempotency_key: newIdemKey() }, spec)).then(function (d) {
+          if (d && d.ok) {
+            updateToast(t, msgOf(d), (d.warnings || []).length ? "warn" : "ok");
+            if (d.warnings && d.warnings.length) showToast(d.warnings.slice(0, 2).join("；"), "warn");
+            MG.gOverrides = {};
+            MG.batches = null;
+            MG.overview = null;
+            MG.groupsLoaded = false;
+            loadGroups(true).then(function () { return runGroupPreview({ skipSave: true, silent: true }); });
+            return true;
+          }
+          updateToast(t, msgOf(d), "err");
+          return false;
+        }).catch(function (e) {
+          updateToast(t, "分组同步失败：" + e, "err");
+          return false;
+        });
+      }
+    });
+  }
+
+  /* ---------- 任务与回滚 ---------- */
+  function loadBatches(force) {
+    if (MG.batchesLoading) return MG.batchesLoading;
+    if (MG.batches && !force) { renderHistory(); return Promise.resolve(); }
+    MG.batchesLoading = req("/api/batches").then(function (d) {
+      MG.batchesLoading = null;
+      if (d && d.ok) {
+        MG.batches = d.batches || [];
+        MG.batchSummary = d.summary || {};
+        renderHistory();
+      } else {
+        showToast(msgOf(d), "err");
+      }
+    }).catch(function (e) {
+      MG.batchesLoading = null;
+      if (!(e && e.unauthorized)) showToast("读取批次失败：" + e, "err");
+    });
+    return MG.batchesLoading;
+  }
+
+  function renderHistory() {
+    var s = MG.batchSummary || {}, kpis = $("#histKpis");
+    if (kpis) {
+      kpis.innerHTML = [
+        ["总批次", s.total != null ? s.total : (MG.batches || []).length],
+        ["可回滚", s.rollbackable || 0],
+        ["切号待处理", s.partial_switch || 0],
+        ["已回滚", s.rolled_back || 0]
+      ].map(function (c) { return '<div class="mg-kpi-cell"><span>' + c[0] + "</span><b>" + c[1] + "</b></div>"; }).join("");
+    }
+    $$("#histFilterChips [data-mghfilter]").forEach(function (b) {
+      b.classList.toggle("active", b.getAttribute("data-mghfilter") === MG.histFilter);
+    });
+    renderHistoryList();
+  }
+
+  function renderHistoryList() {
+    var box = $("#histList");
+    if (!box) return;
+    var list = (MG.batches || []).filter(function (b) {
+      if (MG.histFilter === "rollbackable" && !b.can_rollback) return false;
+      if (MG.histFilter === "switch_pending" && !(b.switch_status === "failed" || b.switch_status === "pending" || b.migration_status === "partial")) return false;
+      if (MG.histFilter === "rolled_back" && !(b.status === "rolled_back" || b.rolled_back_at)) return false;
+      var q = String(MG.histQuery || "").trim().toLowerCase();
+      if (!q) return true;
+      var txt = [b.op_id, b.from_label, b.to_label, b.to_name, b.kind, b.status_label, (b.items || []).map(function (it) { return it.title; }).join(" ")].join(" ").toLowerCase();
+      return txt.indexOf(q) >= 0;
+    });
+    if (!MG.batches) { box.innerHTML = '<div class="sess-loading"><span class="spin"></span>正在读取批次…</div>'; return; }
+    if (!list.length) { box.innerHTML = '<div class="empty">没有符合筛选条件的批次记录。</div>'; return; }
+    box.innerHTML = '<div class="mg-batch-list">' + list.map(function (b) {
+      var rb = !!b.can_rollback && b.status !== "rolled_back";
+      var modeChip = b.mode === "copy" || b.kind === "fast_forward" ? '<span class="chip mg-tag-copy">复制</span>' : '<span class="chip plain">移动</span>';
+      var stCls = b.status === "rolled_back" || b.rolled_back_at ? "plain" : (b.status === "committed" || b.status === "ok" ? "ok" : "warm");
+      var migTxt = b.migration_status === "done" ? "已完成" : (b.migration_status === "partial" ? "部分完成" : (b.migration_status === "unknown" ? "未追踪" : "已记录"));
+      var swLine = b.switch_status && b.switch_status !== "not_requested"
+        ? '<div class="mg-bs-line"><span>账号切换</span><b style="color:' + (b.switch_status === "failed" ? "var(--danger)" : (b.switch_status === "done" ? "var(--brand-ink)" : "var(--warm)")) + '">' +
+          esc(b.switch_status === "done" ? "已完成" : (b.switch_status === "failed" ? "切换失败" : (b.switch_status === "pending" ? "进行中" : "未知"))) + "</b></div>"
+        : "";
+      var warns = (b.warnings || []).length ? '<details class="mg-warn-fold"><summary>' + b.warnings.length + ' 条警告</summary><ul style="margin:4px 0 0;padding-left:18px">' + b.warnings.slice(0, 5).map(function (w) { return "<li>" + esc(w) + "</li>"; }).join("") + "</ul></details>" : "";
+      var retryBtn = (b.switch_status === "failed" || b.kind === "RELAY_PARTIAL" || b.status === "RELAY_PARTIAL" || b.status_label === "RELAY_PARTIAL" || (b.migration_status === "partial" && b.switch_status !== "done"))
+        ? '<button type="button" class="btn small danger-ghost" data-act="mg_batch_retry_switch" data-opid="' + esc(b.op_id || "") + '">仅重试切换</button>' : "";
+      var ident = b.op_id || b.manifest_path || "";
+      return '<article class="mg-batch-card' + (MG.highlightOp && MG.highlightOp === ident ? " mg-hl" : "") + '" data-op-card="' + esc(ident) + '">' +
+        '<div class="mg-batch-top"><div><div class="mg-batch-route">' + modeChip + '<span class="chip plain">' + esc(kindLabel(b.kind)) + '</span><span>' + esc(b.from_label || shortId(b.from_uid)) + " → " + esc(b.to_label || b.to_name || shortId(b.to_uid)) + '</span><span class="chip ' + stCls + '">' + esc(b.status_label || b.status || "") + "</span></div>" +
+        '<div class="mg-batch-meta"><span class="mg-mono" title="' + esc(ident) + '">批次 ' + esc(shortId(ident)) + "</span><span>" + esc(fmtWhen(b.created_at) || b.created_at || "") + "</span><span>共 " + (b.count || (b.items || []).length) + " 条（执行 " + (b.executed != null ? b.executed : "—") + " · 跳过 " + (b.skipped || 0) + "）</span>" + (b.kind === "legacy_manifest" || b.real_sample ? '<span class="chip plain">历史清单</span>' : "") + "</div></div>" +
+        '<div class="mg-batch-acts"><button type="button" class="btn small ghost" data-act="mg_batch_manifest" data-opid="' + esc(ident) + '">查看清单</button>' +
+        '<button type="button" class="btn small" data-act="mg_batch_rollback" data-opid="' + esc(b.op_id || "") + '" data-manifest="' + esc(b.manifest_path || "") + '" data-legacy="' + (b.kind === "legacy_manifest" ? "1" : "0") + '"' + (rb ? "" : " disabled") + '>' + (b.status === "rolled_back" || b.rolled_back_at ? "已回滚" : "回滚此批") + "</button>" +
+        retryBtn + "</div></div>" +
+        '<div class="mg-batch-status"><div class="mg-bs-line"><span>数据迁移</span><b>' + esc(migTxt) + "</b></div>" + (swLine || '<div class="mg-bs-line"><span>账号切换</span><b>本批不涉及切号</b></div>') + "</div>" + warns + "</article>";
+    }).join("") + "</div>";
+    if (MG.highlightOp) {
+      var hl = document.querySelector('.mg-batch-card[data-op-card="' + cssEsc(MG.highlightOp) + '"]');
+      if (hl) { hl.scrollIntoView({ block: "center" }); setTimeout(function () { MG.highlightOp = ""; }, 4000); }
+    }
+  }
+
+  function findBatch(id) {
+    return (MG.batches || []).filter(function (b) { return (b.op_id || b.manifest_path) === id || b.op_id === id; })[0] || null;
+  }
+
+  function openBatchManifest(id) {
+    var b = findBatch(id);
+    if (!b) { showToast("未找到该批次，请刷新列表。", "err"); return; }
+    var rows = (b.items || []).map(function (it) {
+      return '<tr><td class="mg-mono">' + esc(shortId(it.src_sid)) + "</td><td class=\"mg-mono\">" + esc(it.dst_sid ? shortId(it.dst_sid) : "—") + "</td><td>" + esc(it.action || "") + '</td><td><span class="chip plain">' + esc(it.status || "") + '</span><span class="sub">' + esc(it.title || "") + "</span></td></tr>";
+    }).join("");
+    var html = '<p>批次 <span class="mg-mono">' + esc(b.op_id || "历史清单") + "</span> · " + esc(b.status_label || "") + "</p>" +
+      '<div class="mg-table-wrap"><table class="mg-table"><thead><tr><th>源 SID</th><th>目标 SID</th><th>动作</th><th>状态 / 标题</th></tr></thead><tbody>' + (rows || '<tr><td colspan="4">无逐条记录</td></tr>') + "</tbody></table></div>";
+    if (b.manifest_path) html += '<div class="mg-sec-title">v3 Manifest 清单文件</div><div class="mg-path-row"><code>' + esc(b.manifest_path) + '</code><button type="button" class="btn small ghost" data-act="mg_copy_path" data-path="' + esc(b.manifest_path) + '">复制路径</button></div>';
+    if (b.db_backup) html += '<div class="mg-sec-title">数据库备份</div><div class="mg-path-row"><code>' + esc(b.db_backup) + '</code><button type="button" class="btn small ghost" data-act="mg_copy_path" data-path="' + esc(b.db_backup) + '">复制路径</button></div>';
+    openMgModal({ title: "批次清单与备份路径", wide: true, html: html, buttons: [{ label: "关闭", cls: "btn ghost" }] });
+  }
+
+  function copyTextToClipboard(text) {
+    if (navigator.clipboard && navigator.clipboard.writeText) {
+      navigator.clipboard.writeText(text).then(function () { showToast("已复制路径到剪贴板", "ok"); }).catch(function () { fallbackCopy(text); });
+    } else fallbackCopy(text);
+  }
+  function fallbackCopy(text) {
+    var ta = document.createElement("textarea");
+    ta.value = text; ta.style.position = "fixed"; ta.style.opacity = "0";
+    document.body.appendChild(ta); ta.select();
+    try { document.execCommand("copy"); showToast("已复制路径", "ok"); } catch (e) { showToast("复制失败，请手动选中复制", "err"); }
+    document.body.removeChild(ta);
+  }
+
+  function startBatchRollback(opId, manifestPath, isLegacy) {
+    var ref = isLegacy || (!opId && manifestPath) ? { manifest: manifestPath } : { op_id: opId };
+    if (isLegacy && manifestPath) ref.manifest = manifestPath;
+    MG.rollbackRef = ref;
+    var t = showToast("正在计算安全回滚计划（只读预演）…", "info", true);
+    postAction(Object.assign({ action: "batch_rollback", dry_run: true }, ref)).then(function (d) {
+      removeToast(t);
+      if (!d || !d.ok) { showToast(msgOf(d), "err"); return; }
+      var rows = (d.items || []).map(function (it) {
+        return '<tr><td><b>' + esc(it.item_action_label || it.item_action || "") + '</b></td><td>' + esc(it.title || shortId(it.dst_sid || it.sid)) + '<span class="sub mg-mono">' + esc(shortId(it.dst_sid || it.sid)) + '</span></td><td>' + esc(it.reason || "") + "</td></tr>";
+      }).join("");
+      var warns = (d.warnings || []).length ? '<div class="mg-banner warn">' + d.warnings.slice(0, 4).map(function (w) { return "<div>" + esc(w) + "</div>"; }).join("") + "</div>" : "";
+      var html = '<div class="mg-banner warn"><b>安全回滚原则：只撤回仍符合安全条件的项，绝不覆盖目标后续新对话。</b><br>复制项移入回收区（可恢复，不硬删）；迁移后又有新对话的副本保留不动或另存恢复副本。</div>' +
+        '<div class="mg-kpi4 mg-mb10"><div class="c"><b>' + (d.reverted || 0) + '</b><span>撤回归属</span></div><div class="c"><b>' + (d.recycled || 0) + '</b><span>移入回收区</span></div><div class="c"><b>' + (d.conflict_copied || 0) + '</b><span>另存恢复副本</span></div><div class="c"><b>' + (d.skipped || 0) + '</b><span>跳过</span></div></div>' +
+        (d.kept_changed ? '<p class="mg-card-sub">另有 ' + d.kept_changed + " 项复制后已继续对话，将保留不动。</p>" : "") +
+        '<div class="mg-table-wrap"><table class="mg-table"><thead><tr><th>回滚计划动作</th><th>会话</th><th>原因</th></tr></thead><tbody>' + (rows || '<tr><td colspan="3">无可回滚写入项</td></tr>') + "</tbody></table></div>" + warns;
+      mgRichConfirm({
+        title: "确认执行回滚？", wide: true, html: html, okText: "确认执行回滚",
+        onOk: function () { return confirmBatchRollback(ref); }
+      });
+    }).catch(function (e) {
+      removeToast(t);
+      showToast("回滚预演失败：" + e, "err");
+    });
+  }
+
+  function confirmBatchRollback(ref) {
+    var t = showToast("正在执行回滚…", "info", true);
+    return postAction(Object.assign({ action: "batch_rollback", dry_run: false }, ref)).then(function (d) {
+      if (d && d.ok) {
+        updateToast(t, d.report || msgOf(d), "ok", true);
+        if (d.warnings && d.warnings.length) showToast(d.warnings.slice(0, 2).join("；"), "warn", true);
+        MG.overview = null;
+        loadBatches(true);
+        return true;
+      }
+      updateToast(t, msgOf(d), "err", true);
+      return false;
+    }).catch(function (e) {
+      updateToast(t, "回滚失败：" + e, "err", true);
+      return false;
+    });
+  }
+
+  function retryBatchSwitch(opId, name) {
+    uiConfirm("不会重复迁移对话，只重新验证目标登录态并切换重启 WorkBuddy？\n\n确认后会先在线校验目标账号令牌，通过后重新执行账号切换流程。", "重试切换账号", { danger: true }).then(function (ok) {
+      if (!ok) return;
+      doAction({ action: "batch_retry_switch", op_id: opId }, "正在在线验证目标登录态…", function (d) {
+        var acc = (d && d.account) || {};
+        watchSwitch(acc.name || name || "目标账号", acc.uid || "", (d && d.op_id) || opId);
+        MG.batches = null;
+        loadBatches(true);
+      });
+    });
+  }
+
+  /* ---------- 账号页「立即接力」独立选择器 ---------- */
+  function loadRelayData(force) {
+    var uid = activeLocalUid();
+    if (!uid) return;
+    if (!force && state.relayUid === uid && state.relaySessions.length) { renderRelayBox(); }
+    else {
+      state.relayUid = uid;
+      req("/api/sessions?uid=" + encodeURIComponent(uid) + "&limit=100").then(function (d) {
+        if (!d || !d.ok) return;
+        if (state.relayUid !== uid) return;
+        state.relaySessions = d.sessions || [];
+        var ids = new Set(state.relaySessions.map(function (s) { return s.id; }));
+        state.relayChecked.forEach(function (id) { if (!ids.has(id)) state.relayChecked.delete(id); });
+        renderRelayBox();
+      }).catch(function () {});
+    }
+    if (force || !MG.relayGroups || Date.now() - (MG.relayGroupsAt || 0) > 20000) {
+      req("/api/groups").then(function (d) {
+        if (d && d.ok) { MG.relayGroups = d.groups || []; MG.relayGroupsAt = Date.now(); renderRelayBox(); }
+      }).catch(function () {});
+    } else {
+      renderRelayBox();
+    }
+  }
+
+  function relayFollowCount() {
+    if (!MG.relayGroups) return null;
+    return MG.relayGroups.filter(function (g) { return g.enabled !== false && g.trigger_relay; }).length;
+  }
+
+  function renderRelayBox() {
+    var listEl = $("#relayPickList");
+    if (!listEl) return;
+    var sig = (state.relaySessions || []).map(function (s) { return s.id; }).join(",");
+    if (!state.relaySessions || !state.relaySessions.length) {
+      if (listEl.dataset.sig !== "empty") listEl.innerHTML = '<div class="mg-mini-empty">当前登录账号暂无本地对话，或正在加载…</div>';
+      listEl.dataset.sig = "empty";
+    } else if (listEl.dataset.sig !== sig) {
+      listEl.innerHTML = state.relaySessions.map(function (s) {
+        return '<label class="mg-relay-item"><input type="checkbox" class="chk relay-check" data-id="' + esc(s.id) + '"' + (state.relayChecked.has(s.id) ? " checked" : "") + '><span title="' + esc(s.title || "") + '">' + esc(s.title || "(无标题)") + "</span><small>" + esc(String(s.updated || "").slice(5, 10)) + "</small></label>";
+      }).join("");
+      listEl.dataset.sig = sig;
+    } else {
+      $$(".relay-check", listEl).forEach(function (cb) {
+        var want = state.relayChecked.has(cb.getAttribute("data-id"));
+        if (cb.checked !== want) cb.checked = want;
+      });
+    }
+    var scopeSel = $("#relayScope"), modeSel = $("#relayMode");
+    if (scopeSel && scopeSel.value !== state.relayScope) scopeSel.value = state.relayScope;
+    if (modeSel && modeSel.value !== state.relayMode) modeSel.value = state.relayMode;
+    renderRelayCounts();
+  }
+
+  function renderRelayCounts() {
+    var n = state.relayChecked.size;
+    var m = relayFollowCount();
+    var c = $("#relayPickCount"), g = $("#relayFollowGrpN"), hint = $("#relayScopeHint");
+    var allN = (state.relaySessions || []).length;
+    if (c) c.textContent = "当前账号本地会话：已勾选 " + n + " 个（共 " + allN + " 个）";
+    if (g) g.textContent = m == null ? "…" : m;
+    var scope = ($("#relayScope") || {}).value || state.relayScope || "picked";
+    var mode = ($("#relayMode") || {}).value || state.relayMode || "move";
+    if (hint) {
+      hint.textContent = scope === "all"
+        ? ("将把当前登录账号的全部本地对话" + (mode === "copy" ? "复制（源保留）" : "移动（源不再显示）") + "到目标账号，仍叠加开启接力跟随的分组（" + (m == null ? "…" : m) + " 个）。")
+        : ("当前已勾选 " + n + " 个会话、开启接力跟随的分组 " + (m == null ? "…" : m) + " 个。" + (mode === "copy" ? "本次源保留副本。" : "本次源不再显示。"));
+    }
+  }
+
+  function runRelayFlow() {
+    var rt = ($("#relayTo") || {}).value || "";
+    var scope = ($("#relayScope") || {}).value || "picked";
+    state.relayScope = scope;
+    var mode = ($("#relayMode") || {}).value || "move";
+    state.relayMode = mode;
+    var th = Number(($("#autoThreshold") || {}).value);
+    // 点击时实时拉取分组，确保 trigger_relay 数量准确
+    req("/api/groups").catch(function () { return { ok: false }; }).then(function (gd) {
+      if (gd && gd.ok) { MG.relayGroups = gd.groups || []; MG.relayGroupsAt = Date.now(); }
+      var followGroups = (MG.relayGroups || []).filter(function (g) { return g.enabled !== false && g.trigger_relay; });
+      var followN = followGroups.length;
+      renderRelayCounts();
+      var ids2 = scope === "all" ? [] : Array.from(state.relayChecked);
+      if (scope === "picked" && ids2.length === 0 && followN === 0) {
+        showToast("请先在上方勾选要交接的对话，或到分组页开启「积分接力跟随」；未执行任何迁移", "err");
+        return;
+      }
+      var tgt = rt || ((state.data && state.data.pool) || {}).recommended_next || "接力下一站";
+      var scopeTxt = scope === "all"
+        ? "全部本地对话（完整交接）"
+        : "勾选的 " + ids2.length + " 个会话（另开启接力跟随的分组 " + followN + " 个" + (followN ? "：" + followGroups.slice(0, 4).map(function (g) { return g.name; }).join("、") : "") + "）";
+      var modeTxt = mode === "move" ? "原账号将不再显示这些对话" : "原账号保留这些对话，目标生成新副本";
+      var q2 = "立即接力到「" + tgt + "」？\n\n交接范围：" + scopeTxt + "\n交接模式：" + (mode === "move" ? "移动交接" : "复制副本") + "（" + modeTxt + "）\n分组跟随：" + followN + " 个已开启「积分接力跟随」的分组。\n\n后端会先在线验证目标令牌，随后「会话已迁移」与「账号已切换」分开汇报，并自动切换重启 WorkBuddy。";
+      uiConfirm(q2, scope === "all" ? "迁移全部并接力" : "立即接力", { danger: true }).then(function (ok) {
+        if (!ok) return;
+        var targetAcc = poolAccounts(state.data || {}).filter(function (a) { return a.name === tgt; })[0];
+        doAction({
+          action: "relay", to: rt, ids: scope === "all" ? [] : ids2, all: scope === "all",
+          follow_groups: followN > 0, mode: mode, threshold: isFinite(th) && th >= 0 ? th : null
+        }, "正在接力，请稍候…", function (d) {
+          var mig = d && d.migration;
+          if (d && d.result === "RELAY_PARTIAL") {
+            if (mig && mig.done) showToast("对话已迁移：共 " + (mig.count || 0) + " 个" + (mig.report ? "（" + mig.report + "）" : ""), "ok", true);
+            showToast("账号切换未能启动：" + ((d.error && d.error.message) || "未知原因"), "err", true);
+            return;
+          }
+          var tinfo = (d && d.target) || {};
+          var nm = tinfo.name || targetAcc && targetAcc.name || tgt;
+          var tuid = tinfo.uid || (targetAcc && targetAcc.uid);
+          if (d && d.ok) state.relayChecked.clear();
+          if (d && d.op_id) watchSwitch(nm, tuid, d.op_id);
+          else if (mig && mig.done) showToast("对话已迁移：共 " + (mig.count || 0) + " 个" + (mig.report ? "（" + mig.report + "）" : ""), "ok", true);
+        });
+      });
+    });
+  }
+
+  function switchAccountFlow(name) {
+    var running = !!(state.data && state.data.client_running);
+    var qs = running
+      ? "确认切换到「" + name + "」？\n\nWorkBuddy 将关闭并自动重启，当前对话会中断。"
+      : "确认切换到「" + name + "」？\n\nWorkBuddy 当前未运行：会直接改用该账号的登录态。";
+    var launchSwitch = function (follow) {
+      doAction({ action: "switch", name: name, launch: running, follow_groups: !!follow }, running ? "正在安排切换到「" + name + "」…" : "正在切换登录态…", function (d) {
+        if (d && (d.result === "ALREADY_ACTIVE" || d.result === "SWITCHED")) return;
+        var target = poolAccounts(state.data || {}).filter(function (a) { return a.name === name; })[0] ||
+          accountItems(state.data || {}).filter(function (a) { return a.name === name; })[0];
+        watchSwitch(name, target && target.uid, d && d.op_id);
+      });
+    };
+    var t = showToast("正在预检随切分组…", "info", true);
+    postAction({ action: "groups_switch_preview", target_name: name, from_uid: activeLocalUid() }).then(function (d) {
+      removeToast(t);
+      var s = (d && d.summary) || {};
+      if (d && d.ok && s.groups_matched > 0) {
+        var pauseN = s.pause_blocked || 0;
+        var canExec = d.can_execute !== false && pauseN === 0;
+        var gText = qs + "\n\n将按分组规则随迁：X 个复制、Y 个移动、Z 个幂等跳过（具体计数见下方括号）".replace("X 个复制、Y 个移动、Z 个幂等跳过（具体计数见下方括号）",
+          (s.copy || 0) + " 个复制、" + (s.move || 0) + " 个移动、" + (s.skip || s.skip_identical || 0) + " 个幂等跳过") +
+          "。\n命中分组 " + s.groups_matched + " 个。";
+        if (!canExec || pauseN > 0) gText += "\n\n注意：有 " + pauseN + " 项分组冲突设为暂停询问，直接带组切换会在关客户端前被拦截；已默认不勾选本次随迁。可先去分组页调整，或取消勾选本次不随组。";
+        uiConfirmCheck(gText, "切换", "本次同时按规则随迁分组会话", canExec, true).then(function (r) {
+          if (r.ok) launchSwitch(r.checked);
+        });
+      } else {
+        uiConfirm(qs + "\n（本次无跟随切号的分组，仅切换登录态）", "切换", { danger: true }).then(function (ok) {
+          if (ok) launchSwitch(false);
+        });
+      }
+    }).catch(function () {
+      removeToast(t);
+      uiConfirm(qs, "切换", { danger: true }).then(function (ok) { if (ok) launchSwitch(false); });
+    });
+  }
+
+  /* ---------- 事件分派（click / change / input） ---------- */
+  function handleMgClick(act, btn, ev) {
+    if (act === "mg_draft_clear" || act === "sess_clear") {
+      state.checked.clear();
+      MG.decisions = {};
+      touchDraft();
+      renderSessions();
+      schedulePrecheck(0);
+      return true;
+    }
+    if (state.busy) return true;
+    switch (act) {
+      case "sess_invert":
+        visibleSessions().forEach(function (s) { if (state.checked.has(s.id)) state.checked.delete(s.id); else state.checked.add(s.id); });
+        touchDraft(); renderSessions(); schedulePrecheck(50); return true;
+      case "mg_row_toggle": {
+        var sid = btn.getAttribute("data-sid");
+        if (!sid) return true;
+        if (state.checked.has(sid)) state.checked.delete(sid); else state.checked.add(sid);
+        touchDraft(); renderSessions(); schedulePrecheck(220); return true;
+      }
+      case "mg_draft_recent": {
+        var list = (state.sessions || []).filter(function (s) { return s.transport !== "cloud"; });
+        var pick = state.pendingSelect ? null : list[0];
+        if (!list.length) { showToast("当前来源账号没有可预选的本地会话。", "info"); return true; }
+        var target = list[0];
+        state.checked.clear();
+        state.checked.add(target.id);
+        touchDraft(); renderSessions(); schedulePrecheck(30);
+        showToast("已勾选最近更新的会话：" + (target.title || target.id), "ok");
+        return true;
+      }
+      case "mg_draft_issues": {
+        var issues = (state.sessions || []).filter(function (s) {
+          var fm = s.family || {};
+          return s.transport !== "cloud" && (fm.has_duplicates || fm.has_divergence || fm.replica_count > 1);
+        });
+        issues.forEach(function (s) { state.checked.add(s.id); });
+        touchDraft(); renderSessions(); schedulePrecheck(30);
+        showToast("已加入 " + issues.length + " 个有重复/分叉的候选到草稿。", issues.length ? "ok" : "info");
+        return true;
+      }
+      case "mg_draft_group":
+        addGroupToDraft(btn.getAttribute("data-gid")); return true;
+      case "mg_wb_groups_refresh":
+        loadWbGroups(true); showToast("已刷新分组列表。", "ok"); return true;
+      case "mg_passport":
+        openPassportDrawer(btn.getAttribute("data-key")); return true;
+      case "mg_pair_pick": {
+        var a = btn.getAttribute("data-a"), b = btn.getAttribute("data-b");
+        MG.passport.a = a; MG.passport.b = b;
+        var sa = $("#ppCmpA"), sb = $("#ppCmpB");
+        if (sa) sa.value = a; if (sb) sb.value = b;
+        return true;
+      }
+      case "mg_diff": runLineageDiff(); return true;
+      case "mg_passport_batch": {
+        var opid = btn.getAttribute("data-opid") || "";
+        closePassportDrawer();
+        MG.highlightOp = opid;
+        setView("migration");
+        setMgTab("history");
+        if (MG.batches) renderHistory();
+        return true;
+      }
+      case "mg_go_history":
+        setView("migration"); setMgTab("history"); return true;
+      case "mg_exec": startWorkbenchExecute(); return true;
+      case "mg_scan": scanLineage(); return true;
+      case "mg_ledger_refresh": MG.overviewLoading = false; loadOverview(true); return true;
+      case "mg_family_to_wb":
+        familyToWorkbench(btn.getAttribute("data-key"), btn.getAttribute("data-sid"), btn.getAttribute("data-uid")); return true;
+      case "mg_grp_new": newGroupDraft(); return true;
+      case "mg_grp_select": selectGroup(btn.getAttribute("data-gid")); return true;
+      case "mg_grp_save": saveGroupDraft(false); return true;
+      case "mg_grp_reload":
+        if (MG.gDraft && MG.gDraft.group_id) selectGroup(MG.gDraft.group_id); else newGroupDraft();
+        return true;
+      case "mg_grp_del": {
+        var gid = btn.getAttribute("data-gid");
+        uiConfirm("删除此分组？\n只删除分组规则本身，不会删除或移动任何会话。", "删除分组", { danger: true }).then(function (ok) {
+          if (!ok) return;
+          postAction({ action: "groups_delete", group_id: gid }).then(function (d) {
+            showToast(msgOf(d), d && d.ok ? "ok" : "err");
+            if (d && d.ok) {
+              MG.gDraft = null; MG.gDirty = false; MG.gSelectedId = "";
+              MG.groupsLoaded = false;
+              loadGroups(true).then(function () {
+                if (!MG.gDraft && MG.groups.length) selectGroup(MG.groups[0].group_id);
+              });
+            }
+          });
+        });
+        return true;
+      }
+      case "mg_grp_remove_member": removeGroupMember(btn.getAttribute("data-sid")); return true;
+      case "mg_grp_add_member": openAddMemberModal(); return true;
+      case "mg_grp_preview": runGroupPreview({}); return true;
+      case "mg_grp_run": runGroupPlan(); return true;
+      case "mg_batch_manifest": openBatchManifest(btn.getAttribute("data-opid")); return true;
+      case "mg_batch_rollback":
+        startBatchRollback(btn.getAttribute("data-opid"), btn.getAttribute("data-manifest"), btn.getAttribute("data-legacy") === "1"); return true;
+      case "mg_batch_retry_switch":
+        var bObj = findBatch(btn.getAttribute("data-opid")) || {};
+        retryBatchSwitch(btn.getAttribute("data-opid"), bObj.to_name || bObj.to_label); return true;
+      case "mg_copy_path": copyTextToClipboard(btn.getAttribute("data-path") || ""); return true;
+      case "mg_hist_refresh": MG.batches = null; loadBatches(true); return true;
+      case "relay_pick_recent":
+        var first = (state.relaySessions || [])[0];
+        if (first) state.relayChecked.add(first.id);
+        renderRelayBox(); return true;
+      case "relay_pick_clear":
+        state.relayChecked.clear(); renderRelayBox(); return true;
+      case "relay_go_groups":
+        setView("migration"); setMgTab("groups"); return true;
+      default: return false;
+    }
+  }
+
+  function handleMgChange(t) {
+    if (!t) return false;
+    if (t.classList && t.classList.contains("sess-check")) {
+      var id = t.getAttribute("data-id");
+      if (t.checked) state.checked.add(id); else state.checked.delete(id);
+      touchDraft();
+      var row = t.closest ? t.closest(".mg-cand-row") : null;
+      if (row) row.classList.toggle("is-checked", t.checked);
+      updatePicked();
+      schedulePrecheck(250);
+      return true;
+    }
+    if (t.classList && t.classList.contains("relay-check")) {
+      var rid = t.getAttribute("data-id");
+      if (t.checked) state.relayChecked.add(rid); else state.relayChecked.delete(rid);
+      renderRelayCounts();
+      return true;
+    }
+    if (t.hasAttribute("data-dec-sid")) {
+      var dsid = t.getAttribute("data-dec-sid"), dval = t.value;
+      MG.decisions[dsid] = dval;
+      $$('[data-dec-sid]').forEach(function (sel) { if (sel !== t && sel.getAttribute("data-dec-sid") === dsid) sel.value = dval; });
+      touchDraft();
+      schedulePrecheck(80);
+      return true;
+    }
+    if (t.hasAttribute("data-gov-sid")) {
+      var gsid = t.getAttribute("data-gov-sid");
+      if (t.value) MG.gOverrides[gsid] = t.value; else delete MG.gOverrides[gsid];
+      runGroupPreview({ skipSave: true, silent: true });
+      return true;
+    }
+    if (t.hasAttribute("data-ga-sid")) {
+      var asid = t.getAttribute("data-ga-sid");
+      if (!MG.addPick) MG.addPick = new Set();
+      if (t.checked) MG.addPick.add(asid); else MG.addPick.delete(asid);
+      renderAddMemberList();
+      return true;
+    }
+    if (t.hasAttribute("data-pp-side")) {
+      MG.passport[t.getAttribute("data-pp-side")] = t.value;
+      return true;
+    }
+    if (t.hasAttribute("data-wbextra")) { MG.extras[t.getAttribute("data-wbextra")] = t.checked; touchDraft(); schedulePrecheck(200); return true; }
+    if (t.id === "wbConfirmMap") { MG.confirmMap = t.checked; touchDraft(); schedulePrecheck(100); renderPrecheckPills(); return true; }
+    if (t.id === "wbFrom") {
+      state.fromUid = t.value || "";
+      state.checked.clear();
+      MG.decisions = {};
+      touchDraft();
+      syncWbFromToInputs();
+      loadSessions(state.fromUid, true);
+      schedulePrecheck(50);
+      return true;
+    }
+    if (t.id === "wbTo") { state.toName = t.value || ""; touchDraft(); renderRouteMeta(); schedulePrecheck(80); return true; }
+    if (t.id === "wbSort") { MG.sort = t.value; renderSessions(); return true; }
+    if (t.id === "wbCheckAll") {
+      visibleSessions().forEach(function (s) { if (t.checked) state.checked.add(s.id); else state.checked.delete(s.id); });
+      touchDraft(); renderSessions(); schedulePrecheck(50); return true;
+    }
+    if (t.id === "gaUid") { loadAddCandidates(t.value); return true; }
+    if (t.id === "relayScope") { state.relayScope = t.value; renderRelayCounts(); return true; }
+    if (t.id === "relayMode") { state.relayMode = t.value; renderRelayCounts(); return true; }
+    if (t.id === "gpTrigger" || t.id === "gpFrom" || t.id === "gpTarget") {
+      MG.gpFrom = ($("#gpFrom") || {}).value; MG.gpTarget = ($("#gpTarget") || {}).value;
+      MG.gOverrides = {};
+      runGroupPreview({ skipSave: true, silent: true });
+      return true;
+    }
+    if (t.id === "gpOnlySel") { runGroupPreview({ skipSave: true, silent: true }); return true; }
+    if (t.id === "geName") { if (MG.gDraft) { MG.gDraft.name = t.value; markGroupDirty(); } return true; }
+    if (t.hasAttribute("data-ge")) {
+      if (!MG.gDraft) return true;
+      var k = t.getAttribute("data-ge");
+      MG.gDraft[k] = t.type === "checkbox" ? t.checked : t.value;
+      if (k === "target_policy") { var fw = $("#geFixedWrap"); if (fw) fw.hidden = MG.gDraft.target_policy !== "fixed"; }
+      markGroupDirty();
+      return true;
+    }
+    if (t.hasAttribute("data-ge-filter")) {
+      if (!MG.gDraft) return true;
+      MG.gDraft.filter = MG.gDraft.filter || {};
+      MG.gDraft.filter[t.getAttribute("data-ge-filter")] = t.value;
+      markGroupDirty();
+      return true;
+    }
+    if (t.hasAttribute("data-ge-extra")) {
+      if (!MG.gDraft) return true;
+      MG.gDraft.extras = defaultGroupExtras(MG.gDraft.extras);
+      MG.gDraft.extras[t.getAttribute("data-ge-extra")] = t.checked;
+      markGroupDirty();
+      return true;
+    }
+    return false;
+  }
+
+  /* 兼容旧调用（不再由界面按钮触发） */
+  function closePreview() { closeMgModal(true); }
+  function openPreview(d) { openMgModal({ title: "迁移预览", html: "<p>" + esc(msgOf(d)) + "</p>", buttons: [{ label: "关闭", cls: "btn ghost" }] }); }
 
   /* ---------- 主渲染 ---------- */
   function render(d) {
@@ -1566,8 +3574,14 @@
     renderConversations(d, v);
     renderPool(d);
     renderSelects(d);
-    if (state.fromUid) loadSessions(state.fromUid);
-    else renderSessions();
+    if (state.view === "migration") {
+      if (MG.tab === "workbench") {
+        if (state.fromUid) loadSessions(state.fromUid, false, { silent: !!(state.sessions.length && state.sessionsUid === String(state.fromUid)) });
+        else renderSessions();
+      }
+    } else if (state.view === "accounts") {
+      renderRelayBox();
+    }
     var cfg = d.config || {};
     var ar = $("#autoRelay"), at = $("#autoThreshold"), ae = $("#autoEvery");
     if (document.activeElement !== ar) ar.checked = !!cfg.relay_auto;
@@ -1665,6 +3679,12 @@
     $("#viewTitle").textContent = meta.title;
     $("#viewSub").textContent = meta.sub;
     if (changed && view === "insights" && !INS.loading) loadInsights();
+    if (view === "migration") {
+      if (state.data) renderSelects(state.data);
+      activateMgTab(MG.tab);
+    } else if (view === "accounts" && changed) {
+      loadRelayData(false);
+    }
   }
 
   function setDays(n) {
@@ -3312,8 +5332,29 @@
     var dayBtn = target.closest("#daysSeg .seg-btn");
     if (dayBtn) { setDays(dayBtn.getAttribute("data-days")); return; }
 
+    var mgTabBtn = target.closest("[data-mgtab]");
+    if (mgTabBtn) { setView("migration"); setMgTab(mgTabBtn.getAttribute("data-mgtab")); return; }
+    var wbModeBtn = target.closest("[data-wbmode]");
+    if (wbModeBtn) {
+      MG.mode = wbModeBtn.getAttribute("data-wbmode") === "move" ? "move" : "copy";
+      touchDraft(); syncWbStaticControls(); schedulePrecheck(40); renderPrecheck(); return;
+    }
+    var wbFilterBtn = target.closest("[data-wbfilter]");
+    if (wbFilterBtn) { MG.filter = wbFilterBtn.getAttribute("data-wbfilter") || "all"; renderSessions(); return; }
+    var confBtn = target.closest("[data-mgconf]");
+    if (confBtn) {
+      var cf = confBtn.getAttribute("data-mgconf");
+      if (cf === "sametitle") { MG.sameTitleOnly = !MG.sameTitleOnly; if (MG.sameTitleOnly) MG.confFilter = "all"; }
+      else { MG.sameTitleOnly = false; MG.confFilter = cf || "all"; }
+      renderLedger(); return;
+    }
+    var hfBtn = target.closest("[data-mghfilter]");
+    if (hfBtn) { MG.histFilter = hfBtn.getAttribute("data-mghfilter") || "all"; renderHistory(); return; }
+
     var viewBtn = target.closest("[data-view]");
     if (viewBtn && !viewBtn.hasAttribute("data-act")) {
+      var mgt = viewBtn.getAttribute("data-mg-tab");
+      if (mgt) MG.tab = mgt;
       setView(viewBtn.getAttribute("data-view"));
       return;
     }
@@ -3321,17 +5362,18 @@
     if (!btn) return;
     var act = btn.getAttribute("data-act"), name = btn.getAttribute("data-name") || "";
 
-    if (act === "refresh") { loadState(); return; }
-    if (act === "sess_invert") {
-      visibleSessions().forEach(function (s) {
-        if (state.checked.has(s.id)) state.checked.delete(s.id); else state.checked.add(s.id);
-      });
-      renderSessions();
+    if (act === "refresh") {
+      if (state.view === "migration") {
+        if (MG.tab === "ledger") { MG.overviewLoading = false; loadOverview(true); }
+        else if (MG.tab === "groups") { MG.groupsLoaded = false; loadGroups(true); }
+        else if (MG.tab === "history") { MG.batches = null; loadBatches(true); }
+        else if (state.fromUid) loadSessions(state.fromUid, true);
+      }
+      loadState({ force: true });
       return;
     }
-    if (act === "sess_clear") {
-      state.checked.clear();
-      renderSessions();
+    if (act.indexOf("mg_") === 0 || act === "sess_invert" || act === "sess_clear" || act.indexOf("relay_pick_") === 0 || act === "relay_go_groups") {
+      handleMgClick(act, btn, ev);
       return;
     }
     if (state.busy) return;
@@ -3398,19 +5440,7 @@
       return;
     }
     if (act === "switch") {
-      var running = !!(state.data && state.data.client_running);
-      var qs = running
-        ? "确认切换到「" + name + "」？\n\nWorkBuddy 将关闭并自动重启，当前对话会中断。\n\n切换期间本面板的本地服务可能短暂失联，页面会自动等待并在恢复后同步；若超过 2 分钟仍无响应，请手动刷新页面。"
-        : "确认切换到「" + name + "」？\n\nWorkBuddy 当前未运行：会直接改用该账号的登录态，下次打开 WorkBuddy 即以此账号登录。";
-      uiConfirm(qs, "切换", { danger: true }).then(function (ok) {
-        if (!ok) return;
-        doAction({ action: "switch", name: name, launch: running }, running ? "正在安排切换到「" + name + "」…" : "正在切换登录态…", function (d) {
-          if (d && (d.result === "ALREADY_ACTIVE" || d.result === "SWITCHED")) return;
-          var target = poolAccounts(state.data || {}).filter(function (a) { return a.name === name; })[0] ||
-            accountItems(state.data || {}).filter(function (a) { return a.name === name; })[0];
-          watchSwitch(name, target && target.uid, d && d.op_id);
-        });
-      });
+      switchAccountFlow(name);
       return;
     }
     if (act === "probe_account") {
@@ -3442,94 +5472,14 @@
       });
       return;
     }
-    if (act === "migrate" || act === "migrate_preview" || act === "migrate_all") {
-      var to = ($("#migrateTo") || {}).value || "";
-      var fromUid = ($("#migrateFrom") || {}).value || "";
-      if (!fromUid) { showToast("请先选择来源账号。", "err"); return; }
-      if (!to) { showToast("还没有目标账号：请先在「账号与接力」里绑定另一个账号。", "err"); return; }
-      var fromAcc = accountByUid(fromUid);
-      var toAcc = boundTargets().filter(function (a) { return a.name === to; })[0];
-      if (fromAcc && toAcc && String(fromAcc.uid) === String(toAcc.uid)) {
-        showToast("来源与目标是同一个账号，请更换其中一个。", "err");
-        return;
-      }
-      var fromLabel = fromAcc ? (fromAcc.label || fromAcc.name || fromAcc.uid) : "所选账号";
-      var ids = Array.from(state.checked), full = !!($("#fullOpt") || {}).checked;
-      var wantAll = act === "migrate_all";
-
-      // 未勾选不再被解释为「全部」：必须显式选择；全量迁移只能走「迁移全部…」这个独立入口
-      if (!wantAll && !ids.length) {
-        showToast("请先勾选要迁移的对话。若要迁移该账号的全部对话，请点「迁移全部…」。", "err");
-        var firstChk = $("#sessList .sess-check");
-        if (firstChk && firstChk.focus) firstChk.focus();
-        return;
-      }
-      var pickedN = ids.length;
-      var payload = { to: to, from_uid: fromUid, ids: wantAll ? [] : ids, all: wantAll, full: full };
-      if (act === "migrate_preview") {
-        if (state.busy) return;
-        setBusy(true);
-        var t = showToast("正在生成预览…", "info", true);
-        req("/api/action", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(Object.assign({ action: "migrate_preview" }, payload)) })
-          .then(function (d) {
-            setBusy(false);
-            if (d && d.ok) { removeToast(t); openPreview(d, payload); }
-            else updateToast(t, msgOf(d), "err");
-          })
-          .catch(function (e) {
-            setBusy(false);
-            if (e && e.unauthorized) return handleUnauthorized();
-            updateToast(t, "无法连接本地服务：" + e, "err");
-          });
-        return;
-      }
-      var totalN = (state.sessions || []).length;
-      var q = wantAll
-        ? "全量迁移：将把「" + fromLabel + "」的" + (totalN > 0 ? "全部 " + totalN + " 个本地对话" : "全部本地对话") +
-          (pickedN ? "（含当前勾选的 " + pickedN + " 个）" : "") + "迁移到「" + to + "」"
-        : "将把「" + fromLabel + "」勾选的 " + ids.length + " 个对话迁移到「" + to + "」";
-      q += (full ? "（完整迁移：对话 / 空间 / 记忆 / 连接器 / 自动化 / 云端映射）" : "（仅迁移对话）") +
-        "。\n\n迁移是移动，原账号不再显示；会先自动备份，可回滚。继续？";
-      uiConfirm(q, wantAll ? "迁移全部" : "迁移", { danger: true }).then(function (ok) {
-        if (ok) doAction(Object.assign({ action: "migrate" }, payload), "正在迁移，请稍候…");
-      });
-      return;
-    }
     if (act === "rollback") {
-      uiConfirm("回滚最近一次迁移？\n将还原对话归属、空间合并、记忆 / 连接器文件、自动化归属与云端映射。", "回滚", { danger: true }).then(function (ok) {
-        if (ok) doAction({ action: "rollback" }, "正在回滚…");
+      uiConfirm("回滚最近一次可回滚迁移？建议先在「任务与回滚」查看逐条安全计划。\n确定直接回滚最近一批？", "回滚", { danger: true }).then(function (ok) {
+        if (ok) doAction({ action: "rollback" }, "正在回滚…", function () { MG.batches = null; loadBatches(false); });
       });
       return;
     }
     if (act === "relay") {
-      var rt = ($("#relayTo") || {}).value || "";
-      var ids2 = Array.from(state.checked), all2 = ids2.length === 0;
-      var th = Number(($("#autoThreshold") || {}).value);
-      var tgt = rt || ((state.data && state.data.pool) || {}).recommended_next || "接力下一站";
-      var q2 = "立即接力到「" + tgt + "」？\n将把" + (all2 ? "全部本地对话" : "勾选的 " + ids2.length + " 个对话") + "连同记忆、连接器迁移过去，然后自动切换账号并重启 WorkBuddy。";
-      uiConfirm(q2, all2 ? "迁移全部并接力" : "立即接力", { danger: true }).then(function (ok) {
-        if (ok) {
-          var targetAcc = poolAccounts(state.data || {}).filter(function (a) { return a.name === tgt; })[0];
-          doAction({ action: "relay", to: rt, ids: ids2, all: all2, threshold: isFinite(th) && th >= 0 ? th : null }, "正在接力，请稍候…", function (d) {
-            // 接力结果分开显示：对话迁移结果单独一条，账号切换结果由 watchSwitch 跟进
-            var mig = d && d.migration;
-            if (d && d.result === "RELAY_PARTIAL") {
-              if (mig && mig.done) {
-                showToast("对话已迁移：共 " + (mig.count || 0) + " 个" + (mig.report ? "（" + mig.report + "）" : ""), "ok", true);
-              }
-              showToast("账号切换未能启动：" + ((d.error && d.error.message) || "未知原因"), "err", true);
-              return;
-            }
-            var tinfo = (d && d.target) || {};
-            var nm = tinfo.name || targetAcc && targetAcc.name || tgt;
-            var tuid = tinfo.uid || (targetAcc && targetAcc.uid);
-            if (d && d.op_id) watchSwitch(nm, tuid, d.op_id);
-            else if (mig && mig.done) {
-              showToast("对话已迁移：共 " + (mig.count || 0) + " 个" + (mig.report ? "（" + mig.report + "）" : ""), "ok", true);
-            }
-          });
-        }
-      });
+      runRelayFlow();
       return;
     }
     if (act === "relay_auto") {
@@ -3550,73 +5500,49 @@
   document.addEventListener("change", function (ev) {
     var t = ev.target;
     if (!t) return;
-    if (t.classList && t.classList.contains("sess-check")) {
-      if (t.checked) state.checked.add(t.getAttribute("data-id")); else state.checked.delete(t.getAttribute("data-id"));
-      updatePicked();
-    } else if (t.id === "checkAll") {
-      var all = t.checked;
-      visibleSessions().forEach(function (s) { if (all) state.checked.add(s.id); else state.checked.delete(s.id); });
-      renderSessions();
-    } else if (t.id === "sessSort") {
-      state.sort = t.value === "title" ? "title" : "time";
-      try { localStorage.setItem("wbt-sess-sort", state.sort); } catch (e) {}
-      renderSessions();
-    } else if (t.id === "scopeSel") {
+    if (handleMgChange(t)) return;
+    if (t.id === "scopeSel") {
       state.scope = t.value || "all";
       try { localStorage.setItem("wbt-scope", state.scope); } catch (e) {}
       if (state.data) render(state.data);
-    } else if (t.id === "migrateFrom") {
-      state.fromUid = t.value || "";
-      state.checked.clear();
-      renderRouteMeta();
-      loadSessions(state.fromUid);
-    } else if (t.id === "migrateTo") {
-      state.toName = t.value || "";
-      renderRouteMeta();
     }
   });
 
-  $("#bindName") && $("#bindName").addEventListener("keydown", function (e) {
-    if (e.key === "Enter") {
-      var b = document.querySelector('[data-act="bind"]');
-      if (b) b.click();
+  document.addEventListener("input", function (ev) {
+    var t = ev.target;
+    if (!t) return;
+    if (t.id === "wbSearch") {
+      MG.query = t.value || ""; state.query = MG.query;
+      clearTimeout(MG.searchTimer);
+      MG.searchTimer = setTimeout(function () { renderSessions(); }, 100);
+    } else if (t.id === "ledgerSearch") {
+      MG.ledgerQuery = t.value || ""; renderLedgerList();
+    } else if (t.id === "histSearch") {
+      MG.histQuery = t.value || ""; renderHistoryList();
+    } else if (t.id === "gaSearch") {
+      MG.addQuery = t.value || ""; renderAddMemberList();
+    } else if (t.id === "geName") {
+      if (MG.gDraft) { MG.gDraft.name = t.value; markGroupDirty(); }
+    } else if (t.hasAttribute("data-ge-filter")) {
+      if (MG.gDraft) { MG.gDraft.filter = MG.gDraft.filter || {}; MG.gDraft.filter[t.getAttribute("data-ge-filter")] = t.value; markGroupDirty(); }
     }
   });
 
   (function () {
-    var si = $("#sessSearch");
-    if (!si) return;
-    var timer = null;
-    si.addEventListener("input", function () {
-      clearTimeout(timer);
-      timer = setTimeout(function () {
-        state.query = si.value || "";
-        renderSessions();
-      }, 120);
-    });
-  })();
-
-  (function () {
-    var mask = $("#previewMask"), close = $("#previewClose"), go = $("#previewGo");
-    if (!mask) return;
-    close.addEventListener("click", closePreview);
-    mask.addEventListener("click", function (e) { if (e.target === mask) closePreview(); });
-    document.addEventListener("keydown", function (e) { if (e.key === "Escape" && mask.classList.contains("show")) closePreview(); });
-    go.addEventListener("click", function () {
-      var p = pendingMigrate;
-      closePreview();
-      if (!p) return;
-      var fa = accountByUid(p.from_uid);
-      var fromLabel = fa ? (fa.label || fa.name || fa.uid) : "所选账号";
-      var q = "将把「" + fromLabel + "」的" + (p.all ? "全部本地对话" : "勾选的 " + p.ids.length + " 个对话") + "迁移到「" + p.to + "」" +
-        (p.full ? "（完整迁移）" : "（仅迁移对话）") + "。\n\n迁移是移动，原账号不再显示；会先自动备份，可回滚。继续？";
-      uiConfirm(q, p.all ? "迁移全部" : "迁移", { danger: true }).then(function (ok) {
-        if (ok) doAction(Object.assign({ action: "migrate" }, p), "正在迁移，请稍候…", function () {
-          state.checked.clear();
-          loadSessions(state.fromUid, true);
-        });
-      });
-    });
+    var mx = $("#mgModalX"), mm = $("#mgModal"), dc = $("#mgDrawerClose"), dm = $("#mgDrawerMask");
+    if (mx) mx.addEventListener("click", function () { closeMgModal(true); });
+    if (mm) mm.addEventListener("click", function (e) { if (e.target === mm) closeMgModal(true); });
+    if (dc) dc.addEventListener("click", closePassportDrawer);
+    if (dm) dm.addEventListener("click", function (e) { if (e.target === dm) closePassportDrawer(); });
+    document.addEventListener("keydown", function (e) {
+      if (e.key !== "Escape" && e.key !== "Esc") return;
+      if (mm && mm.classList.contains("show")) {
+        e.preventDefault(); e.stopImmediatePropagation(); closeMgModal(true); return;
+      }
+      var mc = $("#modalMask"), lg = $("#loginMask"), ss = $("#sessMask");
+      if ((mc && mc.classList.contains("show")) || (lg && lg.classList.contains("show")) || (ss && ss.classList.contains("show"))) return;
+      if (dm && !dm.hidden) { e.preventDefault(); e.stopImmediatePropagation(); closePassportDrawer(); }
+    }, true);
   })();
 
   /* ---------- 主题 ---------- */
@@ -3855,8 +5781,7 @@
     if (savedScope) state.scope = savedScope;
     var savedTab = localStorage.getItem("wbt-conv-tab");
     if (savedTab === "top" || savedTab === "recent") state.convTab = savedTab;
-    var sortSel = $("#sessSort");
-    if (sortSel) sortSel.value = state.sort;
+    MG.sort = state.sort;
   } catch (e) {}
   $$("#daysSeg .seg-btn").forEach(function (b) {
     b.classList.toggle("active", Number(b.getAttribute("data-days")) === state.days);
@@ -3870,9 +5795,15 @@
     if (qs.get("from")) state.fromUid = qs.get("from");
     if (qs.get("to")) state.toName = qs.get("to");
     if (qs.get("sel")) { state.pendingSelect = qs.get("sel"); state.pendingUid = qs.get("from") || ""; }
+    if (qs.get("mtab") && ["workbench", "ledger", "groups", "history"].indexOf(qs.get("mtab")) >= 0) MG.tab = qs.get("mtab");
+    if (qs.get("passport")) MG.pendingPassport = qs.get("passport");
     if (qs.get("tab") === "recent" || qs.get("tab") === "top") state.convTab = qs.get("tab");
   } catch (e) {}
   setView(initView);
+  if (MG.pendingPassport) {
+    var ppKey0 = MG.pendingPassport; MG.pendingPassport = "";
+    setTimeout(function () { openPassportDrawer(ppKey0); }, 150);
+  }
   // 首屏：账号池先显示初始加载态（四态：初始加载 / 空 / 失败 / 成功）
   var poolGrid0 = $("#poolGrid");
   if (poolGrid0) poolGrid0.innerHTML = '<div class="pool-card pool-skel"><span class="skel-dot"></span>正在加载账号与积分…</div>';
@@ -3917,7 +5848,7 @@
   setInterval(function () {
     if (state.view === "insights") return; // 洞察页有自己的刷新节奏
     if (state.busy || document.visibilityState === "hidden") return;
-    if ($("#modalMask").classList.contains("show") || (loginMaskEl && loginMaskEl.classList.contains("show"))) return;
+    if ($("#modalMask").classList.contains("show") || (loginMaskEl && loginMaskEl.classList.contains("show")) || $("#mgModal").classList.contains("show")) return;
     loadState();
   }, 30000);
   // 洞察页节奏同样只在可见且停留在洞察页时运行（切换页面/隐藏即跳过）

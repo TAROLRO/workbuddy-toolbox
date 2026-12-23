@@ -303,6 +303,26 @@ def _day_of(ts):
         return ""
 
 
+_ORIGIN_TYPE_BYTES_RE = re.compile(rb'"type"\s*:\s*"toolbox-origin"')
+
+
+def _has_origin_marker(path):
+    """分块扫描文件是否存在真正的 toolbox-origin 标记行（避免把正文提及误判成标记）。"""
+    try:
+        with open(path, "rb") as bf:
+            tail = b""
+            while True:
+                chunk = bf.read(262144)
+                if not chunk:
+                    return False
+                data = tail + chunk
+                if _ORIGIN_TYPE_BYTES_RE.search(data):
+                    return True
+                tail = data[-64:]
+    except OSError:
+        return False
+
+
 def parse_transcript(path, session_id, is_sub):
     """单文件解析：返回 (file_row, request_rows, event_rows, message_rows)。"""
     reqs = []
@@ -331,8 +351,39 @@ def parse_transcript(path, session_id, is_sub):
     except OSError:
         return None, [], [], []
 
+    # 克隆副本隔离（E4）：带 toolbox-origin 标记的文件，标记之前的继承历史不计入 Token/积分/工具调用与活跃时长，
+    # 只保留消息正文供全文检索与查看；非克隆文件 before_origin 恒为 False，行为完全不变。
+    # 标记位于继承历史末尾（可能远超前 8KB），故用分块字节正则扫描全文件判断是否为克隆文件。
+    is_clone_file = _has_origin_marker(path)
+    before_origin = is_clone_file
+
     with fh:
         for line in fh:
+            if before_origin:
+                mobj = None
+                if '"toolbox-origin"' in line:
+                    try:
+                        cand = json.loads(line)
+                        if isinstance(cand, dict) and cand.get("type") == "toolbox-origin":
+                            mobj = cand
+                    except ValueError:
+                        mobj = None
+                if mobj is not None:
+                    before_origin = False
+                    mts = mobj.get("timestamp")
+                    mts = int(mts) if isinstance(mts, (int, float)) else None
+                    if not mts:
+                        try:
+                            mts = int(os.path.getmtime(path) * 1000)
+                        except OSError:
+                            mts = None
+                    if mts:
+                        if not first_ts or mts < first_ts:
+                            first_ts = mts
+                        if mts > last_ts:
+                            last_ts = mts
+                        prev_ts = mts
+                    continue
             if not any(marker in line for marker in _PREFILTER):
                 continue
             try:
@@ -342,6 +393,21 @@ def parse_transcript(path, session_id, is_sub):
             if not isinstance(obj, dict):
                 continue
             rtype = obj.get("type")
+            if before_origin:
+                # 继承历史只索引消息文本供检索（不重复计用户/助手条数、时长、Token 或工具事件）
+                if rtype == "message":
+                    role = obj.get("role")
+                    if role in ("user", "assistant") and not is_sub:
+                        bts = obj.get("timestamp")
+                        text = _message_text(obj.get("content"))
+                        if text and len(text) > 1:
+                            messages.append((path, session_id, msg_idx, int(bts or 0) if isinstance(bts, (int, float)) else 0, role, text))
+                            msg_idx += 1
+                    if role == "user" and not first_user and not is_sub:
+                        btext = _visible_text(obj.get("content"))
+                        if btext and len(btext) > 2:
+                            first_user = btext[:160]
+                continue
             ts = obj.get("timestamp")
             if not isinstance(ts, (int, float)):
                 ts = None

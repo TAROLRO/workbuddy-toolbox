@@ -38,7 +38,7 @@ from datetime import datetime
 from string import Template
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "1.3.3"
+VERSION = "1.4.0"
 
 _HELPER_LOCK = threading.Lock()
 _STATE_LOCK = threading.Lock()
@@ -52,6 +52,7 @@ _TOKEN_KEEP_MAX = 32              # 磁盘条目最多保留条数
 _TOKEN_FILE_LOCK = threading.Lock()
 _TOKEN_REDACT_RE = re.compile(r"[A-Za-z0-9._~+/-]{40,}={0,2}")
 _INSIGHTS_MOD = None
+_LINEAGE_MOD = None
 
 
 class _NamedMutex:
@@ -109,6 +110,56 @@ def _insights():
         import wb_insights  # noqa: WPS433
         _INSIGHTS_MOD = wb_insights
     return _INSIGHTS_MOD
+
+
+def _cached_account_state(uid):
+    """从 registry 与内存缓存读取账号当前状态（不发网络请求、不触发令牌刷新）。"""
+    try:
+        reg = load_registry()
+        for entry in reg.get("accounts", []):
+            if str(entry.get("uid")) == str(uid):
+                st = entry.get("state")
+                if st in (ACCOUNT_STATE_OK, ACCOUNT_STATE_UNAUTHORIZED, ACCOUNT_STATE_FAILED, ACCOUNT_STATE_UNCHECKED):
+                    return st
+                return "ok" if entry.get("ok") else ACCOUNT_STATE_UNCHECKED
+    except Exception:  # noqa: BLE001
+        pass
+    data = _STATE_CACHE.get("data")
+    if isinstance(data, dict):
+        for item in data.get("accounts_full") or []:
+            if str(item.get("uid")) == str(uid):
+                return item.get("state") or ACCOUNT_STATE_UNCHECKED
+    return ACCOUNT_STATE_UNCHECKED
+
+
+def _lineage():
+    """按需加载同目录的血缘/分组/安全迁移引擎（sidecar lineage.db）并注入宿主能力。"""
+    global _LINEAGE_MOD
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    if _LINEAGE_MOD is None:
+        import wb_lineage  # noqa: WPS433
+        _LINEAGE_MOD = wb_lineage
+    _LINEAGE_MOD.configure({
+        "ToolError": ToolError,
+        "backup_db": _backup_db,
+        "merge_memory": _merge_memory,
+        "merge_connectors": _merge_connectors,
+        "reset_cloud_mapping": _reset_cloud_mapping,
+        "space_plan_apply": _space_plan_apply,
+        "probe_snapshot": _probe_snapshot_refresh,
+        "snapshot_path": snapshot_path,
+        "client_running": _client_running,
+        "discover_accounts": _discover_local_accounts,
+        "load_registry": load_registry,
+        "find_entry": find_entry,
+        "resolve_account": resolve_account,
+        "current_uid": current_uid,
+        "cached_account_state": _cached_account_state,
+        "transcript_brief": _transcript_brief,
+    })
+    return _LINEAGE_MOD
 
 DEFAULT_ENDPOINT = "https://copilot.tencent.com"
 AI_ENDPOINT = "https://www.workbuddy.ai"
@@ -2388,14 +2439,41 @@ def _usage_from_rows(session_ids, titles, usage_rows, transcripts, days, account
             day = datetime.fromtimestamp(updated_at / 1000.0).strftime("%Y-%m-%d")
             day_bucket(day)["credits_used"] = round(day_bucket(day)["credits_used"] + total, 2)
 
-    # Token 用量：会话 jsonl 中带 providerData.rawUsage 的记录，按记录时间戳归日
+    # Token 用量：会话 jsonl 中带 providerData.rawUsage 的记录，按记录时间戳归日。
+    # 克隆副本（E4）：toolbox-origin 标记之前的继承历史不计入 Token 统计，只统计克隆后的新增请求。
+    origin_bytes_re = re.compile(rb'"type"\s*:\s*"toolbox-origin"')
     for sid, path in transcripts.items():
         sid = str(sid)
         if sid not in ids:
             continue
+        is_clone_file = False
+        try:
+            with open(path, "rb") as bf:
+                tail = b""
+                while True:
+                    chunk = bf.read(262144)
+                    if not chunk:
+                        break
+                    data = tail + chunk
+                    if origin_bytes_re.search(data):
+                        is_clone_file = True
+                        break
+                    tail = data[-64:]
+        except OSError:
+            is_clone_file = False
+        before_origin = is_clone_file
         try:
             with open(path, "r", encoding="utf-8", errors="replace") as f:
                 for line in f:
+                    if before_origin:
+                        if '"toolbox-origin"' in line:
+                            try:
+                                cand = json.loads(line)
+                                if isinstance(cand, dict) and cand.get("type") == "toolbox-origin":
+                                    before_origin = False
+                            except ValueError:
+                                pass
+                        continue
                     if '"rawUsage"' not in line:
                         continue
                     try:
@@ -3976,7 +4054,7 @@ def _backend_command(argv):
     return [sys.executable, os.path.abspath(__file__)] + argv
 
 
-def _spawn_switch_worker(name, delay, launch=True, op_id=None, allow_unverified=False):
+def _spawn_switch_worker(name, delay, launch=True, op_id=None, allow_unverified=False, follow_groups=False, follow_group_ids=None):
     """拉起独立的切换 worker 进程。
 
     在 DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP 之外优先追加
@@ -3993,6 +4071,10 @@ def _spawn_switch_worker(name, delay, launch=True, op_id=None, allow_unverified=
         argv += ["--op", str(op_id)]
     if allow_unverified:
         argv.append("--allow-unverified")
+    if follow_groups:
+        argv.append("--follow-groups")
+        if follow_group_ids:
+            argv += ["--follow-group-ids", ",".join(str(x) for x in follow_group_ids if str(x))]
     kwargs = {
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.DEVNULL,
@@ -4248,10 +4330,11 @@ def _switch_log(msg):
 # 写入登录态 → 启动客户端 → 等待确认 → 完成 / 失败。前端据此显示「正在做什么」，
 # 后台报错也能回传前台，而不是永远停在「切换中」。
 # ---------------------------------------------------------------------------
-SWITCH_STAGES = ("queued", "closing", "writing", "launching", "verifying", "done", "failed")
+SWITCH_STAGES = ("queued", "closing", "transferring", "writing", "launching", "verifying", "done", "failed")
 SWITCH_STAGE_LABEL = {
     "queued": "排队中",
     "closing": "正在关闭 WorkBuddy",
+    "transferring": "正在随迁分组会话",
     "writing": "正在写入目标登录态",
     "launching": "正在启动 WorkBuddy",
     "verifying": "正在等待客户端确认登录态",
@@ -4820,11 +4903,34 @@ def _ensure_ui_service(port=8765):
     return True
 
 
-def _switch_worker(name, delay, launch=True, op_id=None, allow_unverified=False):
-    """独立进程执行切换：关闭客户端 → 写入目标账号登录态 → 重新拉起客户端（launch=False 时仅写入登录态）。
+def _run_group_follow_stage(target_uid, target_name, follow_group_ids, op_id=None, log=None):
+    """在客户端已确认退出后执行分组随迁（原子一批），返回汇总 dict；失败抛 ToolError。"""
+    log = log or _switch_log
+    plan = _lineage().plan_groups(
+        trigger="manual", target_uid=target_uid, target_name=target_name,
+        from_uid=current_uid() or None, group_ids=follow_group_ids or None)
+    if (plan.get("summary") or {}).get("pause_blocked", 0) > 0:
+        raise ToolError("GROUP_CONFLICT_PAUSE", plan.get("blocked_reason") or "分组存在未确认的冲突")
+    res = _lineage().execute_group_plan(
+        plan, switch_op_id=op_id, kind="group_follow", log=log,
+        idempotency_key=("swfollow:%s" % op_id) if op_id else None)
+    return {
+        "done": True,
+        "ok": True,
+        "count": int(res.get("written") if res.get("written") is not None else (int(res.get("moved") or 0) + int(res.get("copied") or 0))),
+        "report": res.get("report") or "分组会话已随迁",
+        "warnings": list(res.get("warnings") or []),
+        "manifest": res.get("manifest"),
+        "idempotent_replay": bool(res.get("idempotent_replay")),
+    }
 
-    每一步都写 switch.log（不含令牌），并把阶段写回 switch-state.json 供前台显示；
-    失败时把错误码与原因也写回，前台不会停在「切换中」。
+
+def _switch_worker(name, delay, launch=True, op_id=None, allow_unverified=False, follow_groups=False, follow_group_ids=None):
+    """独立进程执行切换：关闭客户端 →（可选）分组会话原子随迁 → 写入目标账号登录态 → 重新拉起客户端。
+
+    C4 原子闸门：分组随迁严格放在「在线令牌预检通过、确认客户端退出、拿到迁移写锁之后」，
+    且在写目标凭据之前；随迁失败则中止切号、不改动原登录态。接力链路已完成迁移时通过
+    follow_groups=False / group_transfer_done 保证不重复执行。
     """
     log = _switch_log
 
@@ -4833,8 +4939,36 @@ def _switch_worker(name, delay, launch=True, op_id=None, allow_unverified=False)
         if op_id:
             switch_state_set(op_id, "failed", ok=False, code=code, message=message)
 
+    def do_follow_stage():
+        if not follow_groups:
+            return True
+        try:
+            st_now = read_switch_state() or {}
+            if op_id and st_now.get("id") == op_id and st_now.get("group_transfer_done"):
+                log("group follow skipped: group_transfer_done already set for op=%s" % op_id)
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        if op_id:
+            switch_state_set(op_id, "transferring")
+        log("step: group follow start -> %s (groups=%s)" % (name, len(follow_group_ids or [])))
+        try:
+            summary = _run_group_follow_stage(entry["uid"], name, follow_group_ids, op_id=op_id, log=log)
+        except ToolError as e:
+            fail(e.code or "GROUP_FOLLOW_FAILED",
+                 "分组会话随迁未完成，已中止写入登录态（原账号登录态未改动，可正常重新打开 WorkBuddy）：%s" % e.message)
+            return False
+        except Exception as e:  # noqa: BLE001
+            fail("GROUP_FOLLOW_FAILED",
+                 "分组会话随迁出现异常，已中止写入登录态（原账号登录态未改动）：%s: %s" % (type(e).__name__, short(e, 200)))
+            return False
+        if op_id:
+            switch_state_set(op_id, None, group_transfer_done=True, group_follow=summary)
+        log("step: group follow done: %s" % summary["report"])
+        return True
+
     try:
-        log("worker spawned pid=%d name=%s launch=%s op=%s" % (os.getpid(), name, launch, op_id or "-"))
+        log("worker spawned pid=%d name=%s launch=%s op=%s follow_groups=%s" % (os.getpid(), name, launch, op_id or "-", follow_groups))
     except Exception:  # noqa: BLE001
         pass
 
@@ -4848,13 +4982,19 @@ def _switch_worker(name, delay, launch=True, op_id=None, allow_unverified=False)
         if not os.path.isfile(snap):
             fail("SNAPSHOT_MISSING", "账号「%s」的登录态快照缺失" % name)
             return 1
-        with open(snap, "rb") as f:
-            raw = f.read()
         if delay > 0:
             log("worker sleeping %.1fs before switch" % float(delay))
             time.sleep(delay)
         log("switch start -> %s (%s)" % (name, entry["uid"]))
         if not launch:
+            if follow_groups and _client_running():
+                fail("GROUP_FOLLOW_CLIENT_RUNNING",
+                     "已开启分组随迁，但 WorkBuddy 当前仍在运行；为避免运行中改库已中止（登录态与数据均未改动），请关闭客户端后重试或取消分组随迁")
+                return 1
+            if not do_follow_stage():
+                return 1
+            with open(snap, "rb") as f:
+                raw = f.read()
             log("step: before write credentials (no client kill)")
             if op_id:
                 switch_state_set(op_id, "writing")
@@ -4880,6 +5020,17 @@ def _switch_worker(name, delay, launch=True, op_id=None, allow_unverified=False)
         if _client_running():
             log("step: client still running after wait; issuing precise second pass")
             _kill_client()
+            for _ in range(20):
+                if not _client_running():
+                    break
+                time.sleep(0.5)
+        if _client_running():
+            fail("CLIENT_STILL_RUNNING", "WorkBuddy 进程未能在限定时间内退出，已中止切换（未写登录态、未改数据）")
+            return 1
+        if not do_follow_stage():
+            return 1
+        with open(snap, "rb") as f:
+            raw = f.read()
         log("step: before write credentials")
         if op_id:
             switch_state_set(op_id, "writing")
@@ -4906,7 +5057,6 @@ def _switch_worker(name, delay, launch=True, op_id=None, allow_unverified=False)
             if op_id:
                 switch_state_set(op_id, "done", ok=True, code=None, message=None)
             return 0
-        # 客户端判定会话失效并主动登出：必须如实记为失败，不能再报成功。
         log("switch FAILED -> %s: client rejected the session; "
             "re-login this account in WorkBuddy then run accounts bind --force" % name)
         if op_id:
@@ -4993,6 +5143,19 @@ def _switch_error(code, detail, entry_name):
     return "切换失败（%s），已放弃写入，请查看 switch.log" % (code or detail or "UNKNOWN")
 
 
+def _fg_group_ids(plan):
+    ids = []
+    for g in (plan.get("matched_groups") or []):
+        if isinstance(g, dict) and g.get("group_id") and g["group_id"] not in ids:
+            ids.append(g["group_id"])
+    return ids or None
+
+
+def _plan_summary_has_transfer(plan):
+    sm = (plan or {}).get("summary") or {}
+    return int(sm.get("copy") or 0) + int(sm.get("move") or 0) > 0
+
+
 def cmd_accounts_switch(args):
     import uuid as _uuid
     reg = load_registry()
@@ -5007,15 +5170,11 @@ def cmd_accounts_switch(args):
         return emit({
             "ok": True,
             "result": "ALREADY_ACTIVE",
-            "report": "「%s」已经是当前登录账号，无需切换" % entry["name"],
+            "report": "「%s」已经是当前登录账号，无需切换（已按约定不动会话归属）" % entry["name"],
             "account": {"name": entry["name"], "uid": entry["uid"], "nickname": entry.get("nickname")},
         })
     launch = not bool(getattr(args, "no_launch", False))
     allow_unverified = bool(getattr(args, "allow_unverified", False))
-    # 关闭客户端之前先验证目标快照：refreshToken 可能已被服务端撤销（accessToken 却仍有效，
-    # 本地校验查不出）。先拦截可以避免「关掉客户端 → 写入 → 客户端 refresh 401 → 主动登出 →
-    # 调用服务端 logout 连带撤销当前可用会话」这条破坏链。
-    # 预检、换令牌、重新封装、落盘都在同一账号的刷新锁内完成（见 _probe_snapshot_refresh）。
     with open(snap, "rb") as f:
         probe_raw = f.read()
     probe = _probe_snapshot_refresh(
@@ -5027,27 +5186,57 @@ def cmd_accounts_switch(args):
         raise ToolError(code, _switch_error(code, probe.get("reason") or "", entry["name"]))
     if status == "UNVERIFIED" and not allow_unverified:
         raise ToolError("PRECHECK_UNVERIFIED", _switch_error("PRECHECK_UNVERIFIED", probe.get("reason") or "", entry["name"]))
+
+    fg_flag = getattr(args, "follow_groups", None)
+    follow_groups = True if fg_flag is None else bool(fg_flag)
+    follow_group_ids = None
+    if follow_groups:
+        fg_plan = _lineage().plan_groups(
+            trigger="manual", target_uid=entry["uid"], target_name=entry["name"], from_uid=cur_uid)
+        sm = fg_plan.get("summary") or {}
+        if int(sm.get("pause_blocked") or 0) > 0:
+            raise ToolError(
+                "GROUP_CONFLICT_PAUSE",
+                "随切分组中有 %d 项与目标账号已有副本分叉，且分组冲突策略为「暂停询问」。已在关闭客户端前拦截，登录态与数据均未改动。"
+                "请到「对话迁移 → 分组与随迁」调整冲突策略（或在预演中逐条选择并存/跳过），或加 --no-follow-groups 仅切换登录态。" % sm["pause_blocked"])
+        follow_group_ids = _fg_group_ids(fg_plan)
+        if not _plan_summary_has_transfer(fg_plan):
+            follow_groups = False
+
+    fg_summary = None
     if not launch and not _client_running():
-        # WorkBuddy 未运行：直接写入目标登录态（带备份 + lastLogin 归一化 + 写后校验），不需要关闭/重启客户端
+        if follow_groups:
+            try:
+                fg_summary = _run_group_follow_stage(entry["uid"], entry["name"], follow_group_ids)
+            except ToolError as e:
+                raise ToolError(e.code or "GROUP_FOLLOW_FAILED", "分组会话随迁未完成，已中止切换（登录态未改动）：%s" % e.message)
         with open(snap, "rb") as f:
             raw = f.read()
         ok, code, detail = _apply_switch(raw, entry["uid"], name=entry["name"], allow_unverified=allow_unverified)
         if not ok:
             raise ToolError(code or "SWITCH_FAILED", _switch_error(code, detail, entry["name"]))
+        report = "已切换到「%s」：WorkBuddy 当前未运行，登录态已就绪，下次打开即以此账号登录" % entry["name"]
+        if fg_summary:
+            report += "；分组随迁：%s" % fg_summary["report"]
         return emit({
             "ok": True,
             "result": "SWITCHED",
-            "report": "已切换到「%s」：WorkBuddy 当前未运行，登录态已就绪，下次打开即以此账号登录" % entry["name"],
+            "report": report,
+            "group_follow": fg_summary,
             "account": {"name": entry["name"], "uid": entry["uid"], "nickname": entry.get("nickname")},
             "allow_unverified": allow_unverified,
         })
+
     delay = max(0.5, float(args.delay))
     op_id = "sw_" + _uuid.uuid4().hex[:12]
-    # 先登记状态（queued），前台可立刻看到「排队中」；worker 逐阶段写回，失败也写回。
-    switch_state_begin(op_id, entry["name"], entry["uid"], launch)
+    extra = {"follow_groups": bool(follow_groups)}
+    if follow_groups:
+        extra["group_transfer_done"] = False
+    switch_state_begin(op_id, entry["name"], entry["uid"], launch, extra=extra)
     try:
         _spawn_switch_worker(entry["name"], delay, launch=launch, op_id=op_id,
-                             allow_unverified=bool(getattr(args, "allow_unverified", False)))
+                             allow_unverified=allow_unverified,
+                             follow_groups=follow_groups, follow_group_ids=follow_group_ids)
     except Exception as e:  # noqa: BLE001
         _switch_log("switch failed: worker spawn failed: %s: %s" % (type(e).__name__, short(e)))
         switch_state_set(op_id, "failed", ok=False, code="SWITCH_SPAWN_FAILED",
@@ -5057,11 +5246,14 @@ def cmd_accounts_switch(args):
         report = "已安排切换到「%s」：WorkBuddy 将在约 %.1f 秒后自动关闭并以该账号重启，当前对话窗口会中断，请稍候重新打开客户端" % (entry["name"], delay)
     else:
         report = "已安排切换到「%s」：约 %.1f 秒后写入该账号登录态（不启动 WorkBuddy）" % (entry["name"], delay)
+    if follow_groups:
+        report += "；已按分组规则自动随迁开启跟随的会话分组"
     return emit({
         "ok": True,
         "result": "SWITCH_SCHEDULED",
         "report": report,
         "op_id": op_id,
+        "follow_groups": bool(follow_groups),
         "account": {"name": entry["name"], "uid": entry["uid"], "nickname": entry.get("nickname")},
         "allow_unverified": allow_unverified,
     })
@@ -5591,40 +5783,40 @@ def _reset_cloud_mapping(selected, source_uid, stamp):
             tabs = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
             if "edge_sync_mapping" not in tabs:
                 continue
+            has_image = "edge_sync_image_mapping" in tabs
+            con.execute("BEGIN IMMEDIATE")
             map_rows = [list(r) for r in con.execute(
                 "SELECT session_id, conversation_id, msg_channel, created_at FROM edge_sync_mapping "
                 "WHERE session_id IN (%s) AND msg_channel = ?" % ph, list(selected) + [channel]).fetchall()]
             img_rows = []
-            has_image = "edge_sync_image_mapping" in tabs
             if has_image:
                 img_rows = [list(r) for r in con.execute(
                     "SELECT blob_id, cos_uri, session_id, created_at FROM edge_sync_image_mapping "
                     "WHERE session_id IN (%s)" % ph, list(selected)).fetchall()]
             if not map_rows and not img_rows:
+                con.execute("ROLLBACK")
                 continue
-            if results["backup_dir"] is None:
-                results["backup_dir"] = os.path.join(backups_dir(), "edge-sync-%s" % stamp)
-            ensure_dir(results["backup_dir"])
-            for suffix in ("", "-wal", "-shm"):
-                src = dbp + suffix
-                if os.path.isfile(src):
-                    try:
-                        shutil.copy2(src, os.path.join(results["backup_dir"], name + suffix))
-                    except OSError as e:
-                        results["warnings"].append("%s 备份失败：%s" % (name, short(e)))
             if map_rows:
-                con.execute("BEGIN IMMEDIATE")
                 cur = con.execute(
                     "DELETE FROM edge_sync_mapping WHERE session_id IN (%s) AND msg_channel = ?" % ph,
                     list(selected) + [channel])
                 results["deleted_mapping"] += cur.rowcount
-                con.execute("COMMIT")
             if img_rows:
-                con.execute("BEGIN IMMEDIATE")
                 cur = con.execute(
                     "DELETE FROM edge_sync_image_mapping WHERE session_id IN (%s)" % ph, list(selected))
                 results["deleted_image"] += cur.rowcount
-                con.execute("COMMIT")
+            con.execute("COMMIT")
+            if results["backup_dir"] is None:
+                results["backup_dir"] = os.path.join(backups_dir(), "edge-sync-%s" % stamp)
+            ensure_dir(results["backup_dir"])
+            try:
+                dst_con = sqlite3.connect(os.path.join(results["backup_dir"], name))
+                try:
+                    con.backup(dst_con)
+                finally:
+                    dst_con.close()
+            except sqlite3.Error as e:
+                results["warnings"].append("%s 在线备份失败（行数据已记录在清单中）：%s" % (name, short(e)))
             try:
                 con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             except sqlite3.Error:
@@ -5700,136 +5892,71 @@ def _space_plan_apply(con, source_uid, target_uid, selected, membership, now_ms)
     return moved, merged, skipped
 
 
-def perform_migration(source_uid, source_name, target_uid, target_name, selected, preview, opts):
-    """执行一次迁移（带备份）。opts: spaces/memory/connectors/automations/cloud_mapping 布尔开关。"""
-    stamp = _new_stamp()
-    ensure_dir(backups_dir())
-    backup_path = os.path.join(backups_dir(), "workbuddy-%s.db" % stamp)
+def db_rows_simple(sql, params=()):
+    con = _open_db_readonly()
     try:
-        _backup_db(backup_path)
-    except (sqlite3.Error, OSError) as e:
-        raise ToolError("BACKUP_FAILED", "数据库备份失败，已取消迁移：%s" % e)
-
-    selected = list(selected)
-    moved = 0
-    switch_ids = []
-    auto_ids = []
-    moved_spaces, merged_spaces, skipped_spaces = [], [], []
-    con = sqlite3.connect(db_file(), timeout=10, isolation_level=None)
-    try:
-        con.execute("PRAGMA busy_timeout=10000")
-        ph = ",".join("?" * len(selected))
-        rows = con.execute(
-            "SELECT id, title, custom_title, updated_at, space_id FROM sessions "
-            "WHERE id IN (%s) AND user_id = ? AND transport = 'local' AND " % ph + LIVE_SQL,
-            selected + [source_uid]).fetchall()
-        if len(rows) != len(selected):
-            found = {r[0] for r in rows}
-            missing = [x for x in selected if x not in found]
-            raise ToolError("SESSION_CHANGED", "以下对话已不属于来源账号或已被删除，已取消迁移：%s" % ", ".join(short(x, 40) for x in missing[:8]))
-        space_ids = sorted({r[4] for r in rows if r[4]})
-        membership = {}
-        for sid in space_ids:
-            membership[sid] = [x[0] for x in con.execute(
-                "SELECT id FROM sessions WHERE space_id = ? AND user_id = ? AND transport = 'local' AND " + LIVE_SQL,
-                (sid, source_uid)).fetchall()]
-        tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-        has_switch = "session_model_switch_events" in tables
-        has_auto = False
-        if "automations" in tables:
-            has_auto = "owner_user_id" in [r[1] for r in con.execute("PRAGMA table_info(automations)").fetchall()]
-        now_ms = int(time.time() * 1000)
-        con.execute("BEGIN IMMEDIATE")
-        cur = con.execute("UPDATE sessions SET user_id = ? WHERE id IN (%s) AND user_id = ?" % ph, [target_uid] + selected + [source_uid])
-        moved = cur.rowcount
-        if has_switch:
-            ev_ids = [r[0] for r in con.execute(
-                "SELECT id FROM session_model_switch_events WHERE user_id = ? AND session_id IN (%s)" % ph,
-                [source_uid] + selected).fetchall()]
-            if ev_ids:
-                con.execute("UPDATE session_model_switch_events SET user_id = ? WHERE id IN (%s)" % ",".join("?" * len(ev_ids)),
-                            [target_uid] + ev_ids)
-                switch_ids = ev_ids
-        if opts.get("spaces"):
-            moved_spaces, merged_spaces, skipped_spaces = _space_plan_apply(
-                con, source_uid, target_uid, selected, membership, now_ms)
-        if opts.get("automations") and has_auto:
-            auto_ids = [r[0] for r in con.execute("SELECT id FROM automations WHERE owner_user_id = ?", (source_uid,)).fetchall()]
-            if auto_ids:
-                con.execute("UPDATE automations SET owner_user_id = ? WHERE owner_user_id = ?", (target_uid, source_uid))
-        con.execute("COMMIT")
-    except sqlite3.OperationalError as e:
-        try:
-            con.execute("ROLLBACK")
-        except sqlite3.Error:
-            pass
-        raise ToolError(
-            "DB_LOCKED",
-            "写入数据库失败（%s）。请稍后重试；数据库已先备份到 %s" % (e, backup_path),
-        )
-    except sqlite3.Error as e:
-        try:
-            con.execute("ROLLBACK")
-        except sqlite3.Error:
-            pass
-        raise ToolError("DB_ERROR", "迁移失败已回滚：%s" % e)
-    except ToolError:
-        try:
-            con.execute("ROLLBACK")
-        except sqlite3.Error:
-            pass
-        raise
+        return con.execute(sql, tuple(params)).fetchall()
     finally:
         con.close()
 
-    warnings = []
-    memory_rec = None
-    conn_rec = None
-    map_rec = None
-    if opts.get("memory"):
-        try:
-            memory_rec = _merge_memory(source_uid, target_uid, stamp)
-        except Exception as e:  # noqa: BLE001
-            warnings.append("记忆合并失败：%s" % short(e))
-    if opts.get("connectors"):
-        try:
-            conn_rec = _merge_connectors(source_uid, target_uid, stamp)
-        except Exception as e:  # noqa: BLE001
-            warnings.append("连接器合并失败：%s" % short(e))
-    if opts.get("cloud_mapping"):
-        try:
-            map_rec = _reset_cloud_mapping(selected, source_uid, stamp)
-        except Exception as e:  # noqa: BLE001
-            warnings.append("云端映射重置失败：%s" % short(e))
 
-    manifest = {
-        "version": 2,
-        "created_at": now_iso(),
-        "from": {"uid": source_uid, "name": source_name},
-        "to": {"uid": target_uid, "name": target_name},
-        "session_ids": selected,
-        "sessions": preview,
-        "moved": moved,
-        "switch_event_ids": switch_ids,
-        "moved_spaces": moved_spaces,
-        "merged_spaces": merged_spaces,
-        "skipped_spaces": skipped_spaces,
-        "automation_ids": auto_ids,
-        "memory": memory_rec,
-        "connectors": conn_rec,
-        "cloud_mapping": map_rec,
-        "options": {k: bool(opts.get(k)) for k in ("spaces", "memory", "connectors", "automations", "cloud_mapping")},
-        "db_backup": backup_path,
-        "warnings": warnings,
-        "rolled_back_at": None,
+def perform_migration(source_uid, source_name, target_uid, target_name, selected, preview, opts):
+    """执行一次迁移（或复制）。统一委派给 wb_lineage 安全引擎（互斥、事务行数核对、空间映射、账本与 v3 清单）。
+
+    保持旧签名与 (manifest, manifest_path) 返回结构兼容；opts 支持 mode="move"（默认）| "copy"。
+    """
+    opts = opts or {}
+    selected = list(selected or [])
+    if not selected:
+        raise ToolError("NO_SELECTION", "未选择任何对话，未执行任何写入")
+    mode = str(opts.get("mode") or "move").lower()
+    if mode not in ("move", "copy"):
+        raise ToolError("BAD_MODE", "不支持的迁移模式：%s（应为 move 或 copy）" % mode)
+    spec = {
+        "mode": mode,
+        "kind": opts.get("kind") or "manual",
+        "from_uid": source_uid,
+        "to_uid": target_uid,
+        "to_name": target_name,
+        "to": target_name,
+        "ids": selected,
+        "decisions": dict(opts.get("decisions") or {}),
+        "extras": {
+            "spaces": bool(opts.get("spaces")),
+            "memory": bool(opts.get("memory")),
+            "connectors": bool(opts.get("connectors")),
+            "automations": bool(opts.get("automations")),
+            "cloud_mapping": bool(opts.get("cloud_mapping")),
+        },
+        "confirm_mapping_move": bool(opts.get("confirm_mapping_move", True)),
+        "strict": True,
     }
-    manifest_path = os.path.join(backups_dir(), "migrate-%s.json" % stamp)
-    write_json_atomic(manifest_path, manifest)
-    return manifest, manifest_path
+    if opts.get("automations"):
+        try:
+            spec["automation_ids"] = [r[0] for r in db_rows_simple("SELECT id FROM automations WHERE owner_user_id = ?", (source_uid,))]
+        except Exception:  # noqa: BLE001
+            spec["automation_ids"] = []
+    if opts.get("switch_op_id"):
+        spec["switch_op_id"] = opts["switch_op_id"]
+    if opts.get("idempotency_key"):
+        spec["idempotency_key"] = opts["idempotency_key"]
+    res = _lineage().execute_transfer(spec)
+    manifest_path = res.get("manifest") or res.get("manifest_path")
+    m = res.get("manifest_data")
+    if not isinstance(m, dict) and manifest_path:
+        m = read_json(manifest_path, None)
+    if not isinstance(m, dict):
+        raise ToolError("BAD_MANIFEST", "迁移引擎未返回有效清单")
+    return m, manifest_path
 
 
 def _migration_report(m):
-    bits = ["已迁移 %d 个对话" % m.get("moved", 0)]
+    if m.get("mode") == "copy" or m.get("mode") == "fast_forward":
+        _cnt = int(m.get("copied") or m.get("written") or m.get("moved") or 0)
+        bits = ["已复制 %d 个对话副本" % _cnt]
+    else:
+        _cnt = int(m.get("written") if m.get("written") is not None else (int(m.get("moved") or 0) + int(m.get("copied") or 0)))
+        bits = ["已迁移 %d 个对话" % _cnt]
     if m.get("moved_spaces"):
         bits.append("空间归属 %d 个" % len(m["moved_spaces"]))
     if m.get("merged_spaces"):
@@ -5858,6 +5985,22 @@ def _migration_report(m):
 
 
 def _rollback_manifest(m, manifest_path):
+    """回滚一份迁移/复制清单（v3 走哈希守卫引擎；v2 旧清单在跨进程互斥锁内加固回滚）。"""
+    if int(m.get("version") or 2) >= 3 or m.get("op_id"):
+        ref = {"op_id": m.get("op_id")} if m.get("op_id") else {"manifest": manifest_path}
+        res = _lineage().rollback(ref, dry_run=False)
+        return {
+            "reverted": int(res.get("reverted") or 0) + int(res.get("recycled") or 0) + int(res.get("conflict_copied") or 0),
+            "spaces_reverted": 0,
+            "merged_spaces_reverted": 0,
+            "warnings": list(res.get("warnings") or []),
+            "detail": res,
+        }
+    with _lineage().migration_lock():
+        return _rollback_manifest_v2_locked(m, manifest_path)
+
+
+def _rollback_manifest_v2_locked(m, manifest_path):
     from_uid = (m.get("from") or {}).get("uid")
     to_uid = (m.get("to") or {}).get("uid")
     ids = m.get("session_ids") or []
@@ -5867,44 +6010,63 @@ def _rollback_manifest(m, manifest_path):
     reverted = 0
     spaces_reverted = 0
     merged_reverted = 0
-    con = sqlite3.connect(db_file(), timeout=10, isolation_level=None)
+    to_revert_ids = []
+    con = sqlite3.connect(db_file(), timeout=15, isolation_level=None)
     try:
-        con.execute("PRAGMA busy_timeout=10000")
+        con.execute("PRAGMA busy_timeout=15000")
         tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
         ph = ",".join("?" * len(ids))
         con.execute("BEGIN IMMEDIATE")
-        cur = con.execute("UPDATE sessions SET user_id = ? WHERE id IN (%s) AND user_id = ?" % ph, [from_uid] + ids + [to_uid])
+        to_revert_ids = [r[0] for r in con.execute(
+            "SELECT id FROM sessions WHERE id IN (%s) AND user_id = ? AND transport = 'local' AND " % ph + LIVE_SQL,
+            list(ids) + [to_uid]).fetchall()]
+        if not to_revert_ids:
+            con.execute("ROLLBACK")
+            raise ToolError(
+                "ROLLBACK_NO_MATCH",
+                "这批会话当前已不在目标账号（可能已被后续迁移移往别处），未回退任何空间/记忆/连接器，也未标记为已回滚",
+            )
+        rph = ",".join("?" * len(to_revert_ids))
+        cur = con.execute(
+            "UPDATE sessions SET user_id = ? WHERE id IN (%s) AND user_id = ?" % rph,
+            [from_uid] + to_revert_ids + [to_uid])
         reverted = cur.rowcount
         ev_ids = m.get("switch_event_ids") or []
-        if ev_ids and "session_model_switch_events" in tables:
-            con.execute("UPDATE session_model_switch_events SET user_id = ? WHERE id IN (%s) AND user_id = ?" % ",".join("?" * len(ev_ids)),
-                        [from_uid] + ev_ids + [to_uid])
+        if ev_ids and "session_model_switch_events" in tables and to_revert_ids:
+            con.execute(
+                "UPDATE session_model_switch_events SET user_id = ? WHERE id IN (%s) AND user_id = ? AND session_id IN (%s)" % (
+                    ",".join("?" * len(ev_ids)), rph),
+                [from_uid] + ev_ids + [to_uid] + to_revert_ids)
         auto_ids = m.get("automation_ids") or []
         if auto_ids and "automations" in tables:
             con.execute("UPDATE automations SET owner_user_id = ? WHERE id IN (%s) AND owner_user_id = ?" % ",".join("?" * len(auto_ids)),
                         [from_uid] + auto_ids + [to_uid])
         for sid in m.get("moved_spaces") or []:
-            sc = con.execute("UPDATE spaces SET user_id = ? WHERE id = ? AND user_id = ?", (from_uid, sid, to_uid))
-            spaces_reverted += sc.rowcount
+            others = con.execute(
+                "SELECT COUNT(*) FROM sessions WHERE space_id = ? AND user_id = ? AND id NOT IN (%s) AND " % rph + LIVE_SQL,
+                [sid, to_uid] + to_revert_ids).fetchone()[0]
+            if not others:
+                sc = con.execute("UPDATE spaces SET user_id = ? WHERE id = ? AND user_id = ?", (from_uid, sid, to_uid))
+                spaces_reverted += sc.rowcount
         for item in m.get("merged_spaces") or []:
             src_sp = item.get("source_space")
             dst_sp = item.get("target_space")
-            sids = item.get("session_ids") or []
-            if sids and src_sp and dst_sp:
-                ph2 = ",".join("?" * len(sids))
-                con.execute("UPDATE sessions SET space_id = ? WHERE space_id = ? AND id IN (%s)" % ph2, [src_sp, dst_sp] + sids)
-            con.execute("UPDATE spaces SET deleted_at = ?, updated_at = ? WHERE id = ? AND user_id = ?",
-                        (item.get("deleted_at_before"), int(time.time() * 1000), src_sp, from_uid))
-            if "space_folders" in tables:
+            item_sids = [x for x in (item.get("session_ids") or []) if x in set(to_revert_ids)]
+            if item_sids and src_sp and dst_sp:
+                ph2 = ",".join("?" * len(item_sids))
+                con.execute("UPDATE sessions SET space_id = ? WHERE space_id = ? AND user_id = ? AND id IN (%s)" % ph2,
+                            [src_sp, dst_sp, from_uid] + item_sids)
+            if src_sp:
+                con.execute("UPDATE spaces SET deleted_at = ?, updated_at = ? WHERE id = ? AND user_id = ?",
+                            (item.get("deleted_at_before"), int(time.time() * 1000), src_sp, from_uid))
+            if "space_folders" in tables and src_sp:
                 tbefore = set(item.get("target_paths_before") or [])
                 for path, so, ftype, dname in (item.get("folders_before") or []):
-                    if path in tbefore:
-                        con.execute("INSERT INTO space_folders (space_id, path, sort_order, type, display_name) VALUES (?,?,?,?,?)",
-                                    (src_sp, path, so, ftype, dname))
-                    else:
-                        con.execute("DELETE FROM space_folders WHERE space_id = ? AND path = ?", (dst_sp, path))
-                        con.execute("INSERT INTO space_folders (space_id, path, sort_order, type, display_name) VALUES (?,?,?,?,?)",
-                                    (src_sp, path, so, ftype, dname))
+                    if path not in tbefore and dst_sp:
+                        con.execute("DELETE FROM space_folders WHERE space_id = ? AND path = ? AND EXISTS (SELECT 1 FROM spaces WHERE id = ? AND user_id = ?)",
+                                    (dst_sp, path, dst_sp, to_uid))
+                    con.execute("INSERT OR IGNORE INTO space_folders (space_id, path, sort_order, type, display_name) VALUES (?,?,?,?,?)",
+                                (src_sp, path, so, ftype, dname))
             merged_reverted += 1
         con.execute("COMMIT")
     except sqlite3.Error as e:
@@ -5912,17 +6074,24 @@ def _rollback_manifest(m, manifest_path):
             con.execute("ROLLBACK")
         except sqlite3.Error:
             pass
-        raise ToolError("DB_ERROR", "回滚数据库失败：%s" % e)
+        raise ToolError("DB_ERROR", "回滚数据库失败（已整体回滚本次事务）：%s" % e)
+    except ToolError:
+        raise
     finally:
         con.close()
 
+    reverted_set = set(to_revert_ids)
     mem = m.get("memory")
     if isinstance(mem, dict) and mem.get("target_file"):
         try:
+            tf = mem["target_file"]
             if mem.get("backup") and os.path.isfile(mem["backup"]):
-                shutil.copy2(mem["backup"], mem["target_file"])
-            elif not mem.get("existed_before") and os.path.isfile(mem["target_file"]):
-                os.remove(mem["target_file"])
+                if os.path.isfile(tf):
+                    pre_bak = os.path.join(backups_dir(), "pre-rollback-%s.md" % _new_stamp())
+                    shutil.copy2(tf, pre_bak)
+                shutil.copy2(mem["backup"], tf)
+            elif not mem.get("existed_before") and os.path.isfile(tf):
+                _move_to_recycle(tf, "v2-rollback")
         except OSError as e:
             warnings.append("恢复目标记忆失败：%s" % short(e))
     conn_rec = m.get("connectors")
@@ -5934,9 +6103,11 @@ def _rollback_manifest(m, manifest_path):
             dp = os.path.join(connectors_dir(), to_uid, fname)
             try:
                 if item.get("backup") and os.path.isfile(item["backup"]):
+                    if os.path.isfile(dp):
+                        shutil.copy2(dp, os.path.join(backups_dir(), "pre-rollback-conn-%s-%s" % (_new_stamp(), fname)))
                     shutil.copy2(item["backup"], dp)
                 elif not item.get("existed_before") and os.path.isfile(dp):
-                    os.remove(dp)
+                    _move_to_recycle(dp, "v2-rollback")
             except OSError as e:
                 warnings.append("恢复连接器 %s 失败：%s" % (fname, short(e)))
     cm = m.get("cloud_mapping")
@@ -5948,24 +6119,30 @@ def _rollback_manifest(m, manifest_path):
                 continue
             c = None
             try:
-                c = sqlite3.connect(dbp, timeout=8, isolation_level=None)
-                c.execute("PRAGMA busy_timeout=8000")
+                c = sqlite3.connect(dbp, timeout=10, isolation_level=None)
+                c.execute("PRAGMA busy_timeout=10000")
                 tabs = {r[0] for r in c.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                c.execute("BEGIN IMMEDIATE")
                 if db_rec.get("mapping_rows") and "edge_sync_mapping" in tabs:
                     for r in db_rec["mapping_rows"]:
-                        c.execute(
-                            "INSERT INTO edge_sync_mapping (session_id, conversation_id, msg_channel, created_at) "
-                            "SELECT ?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM edge_sync_mapping "
-                            "WHERE session_id IS ? AND conversation_id IS ? AND msg_channel IS ? AND created_at IS ?)",
-                            list(r) + list(r))
+                        sid = r[0]
+                        if sid in reverted_set and not c.execute("SELECT 1 FROM edge_sync_mapping WHERE session_id = ? LIMIT 1", (sid,)).fetchone():
+                            c.execute(
+                                "INSERT OR IGNORE INTO edge_sync_mapping (session_id, conversation_id, msg_channel, created_at) VALUES (?,?,?,?)",
+                                list(r[:4]))
                 if db_rec.get("image_rows") and "edge_sync_image_mapping" in tabs:
                     for r in db_rec["image_rows"]:
-                        c.execute(
-                            "INSERT INTO edge_sync_image_mapping (blob_id, cos_uri, session_id, created_at) "
-                            "SELECT ?,?,?,? WHERE NOT EXISTS (SELECT 1 FROM edge_sync_image_mapping "
-                            "WHERE blob_id IS ? AND cos_uri IS ? AND session_id IS ? AND created_at IS ?)",
-                            list(r) + list(r))
+                        if r[2] in reverted_set:
+                            c.execute(
+                                "INSERT OR IGNORE INTO edge_sync_image_mapping (blob_id, cos_uri, session_id, created_at) VALUES (?,?,?,?)",
+                                list(r[:4]))
+                c.execute("COMMIT")
             except sqlite3.Error as e:
+                try:
+                    if c is not None:
+                        c.execute("ROLLBACK")
+                except Exception:  # noqa: BLE001
+                    pass
                 warnings.append("恢复云端映射 %s 失败：%s" % (name, short(e)))
             finally:
                 if c is not None:
@@ -5982,6 +6159,20 @@ def _rollback_manifest(m, manifest_path):
         "merged_spaces_reverted": merged_reverted,
         "warnings": warnings,
     }
+
+
+def _move_to_recycle(path, tag):
+    """把不再使用的会话/配置文件移入工具箱回收目录（保留可恢复，绝不硬删除）。"""
+    rec_dir = os.path.join(data_dir(), "recycle", str(tag))
+    ensure_dir(rec_dir)
+    base = os.path.basename(path)
+    dst = os.path.join(rec_dir, base)
+    n = 1
+    while os.path.exists(dst):
+        dst = os.path.join(rec_dir, "%s.%d%s" % (os.path.splitext(base)[0], n, os.path.splitext(base)[1]))
+        n += 1
+    shutil.move(path, dst)
+    return dst
 
 
 def _source_brief(ctx):
@@ -6026,8 +6217,13 @@ def cmd_sessions_migrate(args):
     if target_uid == source_uid:
         raise ToolError("SAME_ACCOUNT", "来源账号与目标账号是同一个登录身份，无需迁移")
 
+    mode = str(getattr(args, "mode", None) or "move").lower()
+    if mode not in ("move", "copy"):
+        raise ToolError("BAD_MODE", "迁移模式仅支持 move（移动归属）或 copy（复制副本）")
+
     full = bool(getattr(args, "full", False))
     opts = {
+        "mode": mode,
         "spaces": bool(args.with_spaces or full),
         "memory": bool(args.with_memory or full),
         "connectors": bool(args.with_connectors or full),
@@ -6065,43 +6261,67 @@ def cmd_sessions_migrate(args):
                 "以下会话不在可迁移范围（需属于来源账号且为本地未删除会话）：%s" % ", ".join(short(i, 40) for i in invalid[:10]),
             )
     else:
-        raise ToolError("NO_SELECTION", "请指定 --all（全部迁移）或 --ids <会话id/序号,...>（选择迁移）；先用 sessions list 查看")
+        raise ToolError("NO_SELECTION", "请指定 --all（全部迁移）或 --ids <会话id/序号,...>（选择迁移）；未指定任何会话时不会迁移任何内容")
     if not selected:
         raise ToolError("NO_SESSION", "来源账号没有可迁移的本地对话")
 
     preview = [{"id": sid, "title": title_map.get(sid, ""), "updated": fmt_ms(updated_map.get(sid, 0))} for sid in selected]
-    extras = [k for k, v in opts.items() if v]
+    extras = [k for k, v in opts.items() if isinstance(v, bool) and v]
     if args.dry_run:
+        pc = None
+        try:
+            pc = _lineage().precheck({
+                "to_uid": target_uid, "to_name": to_entry["name"], "to": to_entry["name"],
+                "from_uid": source_uid, "ids": selected, "all": False, "mode": mode, "extras": opts,
+            })
+        except Exception as e:  # noqa: BLE001
+            pc = {"ok": False, "error": str(short(e, 200))}
+        verb = "移动归属到" if mode == "move" else "复制副本到（源账号保留）"
         return emit({
             "ok": True,
             "dry_run": True,
+            "mode": mode,
             "from": _source_brief(from_ctx),
             "to": {"name": to_entry["name"], "uid": target_uid, "nickname": to_entry.get("nickname")},
             "count": len(selected),
             "extras": extras,
             "sessions": preview,
-            "report": "预览：将把 %d 个对话从「%s」迁移到「%s」%s（未执行）" % (
-                len(selected), from_ctx.get("name"), to_entry["name"],
+            "precheck": pc,
+            "report": "预览：将把 %d 个对话从「%s」%s「%s」%s（未执行）" % (
+                len(selected), from_ctx.get("name"), verb, to_entry["name"],
                 ("，并携带：" + "、".join(extras)) if extras else ""),
         })
 
     manifest, manifest_path = perform_migration(
         source_uid, from_ctx.get("name"), target_uid, to_entry["name"], selected, preview, opts)
-    report = "已将 %d 个对话从「%s」迁移到「%s」（%s）；原账号不再显示这些对话；备份：%s" % (
-        manifest["moved"], from_ctx.get("name"), to_entry["name"], _migration_report(manifest), manifest_path,
-    )
+    written = int(manifest.get("written") if manifest.get("written") is not None else (int(manifest.get("moved") or 0) + int(manifest.get("copied") or 0)))
+    skipped = int(manifest.get("skipped") if manifest.get("skipped") is not None else max(0, len(selected) - written))
+    if mode == "copy":
+        report = "已复制 %d 个对话副本到「%s」（源账号完整保留；%s）" % (written, to_entry["name"], _migration_report(manifest))
+    else:
+        report = "已将 %d 个对话从「%s」迁移到「%s」（%s）；原账号不再显示这些对话" % (
+            written, from_ctx.get("name"), to_entry["name"], _migration_report(manifest))
+    if skipped:
+        report += "；跳过 %d 个（相同副本/已在目标等）" % skipped
+    report += "；备份：%s" % manifest_path
     if manifest.get("warnings"):
         report += "；注意：" + "；".join(manifest["warnings"])
     return emit({
         "ok": True,
-        "result": "MIGRATED",
+        "result": "COPIED" if mode == "copy" else "MIGRATED",
+        "mode": mode,
+        "op_id": manifest.get("op_id"),
         "report": report,
         "from": _source_brief(from_ctx),
         "to": {"name": to_entry["name"], "uid": target_uid, "nickname": to_entry.get("nickname")},
-        "moved": manifest["moved"],
+        "moved": int(manifest.get("moved") or 0) if mode == "move" else written,
+        "written": written,
+        "moved_count": int(manifest.get("moved") or 0),
+        "copied": manifest.get("copied", written if mode == "copy" else 0),
+        "skipped": skipped,
         "sessions": preview,
         "extras": {
-            "options": manifest["options"],
+            "options": manifest.get("options"),
             "spaces": {"moved": len(manifest.get("moved_spaces") or []), "merged": len(manifest.get("merged_spaces") or []), "skipped": len(manifest.get("skipped_spaces") or [])},
             "memory": manifest.get("memory"),
             "connectors": {k: v for k, v in (manifest.get("connectors") or {}).items() if k != "files"} if manifest.get("connectors") else None,
@@ -6110,13 +6330,23 @@ def cmd_sessions_migrate(args):
         },
         "warnings": manifest.get("warnings") or [],
         "manifest": manifest_path,
-        "db_backup": manifest["db_backup"],
+        "db_backup": manifest.get("db_backup"),
         "rollback_hint": "如需回滚：sessions rollback --manifest %s" % manifest_path,
     })
 
 
 def cmd_sessions_rollback(args):
+    op_id = str(getattr(args, "op_id", "") or "").strip()
+    dry = bool(getattr(args, "dry_run", False))
+    if op_id:
+        res = _lineage().rollback({"op_id": op_id}, dry_run=dry)
+        return emit(res, 0 if res.get("ok") else 1)
     manifest_path = args.manifest
+    if manifest_path:
+        m0 = read_json(manifest_path, None)
+        if isinstance(m0, dict) and (int(m0.get("version") or 2) >= 3 or m0.get("op_id")):
+            res = _lineage().rollback({"manifest": manifest_path}, dry_run=dry)
+            return emit(res, 0 if res.get("ok") else 1)
     if not manifest_path:
         ensure_dir(backups_dir())
         files = sorted(
@@ -6130,11 +6360,30 @@ def cmd_sessions_rollback(args):
                 break
         if not manifest_path:
             raise ToolError("NO_MANIFEST", "没有可回滚的迁移记录")
+        m0 = read_json(manifest_path, None)
+        if isinstance(m0, dict) and (int(m0.get("version") or 2) >= 3 or m0.get("op_id")):
+            res = _lineage().rollback({"manifest": manifest_path}, dry_run=dry)
+            return emit(res, 0 if res.get("ok") else 1)
     m = read_json(manifest_path, None)
     if not isinstance(m, dict) or not m.get("session_ids") or not m.get("from") or not m.get("to"):
         raise ToolError("BAD_MANIFEST", "迁移记录无效：%s" % manifest_path)
     if m.get("rolled_back_at"):
         raise ToolError("ALREADY_ROLLED_BACK", "该迁移记录已于 %s 回滚过：%s" % (m.get("rolled_back_at"), manifest_path))
+    if dry:
+        ids = m.get("session_ids") or []
+        to_uid = (m.get("to") or {}).get("uid")
+        con = _open_db_readonly()
+        try:
+            ph = ",".join("?" * len(ids))
+            still = [r[0] for r in con.execute("SELECT id FROM sessions WHERE id IN (%s) AND user_id = ?" % ph, list(ids) + [to_uid]).fetchall()]
+        finally:
+            con.close()
+        return emit({
+            "ok": True, "dry_run": True, "reverted": len(still), "count": len(ids),
+            "can_rollback": bool(still),
+            "report": "预演：可撤回 %d / %d 个对话（未执行）" % (len(still), len(ids)),
+            "manifest": manifest_path,
+        })
     res = _rollback_manifest(m, manifest_path)
     report = "已回滚 %d 个对话到原账号「%s」" % (res["reverted"], (m.get("from") or {}).get("name"))
     if res.get("merged_spaces_reverted"):
@@ -6666,12 +6915,33 @@ def cmd_relay_plan(args):
     })
 
 
+def _probe_target_before_switch(target_uid, target_name, allow_unverified=False, purpose=""):
+    """在迁移/关闭客户端之前在线预检目标快照 refreshToken（401/撤销直接拦截，数据 0 改动）。"""
+    snap = snapshot_path(target_uid)
+    if not os.path.isfile(snap):
+        raise ToolError("SNAPSHOT_MISSING", "目标账号「%s」的登录态快照缺失，请重新登录绑定；%s未执行" % (target_name, purpose))
+    with open(snap, "rb") as f:
+        raw = f.read()
+    probe = _probe_snapshot_refresh(raw, name=target_name, uid=target_uid, snap_path=snap, allow_unverified=allow_unverified)
+    status = probe.get("status")
+    if status in ("EXPIRED", "WRITE_FAILED"):
+        code = "SNAPSHOT_EXPIRED" if status == "EXPIRED" else "SNAPSHOT_WRITE_FAILED"
+        raise ToolError(code, _switch_error(code, probe.get("reason") or "", target_name) + "（%s已在迁移前安全拦截，未改动任何会话）" % purpose)
+    if status == "UNVERIFIED" and not allow_unverified:
+        raise ToolError("PRECHECK_UNVERIFIED", _switch_error("PRECHECK_UNVERIFIED", probe.get("reason") or "", target_name) + "（%s已在迁移前安全拦截，未改动任何会话）" % purpose)
+    return probe
+
+
 def cmd_relay_now(args):
     cfg = load_config()
     threshold = args.threshold if getattr(args, "threshold", None) is not None else float(cfg.get("relay_threshold") or 0)
     ctx = resolve_account(None)
     source_uid = ctx["uid"]
     source_name = decrypt_nickname(ctx) or "当前登录"
+    allow_unverified = bool(getattr(args, "allow_unverified", False))
+    mode = str(getattr(args, "mode", None) or "move").lower()
+    if mode not in ("move", "copy"):
+        raise ToolError("BAD_MODE", "接力模式仅支持 move 或 copy")
 
     target_name = args.to
     if target_name:
@@ -6702,7 +6972,11 @@ def cmd_relay_now(args):
     if target_uid == source_uid:
         raise ToolError("SAME_ACCOUNT", "目标账号与当前账号是同一个登录身份，无需接力")
 
-    selected = None
+    # C4 安全顺序：先做目标快照在线 refresh 预检，再动任何对话数据。
+    # 目标 refresh 被撤销（如 HTTP 401）时，在关闭客户端和迁移会话之前拦截。
+    _probe_target_before_switch(target_uid, target_name, allow_unverified=allow_unverified, purpose="积分接力")
+
+    explicit_selected = None
     raw_ids = getattr(args, "ids", None)
     if raw_ids:
         raw = [x.strip() for chunk in raw_ids for x in chunk.split(",") if x.strip()]
@@ -6710,53 +6984,120 @@ def cmd_relay_now(args):
         bad = [x for x in raw if x not in eligible]
         if bad:
             raise ToolError("INVALID_SESSION", "以下对话不在可接力范围（需属于来源账号且为本地未删除对话）：%s" % ", ".join(short(x, 40) for x in bad[:8]))
-        selected = list(dict.fromkeys(raw))
+        explicit_selected = list(dict.fromkeys(raw))
     elif args.all:
-        selected = _live_local_ids(source_uid)
+        explicit_selected = _live_local_ids(source_uid)
     else:
         sid = args.session_id or os.environ.get("CODEBUDDY_SESSION_ID")
         if sid:
             eligible = set(_live_local_ids(source_uid))
             if sid in eligible:
-                selected = [sid]
+                explicit_selected = [sid]
             elif args.session_id:
                 raise ToolError("INVALID_SESSION", "指定的会话不在当前账号的可迁移范围内：%s" % sid)
-    if selected is None:
+    explicit_selected = list(explicit_selected or [])
+
+    # C2/C3：合并开启 trigger_relay 的分组规则（默认尊重分组的 trigger_relay 开关；--no-follow-groups 可整体关闭）。
+    fg_flag = getattr(args, "follow_groups", None)
+    follow_groups = True if fg_flag is None else bool(fg_flag)
+    plan = None
+    if follow_groups:
+        plan = _lineage().plan_groups(trigger="relay", target_uid=target_uid, target_name=target_name, from_uid=source_uid)
+        sm = plan.get("summary") or {}
+        if int(sm.get("pause_blocked") or 0) > 0:
+            raise ToolError(
+                "GROUP_CONFLICT_PAUSE",
+                "开启接力跟随的分组中有 %d 项与目标账号已有副本冲突，且策略为「暂停询问」，已在迁移与切号前中止（数据未动）。"
+                "请到「分组与随迁」调整冲突策略或选择并存，或加 --no-follow-groups 不随组。" % sm["pause_blocked"])
+
+    ids_all = []
+    for sid in explicit_selected:
+        if sid not in ids_all:
+            ids_all.append(sid)
+    if plan:
+        for it in plan.get("items") or []:
+            src = it.get("src_sid")
+            if src and it.get("planned_action") in ("copy", "move") and src not in ids_all:
+                ids_all.append(src)
+
+    if not ids_all:
         raise ToolError(
             "NO_SESSION",
-            "无法识别要接力的当前对话：请在 WorkBuddy 对话中执行接力（自动读取当前会话），或加 --all 携带来源账号全部本地对话",
+            "没有可交接的会话：未指定 --ids/--all、未识别当前对话，且开启接力跟随的分组也没有需要新增交接的会话。未执行任何迁移。",
         )
-    if not selected:
-        raise ToolError("NO_SESSION", "当前账号没有可承载的本地对话；可改用 --all 或在对话中执行")
 
-    rows = _live_local_rows(source_uid)
-    preview = [{"id": r[0], "title": r[2] or r[1] or "(无标题)", "updated": fmt_ms(r[3])} for r in rows if r[0] in set(selected)]
-    opts = {
-        "spaces": True, "memory": True, "connectors": True,
-        "automations": bool(args.all), "cloud_mapping": True,
-    }
-    manifest, manifest_path = perform_migration(
-        source_uid, source_name, target_uid, target_name, selected, preview, opts)
-
-    delay = max(0.5, float(getattr(args, "delay", 2.5)))
     import uuid as _uuid
     op_id = "rl_" + _uuid.uuid4().hex[:12]
-    # 接力由两件事组成：① 对话/上下文已迁移 ② 账号已切换。两者分开记录与显示，
-    # 不让一个成功盖掉另一个失败。
+    item_modes, decisions, item_actions, item_group_names, item_extras = {}, {}, {}, {}, {}
+    explicit_set = set(explicit_selected)
+    for sid in explicit_selected:
+        item_modes[sid] = mode
+        item_actions[sid] = mode
+        decisions[sid] = "keep_both"
+    if plan:
+        for it in plan.get("items") or []:
+            src = it.get("src_sid")
+            if not src:
+                continue
+            item_group_names[src] = it.get("group_names") or []
+            if src in explicit_set:
+                continue  # 用户显式点名的会话优先按接力 mode 交接
+            pa = it.get("planned_action")
+            if pa in ("copy", "move"):
+                item_actions[src] = pa
+                item_modes[src] = it.get("item_mode") or pa
+                dec = it.get("decision") or "keep_both"
+                decisions[src] = dec
+            else:
+                item_actions[src] = "skip"
+            if isinstance(it.get("extras"), dict):
+                item_extras[src] = it["extras"]
+
+    opts = {
+        "spaces": True, "memory": True, "connectors": True,
+        # 自动化归属移交只在显式 --all 且 move 模式下允许；copy 绝不搬走源自动化
+        "automations": bool(args.all and mode == "move"),
+        "cloud_mapping": mode == "move",
+    }
+    spec = {
+        "kind": "relay",
+        "mode": mode,
+        "from_uid": source_uid,
+        "to_uid": target_uid,
+        "to_name": target_name,
+        "to": target_name,
+        "ids": ids_all,
+        "decisions": decisions,
+        "item_modes": item_modes,
+        "item_actions": item_actions,
+        "item_group_names": item_group_names,
+        "item_extras": item_extras,
+        "extras": opts,
+        "confirm_mapping_move": True,
+        "strict": False,
+        "switch_op_id": op_id,
+    }
+    res = _lineage().execute_transfer(spec)
+    manifest_path = res.get("manifest") or res.get("manifest_path")
+    manifest = res.get("manifest_data") or (read_json(manifest_path, None) if manifest_path else None) or {}
+
+    delay = max(0.5, float(getattr(args, "delay", 2.5)))
+    count_done = int(res.get("written") if res.get("written") is not None else (int(res.get("moved") or manifest.get("moved") or 0) + int(res.get("copied") or 0)))
     migration = {
         "done": True,
         "ok": True,
-        "count": len(selected),
+        "count": count_done,
         "manifest": manifest_path,
-        "report": _migration_report(manifest),
-        "warnings": list(manifest.get("warnings") or []),
+        "report": res.get("report") or _migration_report(manifest),
+        "warnings": list(res.get("warnings") or manifest.get("warnings") or []),
     }
+    # group_transfer_done=True + _spawn_switch_worker(follow_groups=False) 双重保证 switch hook 不会二次执行。
     switch_state_begin(op_id, target_name, target_uid, True,
-                       extra={"kind": "relay", "migration": migration})
+                       extra={"kind": "relay", "migration": migration, "group_transfer_done": True, "relay_mode": mode})
     try:
-        _spawn_switch_worker(target_name, delay, launch=True, op_id=op_id)
+        _spawn_switch_worker(target_name, delay, launch=True, op_id=op_id, follow_groups=False, allow_unverified=allow_unverified)
     except Exception as e:  # noqa: BLE001
-        msg = "数据已迁移（备份 %s），但启动切换进程失败：%s。请用 accounts switch %s 重试" % (
+        msg = "数据已处理（备份 %s），但启动切换进程失败：%s。请在任务与回滚里点「仅重试切换账号」或用 accounts switch %s 重试" % (
             manifest_path, short(e), target_name)
         switch_state_set(op_id, "failed", ok=False, code="SWITCH_SPAWN_FAILED", message=msg)
         return emit({
@@ -6767,33 +7108,39 @@ def cmd_relay_now(args):
             "migration": migration,
             "switch": {"stage": "failed", "ok": False, "code": "SWITCH_SPAWN_FAILED", "message": msg},
         }, 1)
+
+    try:
+        _lineage().attach_switch(batch_op_id=manifest.get("op_id"), manifest_path=manifest_path,
+                                 switch_op_id=op_id, to_name=target_name)
+    except Exception:  # noqa: BLE001
+        pass
+    preview = [{"id": s, "title": s[:8]} for s in ids_all[:10]]
     info = {
         "at": now_iso(), "from": {"uid": source_uid, "name": source_name},
         "to": {"uid": target_uid, "name": target_name, "nickname": target_nick},
-        "session_ids": selected, "sessions": preview, "manifest": manifest_path,
+        "session_ids": ids_all, "mode": mode, "manifest": manifest_path,
     }
     try:
         write_json_atomic(os.path.join(data_dir(), "relay-last.json"), info)
     except OSError:
         pass
-    title = preview[0]["title"] if len(preview) == 1 else ("%d 个对话" % len(preview))
-    report = "对话已迁移到「%s」：%s。WorkBuddy 将在约 %.1f 秒后自动切换到「%s」，重启后打开%s即可继续任务。备份：%s" % (
-        target_name, _migration_report(manifest), delay, target_name,
-        ("对话「%s」" % title) if len(preview) == 1 else ("这 %d 个对话" % len(preview)), manifest_path,
+    report = "对话已%s到「%s」：%s。WorkBuddy 将在约 %.1f 秒后自动切换到「%s」，重启后即可继续任务。备份：%s" % (
+        "复制" if mode == "copy" else "迁移", target_name, migration["report"], delay, target_name, manifest_path,
     )
-    if manifest.get("warnings"):
-        report += "；注意：" + "；".join(manifest["warnings"])
+    if migration.get("warnings"):
+        report += "；注意：" + "；".join(migration["warnings"])
     return emit({
         "ok": True,
         "result": "RELAY_SCHEDULED",
+        "mode": mode,
         "report": report,
         "op_id": op_id,
         "migration": migration,
         "target": {"name": target_name, "uid": target_uid, "nickname": target_nick, "total": ttotal},
-        "carried_sessions": len(selected),
+        "carried_sessions": count_done,
         "sessions": preview,
         "manifest": manifest_path,
-        "db_backup": manifest["db_backup"],
+        "db_backup": res.get("db_backup") or manifest.get("db_backup"),
     })
 
 
@@ -6851,7 +7198,7 @@ def cmd_relay_auto(args):
 
 
 def _auto_relay_step(threshold):
-    """守护进程自动接力：当前账号余额 ≤ 阈值时交接全部本地对话并切换。返回日志文本或 None。"""
+    """守护进程自动接力：当前账号余额 ≤ 阈值时交接本地对话并切换。切换前先在线验证目标令牌，避免迁到死号。"""
     ctx = resolve_account(None)
     cur_uid = ctx["uid"]
     credits = fetch_credits_snapshot(ctx)
@@ -6867,29 +7214,38 @@ def _auto_relay_step(threshold):
     if not target:
         return "自动接力待命：当前余额 %.2f ≤ 阈值 %g，但没有可接力的绑定账号（需余额 > 阈值）" % (total, threshold)
     target_name = target["name"]
+    target_uid = target["uid"]
+    # 自动接力无人值守，更必须在迁移前在线预检目标快照；401/未验证一律不动数据、不切号。
+    try:
+        _probe_target_before_switch(target_uid, target_name, allow_unverified=False, purpose="自动接力")
+    except ToolError as e:
+        return "自动接力已安全拦截（未迁移任何对话、未切换账号）：目标「%s」登录态预检未通过（%s：%s）" % (
+            target_name, e.code, e.message)
+
     rows = _live_local_rows(cur_uid)
     ids = [r[0] for r in rows]
-    preview = [{"id": r[0], "title": r[2] or r[1] or "(无标题)", "updated": fmt_ms(r[3])} for r in rows]
-    opts = {"spaces": True, "memory": True, "connectors": True, "automations": True, "cloud_mapping": True}
+    import uuid as _uuid
+    op_id = "rl_" + _uuid.uuid4().hex[:12]
     manifest_path = None
     if ids:
+        opts = {"mode": "move", "spaces": True, "memory": True, "connectors": True, "automations": True,
+                "cloud_mapping": True, "kind": "auto_relay", "switch_op_id": op_id, "confirm_mapping_move": True}
         manifest, manifest_path = perform_migration(
-            cur_uid, decrypt_nickname(ctx) or ctx.get("name"), target["uid"], target_name, ids, preview, opts)
+            cur_uid, decrypt_nickname(ctx) or ctx.get("name"), target_uid, target_name, ids,
+            [{"id": r[0], "title": r[2] or r[1] or "(无标题)", "updated": fmt_ms(r[3])} for r in rows], opts)
         summary = _migration_report(manifest)
     else:
         manifest = {}
         summary = "无本地对话需迁移"
-    import uuid as _uuid
-    op_id = "rl_" + _uuid.uuid4().hex[:12]
     migration = {
         "done": True, "ok": True, "count": len(ids),
         "manifest": manifest_path, "report": summary,
         "warnings": list(manifest.get("warnings") or []),
     }
-    switch_state_begin(op_id, target_name, target["uid"], True,
-                       extra={"kind": "relay", "migration": migration, "auto": True})
+    switch_state_begin(op_id, target_name, target_uid, True,
+                       extra={"kind": "relay", "migration": migration, "auto": True, "group_transfer_done": True})
     try:
-        _spawn_switch_worker(target_name, 2.0, launch=True, op_id=op_id)
+        _spawn_switch_worker(target_name, 2.0, launch=True, op_id=op_id, follow_groups=False)
     except Exception as e:  # noqa: BLE001
         switch_state_set(op_id, "failed", ok=False, code="SWITCH_SPAWN_FAILED",
                          message="启动切换进程失败：%s" % short(e))
@@ -8094,11 +8450,11 @@ def ui_action(payload):
         try:
             ctx = resolve_account(name)
         except ToolError as e:
-            return {"ok": False, "error": e.to_dict()}
+            return e.to_dict()
         try:
             out = travel_depart(ctx) if action == "travel_depart" else travel_claim(ctx)
         except ToolError as e:
-            return {"ok": False, "error": e.to_dict()}
+            return e.to_dict()
         except Exception as e:  # noqa: BLE001
             _ui_log("travel action error: %s: %s" % (type(e).__name__, e))
             return {"ok": False, "error": {"code": "TRAVEL_ERROR", "message": "旅行操作失败：%s" % short(e)}}
@@ -8114,9 +8470,12 @@ def ui_action(payload):
             argv.append("--no-launch")
         if payload.get("allow_unverified") is True:
             argv.append("--allow-unverified")
+        if payload.get("follow_groups") is True:
+            argv.append("--follow-groups")
+        elif payload.get("follow_groups") is False:
+            argv.append("--no-follow-groups")
         return _run_cli_json(argv)
     if action == "switch_cancel":
-        # 取消只代表停止等待，不代表已经回滚
         op_id = str(payload.get("op_id") or "").strip() or None
         try:
             st = switch_state_cancel(op_id)
@@ -8163,10 +8522,96 @@ def ui_action(payload):
     if action == "remove_account":
         name = str(payload.get("name") or "").strip()
         return _run_cli_json(["accounts", "remove", name])
+
+    # ---- 迁移工作台 / 血缘 / 分组 / 批次（v1.4.0 推荐目标包） ----
+    if action == "sessions_precheck":
+        return _safe_lineage_call(_lineage().precheck, _workbench_spec_from_payload(payload))
+    if action == "sessions_execute":
+        _sp = _workbench_spec_from_payload(payload)
+        res = _safe_lineage_call(_lineage().execute_transfer, _sp)
+        _invalidate_state_cache()
+        return res
+    if action == "lineage_scan":
+        uid = str(payload.get("uid") or "").strip() or None
+        return _safe_lineage_call(_lineage().scan_fingerprints, uid)
+    if action == "lineage_diff":
+        a = str(payload.get("a") or "").strip()
+        b = str(payload.get("b") or "").strip()
+        if not a or not b:
+            return {"ok": False, "error": {"code": "BAD_REQUEST", "message": "对比需要 a 与 b 两个会话 ID"}}
+        return _safe_lineage_call(_lineage().diff, a, b)
+    if action == "lineage_fast_forward":
+        fs = str(payload.get("from_sid") or "").strip()
+        ts = str(payload.get("to_sid") or "").strip()
+        res = _safe_lineage_call(_lineage().fast_forward, fs, ts)
+        _invalidate_state_cache()
+        return res
+    if action == "lineage_link":
+        sids = [str(x) for x in (payload.get("sids") or []) if str(x).strip()]
+        res = _safe_lineage_call(_lineage().link_inferred_family, sids)
+        _invalidate_state_cache()
+        return res
+    if action == "groups_save":
+        res = _safe_lineage_call(_lineage().groups_save, payload.get("group") or {})
+        _invalidate_state_cache()
+        return res
+    if action == "groups_delete":
+        res = _safe_lineage_call(_lineage().groups_delete, str(payload.get("group_id") or "").strip())
+        _invalidate_state_cache()
+        return res
+    if action == "groups_preview":
+        try:
+            tuid, tname = _resolve_group_target(payload, allow_name_only=True)
+        except ToolError as e:
+            return e.to_dict()
+        return _safe_lineage_call(_lineage().plan_groups, trigger=str(payload.get("trigger") or "manual"),
+                                  target_uid=tuid, target_name=tname,
+                                  from_uid=str(payload.get("from_uid") or "").strip() or None,
+                                  group_ids=payload.get("group_ids"),
+                                  item_overrides=payload.get("item_overrides") if isinstance(payload.get("item_overrides"), dict) else None)
+    if action == "groups_run":
+        try:
+            tuid, tname = _resolve_group_target(payload)
+        except ToolError as e:
+            return e.to_dict()
+        res = _safe_lineage_call(_lineage().run_groups, trigger=str(payload.get("trigger") or "manual"),
+                                 target_uid=tuid, target_name=tname,
+                                 from_uid=str(payload.get("from_uid") or "").strip() or None,
+                                 group_ids=payload.get("group_ids"),
+                                 item_overrides=payload.get("item_overrides") if isinstance(payload.get("item_overrides"), dict) else None,
+                                 idempotency_key=str(payload.get("idempotency_key") or ""))
+        _invalidate_state_cache()
+        return res
+    if action == "groups_switch_preview":
+        tname = str(payload.get("target_name") or payload.get("target") or "").strip()
+        entry = find_entry(load_registry(), tname) if tname else None
+        if not entry:
+            return {"ok": False, "error": {"code": "ACCOUNT_NOT_FOUND", "message": "未找到目标绑定账号「%s」" % tname}}
+        from_uid = str(payload.get("from_uid") or "").strip() or current_uid()
+        return _safe_lineage_call(_lineage().plan_groups, trigger="manual", target_uid=entry["uid"],
+                                  target_name=entry["name"], from_uid=from_uid)
+    if action == "batch_rollback":
+        ref = {}
+        if payload.get("op_id"):
+            ref["op_id"] = str(payload["op_id"])
+        elif payload.get("manifest"):
+            ref["manifest"] = str(payload["manifest"])
+        else:
+            return {"ok": False, "error": {"code": "BAD_REQUEST", "message": "请指定要回滚的批次 op_id 或清单路径"}}
+        res = _safe_lineage_call(_lineage().rollback, ref, dry_run=bool(payload.get("dry_run")))
+        _invalidate_state_cache()
+        return res
+    if action == "batch_retry_switch":
+        return _ui_batch_retry_switch(payload)
+
     if action == "migrate" or action == "migrate_preview":
         to = str(payload.get("to") or "").strip()
         if not to:
             return {"ok": False, "error": {"code": "NO_TARGET", "message": "请选择目标账号"}}
+        ids = [str(x) for x in (payload.get("ids") or []) if str(x).strip()]
+        # 修复：空 ids 绝不隐式补 --all；只有显式 all=True 才迁移全部
+        if not ids and payload.get("all") is not True:
+            return {"ok": False, "error": {"code": "NO_SELECTION", "message": "未选择任何对话，未执行任何迁移（全量迁移需显式指定 all=True）"}}
         argv = ["sessions", "migrate", "--to", to]
         from_uid = str(payload.get("from_uid") or "").strip()
         from_name = str(payload.get("from") or "").strip()
@@ -8174,18 +8619,30 @@ def ui_action(payload):
             argv += ["--from-uid", from_uid]
         elif from_name:
             argv += ["--from", from_name]
-        ids = [str(x) for x in (payload.get("ids") or []) if str(x).strip()]
-        if payload.get("all") or not ids:
+        if payload.get("all") is True and not ids:
             argv.append("--all")
         else:
             argv += ["--ids"] + ids
+        mode = str(payload.get("mode") or "move").lower()
+        if mode == "copy":
+            argv += ["--mode", "copy"]
         if payload.get("full"):
             argv.append("--full")
         if action == "migrate_preview":
             argv.append("--dry-run")
         return _run_cli_json(argv)
     if action == "rollback":
-        return _run_cli_json(["sessions", "rollback"])
+        if payload.get("op_id"):
+            res = _safe_lineage_call(_lineage().rollback, {"op_id": str(payload["op_id"])},
+                                     dry_run=bool(payload.get("dry_run")))
+            _invalidate_state_cache()
+            return res
+        argv = ["sessions", "rollback"]
+        if payload.get("manifest"):
+            argv += ["--manifest", str(payload["manifest"])]
+        if payload.get("dry_run"):
+            argv.append("--dry-run")
+        return _run_cli_json(argv)
     if action == "relay":
         argv = ["relay", "now"]
         to = str(payload.get("to") or "").strip()
@@ -8195,10 +8652,22 @@ def ui_action(payload):
         if isinstance(th, (int, float)) and not isinstance(th, bool) and th >= 0:
             argv += ["--threshold", str(th)]
         ids = [str(x) for x in (payload.get("ids") or []) if str(x).strip()]
-        if payload.get("all") or not ids:
+        want_all = payload.get("all") is True
+        fg_raw = payload.get("follow_groups")
+        fg = True if fg_raw is None else bool(fg_raw)
+        # 修复：不再把「未勾选」当作「全部接力」
+        if not ids and not want_all and not fg:
+            return {"ok": False, "error": {"code": "NO_SELECTION", "message": "请勾选要交接的对话、开启带接力跟随的分组，或显式选择「全部本地对话」；未执行任何迁移"}}
+        if want_all and not ids:
             argv.append("--all")
-        else:
+        elif ids:
             argv += ["--ids"] + ids
+        argv.append("--follow-groups" if fg else "--no-follow-groups")
+        mode = str(payload.get("mode") or "move").lower()
+        if mode in ("move", "copy"):
+            argv += ["--mode", mode]
+        if payload.get("allow_unverified") is True:
+            argv.append("--allow-unverified")
         return _run_cli_json(argv)
     if action == "relay_auto":
         enable = bool(payload.get("enable"))
@@ -8407,7 +8876,14 @@ def _ui_handler_class():
                     limit = int((qs.get("limit") or ["200"])[0])
                 except (ValueError, TypeError):
                     limit = 200
+                limit = max(1, min(limit, 1000))
+                want_lineage = str((qs.get("lineage") or qs.get("include_cloud") or ["0"])[0]).lower() in ("1", "true", "yes", "on")
                 try:
+                    if want_lineage:
+                        data = _lineage().candidates(uid)
+                        if isinstance(data, dict) and isinstance(data.get("sessions"), list) and len(data["sessions"]) > limit:
+                            data["sessions"] = data["sessions"][:limit]
+                        return self._json(200, data)
                     items = _list_sessions(uid, max(1, min(limit, 500)), with_brief=True)
                     return self._json(200, {"ok": True, "uid": uid, "sessions": items})
                 except ToolError as e:
@@ -8415,6 +8891,25 @@ def _ui_handler_class():
                 except Exception as e:  # noqa: BLE001
                     _ui_log("sessions error: %s: %s" % (type(e).__name__, e))
                     return self._json(200, {"ok": False, "error": {"code": "SESSIONS_ERROR", "message": "读取会话失败：%s" % short(e)}})
+            if path in ("/api/lineage/overview", "/api/lineage/passport", "/api/groups", "/api/batches"):
+                if not self._token_ok():
+                    return self._json(401, {"ok": False, "error": {"code": "UNAUTHORIZED", "message": "缺少或无效的访问令牌"}})
+                qs = parse_qs(parsed.query)
+                lg = _lineage()
+                if path == "/api/lineage/overview":
+                    uid = str((qs.get("uid") or [""])[0]).strip() or None
+                    out = _safe_lineage_call(lg.overview, uid)
+                elif path == "/api/lineage/passport":
+                    key = str((qs.get("key") or qs.get("sid") or [""])[0]).strip()
+                    if not key:
+                        out = {"ok": False, "error": {"code": "BAD_REQUEST", "message": "缺少 key 参数（会话 ID 或 logical_id）"}}
+                    else:
+                        out = _safe_lineage_call(lg.passport, key)
+                elif path == "/api/groups":
+                    out = _safe_lineage_call(lg.groups_list)
+                else:
+                    out = _safe_lineage_call(lg.list_batches)
+                return self._json(200, out)
             if path == "/api/insights":
                 if not self._token_ok():
                     return self._json(401, {"ok": False, "error": {"code": "UNAUTHORIZED", "message": "缺少或无效的访问令牌"}})
@@ -8910,6 +9405,184 @@ def cmd_doctor(args):
 # ---------------------------------------------------------------------------
 # 入口
 # ---------------------------------------------------------------------------
+def _safe_lineage_call(fn, *args, **kwargs):
+    try:
+        out = fn(*args, **kwargs)
+        if isinstance(out, dict):
+            out.setdefault("ok", True)
+        return out
+    except ToolError as e:
+        return e.to_dict()
+    except Exception as e:  # noqa: BLE001
+        _ui_log("lineage call error: %s: %s" % (type(e).__name__, e))
+        return {"ok": False, "error": {"code": "LINEAGE_ERROR", "message": "%s: %s" % (type(e).__name__, short(e, 240))}}
+
+
+def _workbench_spec_from_payload(payload):
+    ids = [str(x).strip() for x in (payload.get("ids") or []) if str(x).strip()]
+    extras_in = payload.get("extras")
+    extras = {k: bool(v) for k, v in extras_in.items() if isinstance(v, bool)} if isinstance(extras_in, dict) else None
+    decisions = payload.get("decisions") if isinstance(payload.get("decisions"), dict) else {}
+    spec = {
+        "ids": list(dict.fromkeys(ids)),
+        "all": payload.get("all") is True,
+        "mode": str(payload.get("mode") or "copy").lower(),
+        "decisions": {str(k): str(v) for k, v in decisions.items()},
+        "confirm_mapping_move": bool(payload.get("confirm_mapping_move")),
+        "group_ids": [str(g) for g in (payload.get("group_ids") or []) if str(g).strip()] or None,
+        "trigger": str(payload.get("trigger") or "workbench"),
+        "strict": payload.get("strict", True) is not False,
+    }
+    if extras is not None:
+        spec["extras"] = extras
+    if isinstance(payload.get("automation_ids"), list):
+        spec["automation_ids"] = [str(x) for x in payload["automation_ids"] if str(x).strip()]
+    to = str(payload.get("to") or "").strip()
+    to_uid = str(payload.get("to_uid") or "").strip()
+    if to:
+        spec["to"] = to
+    if to_uid:
+        spec["to_uid"] = to_uid
+    if payload.get("to_name"):
+        spec["to_name"] = str(payload.get("to_name"))
+    from_uid = str(payload.get("from_uid") or "").strip()
+    if from_uid:
+        spec["from_uid"] = from_uid
+    if payload.get("idempotency_key"):
+        spec["idempotency_key"] = str(payload.get("idempotency_key"))
+    return spec
+
+
+def _resolve_group_target(payload, allow_name_only=False):
+    tuid = str(payload.get("target_uid") or "").strip()
+    tname = str(payload.get("target_name") or "").strip()
+    reg = load_registry()
+    if tname and not tuid:
+        entry = find_entry(reg, tname)
+        if not entry:
+            raise ToolError("ACCOUNT_NOT_FOUND", "未找到绑定账号「%s」" % tname)
+        return str(entry["uid"]), entry["name"]
+    if tuid:
+        for e in reg.get("accounts", []):
+            if str(e.get("uid")) == tuid:
+                return tuid, e.get("name") or tname or tuid
+        if allow_name_only:
+            return tuid, tname or tuid
+    raise ToolError("NO_TARGET", "请先选择目标账号（已绑定账号）")
+
+
+def _ui_batch_retry_switch(payload):
+    import uuid as _uuid
+    bid = str(payload.get("op_id") or "").strip()
+    if not bid:
+        return {"ok": False, "error": {"code": "NO_BATCH", "message": "缺少批次号 op_id"}}
+    bl = _lineage().list_batches()
+    batch = None
+    for b in bl.get("batches") or []:
+        if str(b.get("op_id")) == bid:
+            batch = b
+            break
+    if not batch:
+        return {"ok": False, "error": {"code": "BATCH_NOT_FOUND", "message": "未找到该迁移/复制批次"}}
+    to_uid = str(batch.get("to_uid") or "").strip()
+    to_name = str(batch.get("to_name") or "").strip()
+    reg = load_registry()
+    entry = find_entry(reg, to_name) if to_name else None
+    if not entry and to_uid:
+        for e in reg.get("accounts", []):
+            if str(e.get("uid")) == to_uid:
+                entry = e
+                break
+    if not entry:
+        return {"ok": False, "error": {"code": "ACCOUNT_NOT_BOUND", "message": "该批次的目标账号未绑定登录态，无法自动切换"}}
+    target_uid = str(entry["uid"])
+    allow_unverified = bool(payload.get("allow_unverified"))
+    try:
+        _probe_target_before_switch(target_uid, entry["name"], allow_unverified=allow_unverified, purpose="重试切换")
+    except ToolError as e:
+        return e.to_dict()
+    new_op_id = "sw_" + _uuid.uuid4().hex[:12]
+    switch_state_begin(new_op_id, entry["name"], target_uid, True, extra={
+        "kind": "retry_switch",
+        "migration": {"done": True, "ok": True, "count": int(batch.get("executed") or batch.get("count") or 0),
+                      "report": "沿用此前已迁移/复制的会话，不重复迁移"},
+        "group_transfer_done": True,
+    })
+    try:
+        _spawn_switch_worker(entry["name"], 2.0, launch=True, op_id=new_op_id, follow_groups=False, allow_unverified=allow_unverified)
+    except Exception as e:  # noqa: BLE001
+        msg = "启动切换进程失败：%s" % short(e)
+        switch_state_set(new_op_id, "failed", ok=False, code="SWITCH_SPAWN_FAILED", message=msg)
+        return {"ok": False, "result": "SWITCH_SPAWN_FAILED", "error": {"code": "SWITCH_SPAWN_FAILED", "message": msg}}
+    try:
+        _lineage().attach_switch(batch_op_id=batch.get("op_id"), manifest_path=batch.get("manifest_path"),
+                                 switch_op_id=new_op_id, to_name=entry["name"])
+    except Exception:  # noqa: BLE001
+        pass
+    _invalidate_state_cache()
+    return {
+        "ok": True,
+        "result": "SWITCH_SCHEDULED",
+        "op_id": new_op_id,
+        "account": {"name": entry["name"], "uid": target_uid, "nickname": entry.get("nickname")},
+        "report": "已安排仅重试切换账号到「%s」（不会重复迁移对话）" % entry["name"],
+    }
+
+
+def cmd_groups(args):
+    act = getattr(args, "groups_action", None)
+    lg = _lineage()
+    if act in (None, "list"):
+        return emit(lg.groups_list())
+    if act == "save":
+        try:
+            g = json.loads(args.json)
+        except ValueError as e:
+            raise ToolError("BAD_JSON", "--json 不是有效的 JSON：%s" % e)
+        return emit(lg.groups_save(g))
+    if act == "delete":
+        return emit(lg.groups_delete(args.group_id))
+    if act in ("preview", "run"):
+        reg = load_registry()
+        t_entry = find_entry(reg, args.target) if args.target else None
+        if not t_entry:
+            raise ToolError("ACCOUNT_NOT_FOUND", "请用 --target 指定已绑定的目标账号名")
+        overrides = {}
+        if getattr(args, "overrides", None):
+            try:
+                overrides = json.loads(args.overrides)
+            except ValueError:
+                overrides = {}
+        if act == "preview":
+            res = lg.plan_groups(trigger=args.trigger, target_uid=t_entry["uid"], target_name=t_entry["name"],
+                                 from_uid=getattr(args, "from_uid", None) or None,
+                                 group_ids=getattr(args, "group_ids", None), item_overrides=overrides)
+        else:
+            res = lg.run_groups(trigger=args.trigger, target_uid=t_entry["uid"], target_name=t_entry["name"],
+                                from_uid=getattr(args, "from_uid", None) or None,
+                                group_ids=getattr(args, "group_ids", None), item_overrides=overrides)
+        return emit(res, 0 if res.get("ok", True) else 1)
+    raise ToolError("BAD_ACTION", "未知的 groups 子命令")
+
+
+def cmd_lineage(args):
+    act = getattr(args, "lineage_action", None)
+    lg = _lineage()
+    if act in (None, "overview"):
+        return emit(lg.overview(getattr(args, "uid", None) or None))
+    if act == "passport":
+        return emit(lg.passport(args.key))
+    if act == "scan":
+        return emit(lg.scan_fingerprints(getattr(args, "uid", None) or None))
+    if act == "diff":
+        return emit(lg.diff(args.a, args.b))
+    if act == "fast-forward":
+        return emit(lg.fast_forward(args.from_sid, args.to_sid))
+    if act == "batches":
+        return emit(lg.list_batches())
+    raise ToolError("BAD_ACTION", "未知的 lineage 子命令")
+
+
 def build_parser():
     parser = argparse.ArgumentParser(prog="wb_toolbox", description="WorkBuddy 工具箱")
     sub = parser.add_subparsers(dest="command")
@@ -8966,6 +9639,8 @@ def build_parser():
     s.add_argument("--no-launch", action="store_true", help="只写入目标登录态，不关闭/启动 WorkBuddy（适用客户端未运行）")
     s.add_argument("--allow-unverified", action="store_true",
                    help="预检结果不明（网络不可达/无法解密）时仍按原快照继续；默认暂停切换")
+    s.add_argument("--follow-groups", dest="follow_groups", action="store_true", default=None, help="切号时自动随迁开启「手动切号跟随」的会话分组")
+    s.add_argument("--no-follow-groups", dest="follow_groups", action="store_false", help="本次切号不随迁任何分组会话")
     pr = asub.add_parser("probe", help="只重新检查某个绑定账号的登录态（单账号重试，不切换）")
     pr.add_argument("name")
     lg = asub.add_parser("login", help="OAuth 重新登录绑定账号（浏览器授权，可恢复的登录请求）")
@@ -9000,9 +9675,12 @@ def build_parser():
     mg.add_argument("--with-automations", action="store_true", help="自动化任务归属一并迁移")
     mg.add_argument("--reset-cloud-mapping", action="store_true", help="重置所选对话的云端同步映射（换账号后可跨设备同步）")
     mg.add_argument("--full", action="store_true", help="完整迁移：空间 + 记忆 + 连接器 + 自动化归属 + 云端映射")
+    mg.add_argument("--mode", choices=["move", "copy"], default="move", help="move=移动归属（源不再显示，默认）；copy=复制副本（源保留，生成新会话ID）")
     mg.add_argument("--dry-run", action="store_true", help="仅预览，不写入")
     rb = ssub.add_parser("rollback", help="回滚最近一次（或指定）迁移")
     rb.add_argument("--manifest", help="迁移记录路径；缺省取最近一次未回滚的")
+    rb.add_argument("--op-id", dest="op_id", help="按 lineage.db 批次号回滚指定批次")
+    rb.add_argument("--dry-run", action="store_true", help="只预演回滚计划，不写入")
 
     p = sub.add_parser("pool", help="积分池：查看各账号余额/到期并按临期优先排序")
     p.add_argument("--threshold", type=float, help="接力阈值（默认取配置）")
@@ -9018,10 +9696,44 @@ def build_parser():
     rn.add_argument("--ids", nargs="+", help="要携带的对话 id（可多个）；与 --all、--session-id 三选一")
     rn.add_argument("--all", action="store_true", help="携带来源账号全部本地对话（默认只带当前对话）")
     rn.add_argument("--delay", type=float, default=2.5, help="切换延迟秒数，默认 2.5")
+    rn.add_argument("--mode", choices=["move", "copy"], default="move", help="move=交接归属（默认）；copy=保留源并复制副本")
+    rn.add_argument("--follow-groups", dest="follow_groups", action="store_true", default=None, help="合并开启「积分接力跟随」的分组会话")
+    rn.add_argument("--no-follow-groups", dest="follow_groups", action="store_false", help="不合并分组，仅交接显式指定的会话")
+    rn.add_argument("--allow-unverified", action="store_true", help="目标令牌预检结果不明（网络不可达）时仍继续")
     ra = rsub.add_parser("auto", help="自动接力：守护进程定时检查余额并自动交接")
     ra.add_argument("state", choices=["on", "off", "status"])
     ra.add_argument("--threshold", type=float, help="余额阈值（分），默认 30")
     ra.add_argument("--every", type=float, help="检查间隔（分钟），默认 5")
+
+    gp = sub.add_parser("groups", help="会话分组与随切随迁规则（存独立 lineage.db）")
+    gsub = gp.add_subparsers(dest="groups_action")
+    gsub.add_parser("list", help="列出全部分组与解析后的成员")
+    gs = gsub.add_parser("save", help="新建或更新分组（--json 传分组对象 JSON）")
+    gs.add_argument("--json", required=True)
+    gd = gsub.add_parser("delete", help="删除分组规则（不影响会话本身）")
+    gd.add_argument("group_id")
+    for _nm in ("preview", "run"):
+        _p = gsub.add_parser(_nm, help="预演分组随迁（0 写入）" if _nm == "preview" else "立即把分组按规则同步到目标（不切登录态）")
+        _p.add_argument("--trigger", choices=["manual", "relay"], default="manual")
+        _p.add_argument("--target", required=True, help="目标绑定账号名")
+        _p.add_argument("--from-uid", dest="from_uid", default="")
+        _p.add_argument("--group-ids", nargs="+", default=None)
+        _p.add_argument("--overrides", default="", help="JSON 对象 {源sid: keep_both|skip}")
+    lp = sub.add_parser("lineage", help="会话血缘账本、护照、指纹与批次查询")
+    lsub = lp.add_subparsers(dest="lineage_action")
+    lo = lsub.add_parser("overview", help="三口径统计与家族账本概览")
+    lo.add_argument("--uid", default="")
+    lp2 = lsub.add_parser("passport", help="查看某会话/家族的完整护照")
+    lp2.add_argument("key", help="会话 ID、L-编号 或 logical_id")
+    ls2 = lsub.add_parser("scan", help="同步计算本地会话规范化内容指纹")
+    ls2.add_argument("--uid", default="")
+    ld = lsub.add_parser("diff", help="对比两个会话副本的五态差异")
+    ld.add_argument("--a", required=True)
+    ld.add_argument("--b", required=True)
+    lff = lsub.add_parser("fast-forward", help="用线性领先的副本无损快进落后副本（先备份）")
+    lff.add_argument("--from-sid", dest="from_sid", required=True)
+    lff.add_argument("--to-sid", dest="to_sid", required=True)
+    lsub.add_parser("batches", help="列出迁移/复制/回滚批次")
 
     p = sub.add_parser("serve", help="启动交互式工具箱界面（本地服务，仅 127.0.0.1）")
     p.add_argument("--port", type=int, default=UI_DEFAULT_PORT)
@@ -9050,6 +9762,8 @@ def build_parser():
     w.add_argument("--launch", action="store_true")
     w.add_argument("--op", default="")
     w.add_argument("--allow-unverified", action="store_true")
+    w.add_argument("--follow-groups", action="store_true")
+    w.add_argument("--follow-group-ids", default="")
     _dw = sub.add_parser("_decrypt-worker", help=argparse.SUPPRESS)
     _dw.add_argument("out", nargs="?")
     return parser
@@ -9090,7 +9804,9 @@ def main(argv=None):
     if args.command == "_switch-worker":
         launch = not getattr(args, "no_launch", False) if not getattr(args, "launch", False) else True
         return _switch_worker(args.name, args.delay, launch=launch, op_id=getattr(args, "op", "") or None,
-                              allow_unverified=bool(getattr(args, "allow_unverified", False)))
+                              allow_unverified=bool(getattr(args, "allow_unverified", False)),
+                              follow_groups=bool(getattr(args, "follow_groups", False)),
+                              follow_group_ids=([x for x in (getattr(args, "follow_group_ids", "") or "").split(",") if x] or None))
     try:
         if args.command == "doctor":
             return cmd_doctor(args)
@@ -9130,6 +9846,10 @@ def main(argv=None):
                 return cmd_sessions_rollback(args)
             parser.parse_args(["sessions", "-h"])
             return 2
+        if args.command == "groups":
+            return cmd_groups(args)
+        if args.command == "lineage":
+            return cmd_lineage(args)
         if args.command == "pool":
             return cmd_pool(args)
         if args.command == "relay":

@@ -231,11 +231,38 @@
             <p class="hint">绑定两个及以上账号后，可切换、迁移与接力。</p>
           </article>
           <div class="stack">
-            <article class="card">
+            <article class="card" id="relayCard">
               <div class="card-head"><h2>立即接力</h2></div>
-              <p class="muted mb">把所选对话连同空间、记忆、连接器迁移到目标账号，随后自动切换并重启 WorkBuddy。</p>
+              <p class="muted mb">按显式范围交接对话到目标账号，随后在线验证目标登录态并切换重启 WorkBuddy。</p>
+              <div class="mg-relay-fields">
+                <label class="mini-field"><span>交接范围</span>
+                  <select id="relayScope" class="mg-sel">
+                    <option value="picked" selected>按下方勾选的会话 + 开启接力跟随的分组</option>
+                    <option value="all">全部本地对话（完整交接）</option>
+                  </select>
+                </label>
+                <label class="mini-field"><span>交接模式</span>
+                  <select id="relayMode" class="mg-sel">
+                    <option value="move" selected>移动交接（源不再显示）</option>
+                    <option value="copy">复制副本（源保留）</option>
+                  </select>
+                </label>
+              </div>
+              <div class="mg-relay-box" id="relayPickBox">
+                <div class="mg-relay-box-head">
+                  <b id="relayPickCount">正在读取当前账号对话…</b>
+                  <span class="mg-spacer"></span>
+                  <button type="button" class="btn small ghost" data-act="relay_pick_recent">勾选最近 1 条</button>
+                  <button type="button" class="btn small ghost" data-act="relay_pick_clear">清空</button>
+                </div>
+                <div class="mg-relay-list" id="relayPickList"></div>
+                <p class="hint mg-relay-scope-hint" id="relayScopeHint"></p>
+              </div>
+              <div class="mg-relay-grp-link">
+                <button type="button" class="link-btn" data-act="relay_go_groups">开启积分接力跟随的分组：<span id="relayFollowGrpN">…</span> 个（到分组与随迁设置）</button>
+              </div>
               <div class="field-row">
-                <select class="select" id="relayTo"></select>
+                <select class="select" id="relayTo" aria-label="接力目标账号"></select>
                 <button class="btn primary" data-act="relay">立即接力</button>
               </div>
             </article>
@@ -402,62 +429,216 @@
 
       <!-- 对话迁移 -->
       <section class="view" id="view-migration" hidden>
-        <article class="card route-card">
-          <div class="card-head">
-            <h2>迁移路线</h2>
-            <span class="chip plain" id="routeHint">选择来源与目标账号</span>
-          </div>
-          <div class="route">
-            <div class="route-end">
-              <span class="route-tag">来源</span>
-              <select class="select" id="migrateFrom" aria-label="来源账号"></select>
-              <span class="route-meta" id="fromMeta">—</span>
-            </div>
-            <div class="route-arrow" aria-hidden="true">
-              <svg viewBox="0 0 24 24" width="20" height="20" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M4 12h15"/><path d="M14 7l5 5-5 5"/></svg>
-            </div>
-            <div class="route-end">
-              <span class="route-tag target">目标</span>
-              <select class="select" id="migrateTo" aria-label="目标账号"></select>
-              <span class="route-meta" id="toMeta">—</span>
-            </div>
-          </div>
-          <p class="hint" id="routeNote">来源可以是本机任意留有对话的账号（包括未绑定的历史账号）；目标必须是已绑定账号，迁移后用该账号登录即可看到。</p>
-        </article>
+        <div class="seg mg-subnav" role="tablist" aria-label="对话迁移二级页签">
+          <button type="button" class="seg-btn active" role="tab" data-mgtab="workbench">迁移工作台</button>
+          <button type="button" class="seg-btn" role="tab" data-mgtab="ledger">血缘账本</button>
+          <button type="button" class="seg-btn" role="tab" data-mgtab="groups">分组与随迁</button>
+          <button type="button" class="seg-btn" role="tab" data-mgtab="history">任务与回滚</button>
+        </div>
 
-        <article class="card">
-          <div class="card-head">
-            <h2>选择对话</h2>
-            <span class="chip" id="pickChip">已选 0 个</span>
-          </div>
-          <div class="sess-toolbar">
-            <label class="check-label"><input type="checkbox" id="checkAll" class="chk"><span>全选</span></label>
-            <div class="sess-tools">
-              <input class="input slim" id="sessSearch" placeholder="搜索标题、提问或空间" maxlength="60" aria-label="搜索对话">
-              <select class="select slim" id="sessSort" aria-label="排序方式">
-                <option value="time">按最近更新</option>
-                <option value="title">按标题</option>
-                <option value="messages">按消息数</option>
-              </select>
-              <button class="btn small ghost" data-act="sess_invert">反选</button>
-              <button class="btn small ghost" data-act="sess_clear">清空</button>
+        <!-- 1. 迁移工作台 -->
+        <div class="mg-pane" id="mgPane-workbench">
+          <div class="card mg-route-bar">
+            <div class="mg-route-bar-main">
+              <span class="route-tag">路线</span>
+              <b id="wbRoutePill" class="mg-route-pill">选择来源 → 目标</b>
+              <span class="muted mg-route-src-meta" id="wbRouteMeta">—</span>
             </div>
-            <span class="muted" id="sessCount">—</span>
+            <div class="mg-route-bar-side">
+              <span class="chip plain" id="wbDraftChip">草稿 0 项</span>
+              <button type="button" class="link-btn" data-act="mg_go_history">任务与回滚 →</button>
+            </div>
           </div>
-          <div class="sess-list" id="sessList"></div>
-          <div class="empty" id="sessEmpty" hidden>没有匹配的对话。</div>
+          <p class="mg-quiet-note" id="wbClientNote" hidden>客户端正在运行：写库后需重启或重新打开会话列表才能看到变化。</p>
 
-          <div class="migrate-bar">
-            <label class="check-label"><input type="checkbox" id="fullOpt" class="chk" checked><span>完整迁移（空间 / 记忆 / 连接器 / 自动化 / 云端映射）</span></label>
-            <div class="migrate-actions">
-              <button class="btn" id="migratePreviewBtn" data-act="migrate_preview">预览</button>
-              <button class="btn primary" id="migrateBtn" data-act="migrate">迁移所选</button>
-              <button class="btn danger-ghost" id="migrateAllBtn" data-act="migrate_all" title="迁移来源账号的全部本地对话">迁移全部…</button>
-              <button class="btn danger-ghost" data-act="rollback">回滚上次迁移</button>
+          <div class="mg-wb-grid">
+            <!-- 左栏 -->
+            <div class="card mg-wb-col">
+              <div class="card-head"><h2>来源与草稿篮</h2></div>
+              <label class="mini-field mg-mb10"><span>来源账号（本机所有 local 账号）</span>
+                <select id="wbFrom" class="mg-sel" aria-label="迁移来源账号"></select>
+              </label>
+              <div class="mg-sec-title">快捷草稿篮</div>
+              <div class="mg-stack-btns">
+                <button type="button" class="btn small ghost" data-act="mg_draft_recent">仅当前预选 / 最近更新 1 条</button>
+                <button type="button" class="btn small ghost" data-act="mg_draft_issues">有重复 / 分叉可处理</button>
+                <button type="button" class="btn small ghost" data-act="mg_draft_clear">清空草稿（0 写入）</button>
+              </div>
+              <div class="mg-sec-title mg-grp-sec-head">
+                <span>分组并入草稿</span>
+                <button type="button" class="link-btn small" data-act="mg_wb_groups_refresh" title="刷新分组列表">刷新</button>
+              </div>
+              <div class="mg-wb-groups" id="wbGroupList"><div class="mg-mini-empty">进入工作台后加载分组…</div></div>
+            </div>
+
+            <!-- 中栏 -->
+            <div class="card mg-wb-col mg-wb-mid">
+              <div class="mg-cand-toolbar">
+                <input class="input slim" id="wbSearch" placeholder="搜索标题、预览或空间" maxlength="60" aria-label="搜索候选对话">
+                <select id="wbSort" class="mg-sel mg-sort-sel" aria-label="候选排序方式">
+                  <option value="time">按最近更新</option>
+                  <option value="title">按标题</option>
+                  <option value="messages">按消息数</option>
+                </select>
+              </div>
+              <div class="mg-chips mg-cand-filters" id="wbFilterChips">
+                <button type="button" class="mg-chip active" data-wbfilter="all">全部</button>
+                <button type="button" class="mg-chip" data-wbfilter="local">仅本地</button>
+                <button type="button" class="mg-chip" data-wbfilter="issue">有重复/分叉</button>
+                <button type="button" class="mg-chip" data-wbfilter="same_title">同名不同源</button>
+                <button type="button" class="mg-chip" data-wbfilter="cloud">云端</button>
+              </div>
+              <div class="mg-cand-subbar">
+                <label class="check-label"><input type="checkbox" class="chk" id="wbCheckAll"><span id="wbSelAllLbl">全选当前筛选 0 个</span></label>
+                <span class="mg-spacer"></span>
+                <span class="muted mg-small" id="wbCandCount">—</span>
+                <span class="chip plain" id="wbPickedChip">已选 0</span>
+              </div>
+              <div class="mg-cand-list" id="wbList"></div>
+              <div class="empty" id="wbEmpty" hidden>没有匹配的对话。</div>
+            </div>
+
+            <!-- 右栏：模式 + 预检 + 执行 -->
+            <div class="card mg-wb-col mg-wb-right">
+              <div class="card-head"><h2>模式与执行预检</h2></div>
+              <div class="mg-mode-cards">
+                <button type="button" class="mg-mode-card active" data-wbmode="copy">
+                  <span class="mg-mode-top"><b>复制副本</b><span class="mg-tag-copy">源账号保留 · 默认</span></span>
+                  <small>目标生成新副本，原对话不动；同 hash 幂等跳过。</small>
+                </button>
+                <button type="button" class="mg-mode-card" data-wbmode="move">
+                  <span class="mg-mode-top"><b>移动归属</b><span class="mg-tag-warm">源不再显示</span></span>
+                  <small>原账号不再显示这些会话，直接修改归属。</small>
+                </button>
+              </div>
+              <label class="mini-field mg-mt10 mg-mb10"><span>目标账号（已绑定）</span>
+                <select id="wbTo" class="mg-sel" aria-label="迁移目标账号"></select>
+              </label>
+
+              <div class="mg-sec-title">实时预检摘要 <span class="muted mg-small" id="wbPreState"></span></div>
+              <div class="mg-kpi4" id="wbPreSummary"></div>
+              <div class="mg-gate-box" id="wbGates"></div>
+              <div class="mg-snap-warn" id="wbSnapWarn" hidden>目标登录态当前不可用（如 401），本地会话复制/移动不受影响；之后要切到该号前请先重新登录。</div>
+
+              <div class="mg-edge-box" id="wbEdgeWrap" hidden>
+                <label class="mg-check-wrap">
+                  <input type="checkbox" class="chk" id="wbConfirmMap">
+                  <span><b>确认移动云端映射</b><small>勾选会话已有 Edge 同步映射；确认移动归属并清理旧通道映射（E3 守卫）。</small></span>
+                </label>
+              </div>
+
+              <div class="mg-sec-title">随附项</div>
+              <div class="mg-extras-box" id="wbExtrasBox">
+                <label class="mg-check-row"><input type="checkbox" class="chk" data-wbextra="spaces" checked><span>空间映射<small>复用/新建同名空间</small></span></label>
+                <label class="mg-check-row"><input type="checkbox" class="chk" data-wbextra="connectors" checked><span>连接器<small>合并连接器配置</small></span></label>
+                <label class="mg-check-row"><input type="checkbox" class="chk" data-wbextra="memory"><span>长期记忆<small>合并记忆文件</small></span></label>
+                <label class="mg-check-row"><input type="checkbox" class="chk" data-wbextra="automations"><span>自动化<small class="mg-warn-txt">防重复调度：仅显式勾选时迁移</small></span></label>
+                <label class="mg-check-row"><input type="checkbox" class="chk" data-wbextra="cloud_mapping"><span>重置云端映射<small>移动后清理旧映射</small></span></label>
+              </div>
+
+              <div id="wbDecisionsWrap" hidden>
+                <div class="mg-sec-title">待处理决策 <span class="muted mg-small">目标有同族不同版本</span></div>
+                <div class="mg-dec-list" id="wbDecisions"></div>
+              </div>
+
+              <button type="button" class="btn primary block lg mg-exec-btn" id="wbExecBtn" data-act="mg_exec" disabled>执行复制（实写 0 项）</button>
             </div>
           </div>
-          <p class="hint">迁移是「移动」：原账号不再显示这些对话。执行前自动备份，可一键回滚；「预览」只列出将要迁移的对话与携带项，不做任何写入。<b>未勾选任何对话时不会迁移任何内容</b>——「预览」「迁移所选」需先勾选；确需全量迁移请用独立的「迁移全部…」，它会明确告知将迁移的对话数量。</p>
-        </article>
+        </div>
+
+        <!-- 2. 血缘账本 -->
+        <div class="mg-pane" id="mgPane-ledger" hidden>
+          <div class="mg-kpi-row" id="mgLedgerKpis"></div>
+          <details class="card mg-scope-details">
+            <summary>三口径与计数说明（点击展开）</summary>
+            <p>逻辑会话族：同一来源血缘的会话归为一个 logical family，复制不会新增族数。本地副本总数：数据库中当前存活且归属本机账号的会话行数（不含云端副本）。不同内容版本总数：按规范化消息序列指纹区分版本，未采集指纹的副本各暂计 1 个待确认版本。纯移动只改变归属、不产生新副本；同名不同源（不同 logical_id 仅标题相同）不会合并。</p>
+          </details>
+          <div class="card mg-ledger-card">
+            <div class="mg-ledger-toolbar">
+              <div class="mg-chips" id="mgConfChips">
+                <button type="button" class="mg-chip active" data-mgconf="all">全部</button>
+                <button type="button" class="mg-chip" data-mgconf="observed">实时观测</button>
+                <button type="button" class="mg-chip" data-mgconf="manifest">清单回溯</button>
+                <button type="button" class="mg-chip" data-mgconf="inferred">指纹推测</button>
+                <button type="button" class="mg-chip" data-mgconf="unknown">来源未知</button>
+                <button type="button" class="mg-chip" data-mgconf="sametitle" id="mgSameTitleChip">只看同名不同源</button>
+              </div>
+              <div class="mg-ledger-tools-r">
+                <input class="input slim" id="ledgerSearch" placeholder="搜索标题、编号或账号" maxlength="60" aria-label="搜索血缘家族">
+                <button type="button" class="btn small ghost" id="mgScanBtn" data-act="mg_scan">立即计算指纹</button>
+                <button type="button" class="icon-btn" data-act="mg_ledger_refresh" title="刷新账本" aria-label="刷新账本">
+                  <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M20 12a8 8 0 1 1-2.4-5.7"/><path d="M20 4.8V9h-4.2"/></svg>
+                </button>
+              </div>
+            </div>
+            <div class="mg-hash-bar" id="mgHashBar" hidden></div>
+            <div class="mg-scan-line" id="mgScanLine" hidden><span class="spin"></span>正在后台计算本地副本内容指纹，完成后自动刷新…</div>
+            <div id="mgLedgerList"></div>
+          </div>
+        </div>
+
+        <!-- 3. 分组与随迁 -->
+        <div class="mg-pane" id="mgPane-groups" hidden>
+          <div class="mg-grp-grid">
+            <div class="card mg-grp-left">
+              <div class="card-head">
+                <h2>会话分组</h2>
+                <button type="button" class="btn small primary" data-act="mg_grp_new">新建分组</button>
+              </div>
+              <div class="mg-grp-list" id="grpList"></div>
+            </div>
+            <div class="card mg-grp-mid" id="grpEditor"></div>
+            <div class="card mg-grp-right">
+              <div class="card-head"><h2>切换预演（0 写入）</h2></div>
+              <label class="mini-field mg-mb10"><span>触发场景</span>
+                <select id="gpTrigger" class="mg-sel">
+                  <option value="manual">模拟手动切号</option>
+                  <option value="relay">模拟积分接力</option>
+                </select>
+              </label>
+              <label class="mini-field mg-mb10"><span>模拟当前源账号</span>
+                <select id="gpFrom" class="mg-sel"></select>
+              </label>
+              <label class="mini-field mg-mb10"><span>目标账号</span>
+                <select id="gpTarget" class="mg-sel"></select>
+              </label>
+              <label class="check-label mg-mb10"><input type="checkbox" class="chk" id="gpOnlySel"><span>仅预演当前选中分组</span></label>
+              <button type="button" class="btn block mg-mb10" id="gpCalcBtn" data-act="mg_grp_preview">计算预演</button>
+              <div id="grpPreviewOut"><div class="mg-mini-empty">选择场景与目标后点击「计算预演」。若有未保存修改会先自动保存。</div></div>
+              <button type="button" class="btn primary block mg-mt10" id="grpRunBtn" data-act="mg_grp_run" disabled>立即同步到目标（不切登录态）</button>
+              <div class="mg-gate-steps">
+                <b>正式切号时的 5 步原子闸门</b>
+                <ol>
+                  <li>在线验证目标令牌（401 拦截，0 改动）</li>
+                  <li>关闭客户端并确认退出、取数据库写锁</li>
+                  <li>备份与暂存克隆</li>
+                  <li>同事务提交归属与写入登录态</li>
+                  <li>启动客户端并分别验证「会话就位」与「账号登录」</li>
+                </ol>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <!-- 4. 任务与回滚 -->
+        <div class="mg-pane" id="mgPane-history" hidden>
+          <div class="mg-kpi-row" id="histKpis"></div>
+          <div class="card">
+            <div class="mg-ledger-toolbar">
+              <div class="mg-chips" id="histFilterChips">
+                <button type="button" class="mg-chip active" data-mghfilter="all">全部</button>
+                <button type="button" class="mg-chip" data-mghfilter="rollbackable">可回滚</button>
+                <button type="button" class="mg-chip" data-mghfilter="switch_pending">切号未完成</button>
+                <button type="button" class="mg-chip" data-mghfilter="rolled_back">已回滚</button>
+              </div>
+              <div class="mg-ledger-tools-r">
+                <input class="input slim" id="histSearch" placeholder="搜索批次号、账号或会话标题" maxlength="60" aria-label="搜索批次">
+                <button type="button" class="btn small ghost" data-act="mg_hist_refresh">刷新</button>
+              </div>
+            </div>
+            <div id="histList"></div>
+          </div>
+        </div>
       </section>
     </div>
   </main>
@@ -490,18 +671,6 @@
     </div>
   </div>
 </div>
-<div class="modal-mask" id="previewMask" role="dialog" aria-modal="true" aria-labelledby="previewTitle">
-  <div class="modal wide">
-    <h3 id="previewTitle">迁移预览</h3>
-    <p id="previewSummary"></p>
-    <div class="preview-extras" id="previewExtras"></div>
-    <div class="preview-list" id="previewList"></div>
-    <div class="modal-actions">
-      <button class="btn ghost" id="previewClose">关闭</button>
-      <button class="btn primary" id="previewGo">按此执行迁移</button>
-    </div>
-  </div>
-</div>
 <div class="modal-mask sess-mask" id="sessMask" role="dialog" aria-modal="true" aria-labelledby="sessTitle">
   <div class="modal sess-modal">
     <div class="sess-head">
@@ -529,6 +698,31 @@
       <div class="sess-msgs" id="sessMsgs"></div>
     </div>
   </div>
+</div>
+
+<div class="modal-mask" id="mgModal" role="dialog" aria-modal="true" aria-labelledby="mgModalTitle">
+  <div class="modal" id="mgModalBox">
+    <div class="mg-modal-head">
+      <h3 id="mgModalTitle">详情</h3>
+      <button type="button" class="icon-btn" id="mgModalX" aria-label="关闭弹窗">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </div>
+    <div class="mg-modal-body" id="mgModalBody"></div>
+    <div class="modal-actions" id="mgModalFoot"></div>
+  </div>
+</div>
+
+<div class="mg-drawer-mask" id="mgDrawerMask" hidden>
+  <aside class="mg-drawer" id="mgDrawer" role="dialog" aria-modal="true" aria-labelledby="mgDrawerTitle">
+    <div class="mg-drawer-head">
+      <div class="mg-drawer-title" id="mgDrawerTitle">会话护照</div>
+      <button type="button" class="icon-btn" id="mgDrawerClose" aria-label="关闭护照抽屉">
+        <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
+      </button>
+    </div>
+    <div class="mg-drawer-body" id="mgDrawerBody"></div>
+  </aside>
 </div>
 <script>window.WBT_TOKEN = "%%TOKEN%%";</script>
 <script src="/assets/app.js"></script>
