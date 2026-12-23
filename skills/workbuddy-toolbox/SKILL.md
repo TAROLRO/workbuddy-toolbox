@@ -18,11 +18,11 @@ python "<本技能目录的绝对路径>/scripts/wb_toolbox.py" <子命令> [参
 
 **能做**
 
-- 签到与成长中心：每日签到（幂等，可一次签全部账号）；派猫猫旅行：状态查询、手动派出/领取，以及**内置自动**（每天登录后与固定时刻自动「签到 + 派出」，约 4 小时 10 分后统一领取）。
+- 签到与成长中心：每日签到（幂等，可一次签全部账号）；派猫猫旅行：状态查询、手动派出/领取，以及**可独立开关的自动任务**（自动签到 `auto_checkin`、自动派猫 `travel_auto_enabled`，每天登录后与 `travel_time` 固定时刻自动执行，约 4 小时 10 分后统一领取）。
 - 多账号：绑定当前登录账号、一键切换（会重启客户端）、单账号重试、OAuth 重新登录、移除绑定。
 - 对话与数据：列出对话、**对话全文检索**、**查看会话**、**迁移工作台**（移动归属 `move` 与真复制副本 `copy` 显式分离）、**会话血缘账本与护照**（来源可信度、内容指纹三口径计数与五态关系、线性领先无损快进）、**分组与随切随迁**（`groups` 独立规则组，不占原生 group_id）、**按批次哈希守卫回滚**（`lineage.db` 独立 sidecar 账本，不改 WorkBuddy 表结构）。
 - 积分与用量：积分余额与到期批次、本机 Token 用量、积分池排序与积分接力（手动或自动）。
-- 本地网页面板（总览 / 账号与接力 / 上下文洞察 / 对话迁移）、开机自启签到、环境自检 `doctor`。
+- 本地网页面板（总览 / 账号与接力 / 上下文洞察 / 对话迁移，左下角「设置」支持个性化偏好、首次/升级 3 步新手引导、按需隐藏不需要的信息）、`settings` 命令查看与修改偏好、开机自启签到、环境自检 `doctor`。
 - 安装与维护：用仓库里的 `install.ps1` 把工具箱装成 WorkBuddy 插件或独立工具、注册登录自启、更新、卸载（见第 8 节）。
 
 **不做**（功能范围；遇到这类请求直接说明，不要用变通方式实现）
@@ -37,7 +37,7 @@ python "<本技能目录的绝对路径>/scripts/wb_toolbox.py" <子命令> [参
 **必须遵守**（行为约束）
 
 - 绝不读取、打印、转述任何令牌与凭据内容（`~/.workbuddy/auth/*.info`、`~/.workbuddy/keyblob`、`accounts.json` 等），只通过脚本的 JSON 结果工作。唯一例外见第 2 节：切换前预检 refreshToken 成功后，脚本会用客户端本机密钥把新令牌重新封装并写回**目标账号自己的快照**，全程不产生明文落盘、不向用户展示令牌。
-- 一切写操作（`accounts switch`、`accounts login start/cancel`、`sessions migrate`、`sessions rollback`、`groups save/delete/run`、`lineage fast-forward`、`relay now`、`relay auto on/off`、`autostart install/uninstall`、`accounts bind/remove`、`travel depart`、`travel claim`）在执行前必须获得用户确认；`relay now` 与 `accounts switch` 会重启客户端、中断当前会话，确认时要说清楚。自动签到与派猫猫旅行已内置默认自动（无需也无法用 on/off 开关），依赖开机自启守护进程，首次说明时告知用户即可。
+- 一切写操作（`accounts switch`、`accounts login start/cancel`、`sessions migrate`、`sessions rollback`、`groups save/delete/run`、`lineage fast-forward`、`relay now`、`relay auto on/off`、`settings set`、`autostart install/uninstall`、`accounts bind/remove`、`travel depart`、`travel claim`、`travel auto on/off`）在执行前必须获得用户确认；`relay now` 与 `accounts switch` 会重启客户端、中断当前会话，确认时要说清楚。自动签到（`auto_checkin`）与自动派猫（`travel_auto_enabled`）默认都开启，可在面板左下角「设置 → 总览」或 `settings set --json` 独立开关，自动派猫还可用 `travel auto on|off` 开关；它们依赖开机自启守护进程，首次说明时告知用户即可。修改设置请用面板设置或 `settings set` / `travel auto` 命令（带白名单校验），**不要手改 `config.json`**。
 - `accounts switch` 的 refreshToken 预检在**关闭客户端之前**执行（同一账号刷新锁内串行）：返回 `SNAPSHOT_EXPIRED` 时当前会话与所有文件均未改动，优先引导用户用 `accounts login start --account <账号名>`（或界面「重新登录此账号」）重新授权；返回 `PRECHECK_UNVERIFIED`（网络不可达/5xx/无法解密，刷新结果不明）时切换已暂停，**不要擅自加 `--allow-unverified` 绕过**，先确认网络或重新登录后再试；返回 `SNAPSHOT_WRITE_FAILED` 时新令牌已轮换但没写回主快照（可能已在同目录留下 `<uid>.info.rotated-*` 可恢复副本），同样不要重复切换，先告知用户原因。
 - 不要循环重复调用签到、派出、领取等接口；数字一律照脚本返回值汇报，不估算、不编造。
 - 脚本是非官方工具，依赖客户端本地凭据与官方接口；客户端大版本更新后可能失效。遇到认证/格式类错误时如实告知，不要尝试绕过。
@@ -45,14 +45,15 @@ python "<本技能目录的绝对路径>/scripts/wb_toolbox.py" <子命令> [参
 ## 0. 本地 Web 控制台（主入口；后端常驻 + 浏览器访问，不依赖客户端运行）
 
 - 控制台为「本地后端服务 + 浏览器前端」：服务常驻监听 `http://127.0.0.1:8765/`，登录 Windows 后由 **Windows 任务计划程序**（当前用户、`AtLogOn`：任务 `WorkBuddyToolbox-Web` 与 `WorkBuddyToolbox-Daemon`，父进程为 `svchost.exe`）自动拉起，**不依赖 Agent 沙箱，也不依赖 WorkBuddy 客户端运行**。View 分四页：
-  - **总览**：积分余额、今日签到（卡片右上角深色自绘下拉可切换到「派猫猫旅行」；旅行卡片底部说明内置自动规则与待领取时间，不再放开关）、7 天积分/Token 趋势、积分批次、最近对话
+  - **总览**：积分余额、今日签到（卡片右上角自绘下拉可切换到「派猫猫旅行」；旅行卡片底部按当前开关与时间显示自动签到/派猫规则与待领取时间，开关在左下角「设置 → 总览」）、7 天积分/Token 趋势、积分批次、最近对话
   - **账号与接力**：账号池（切换/移除）、绑定当前账号、立即接力、自动接力
   - **上下文洞察**：按账号范围与时间范围（支持「全部」、任意起止日期、整月或单日）查看 Token 构成、压缩月历活动热力图、技能/工具/命令统计、会话卡片；工具条上的「日期范围」控件可点开自绘弹层，整页联动筛选。会话卡片「查看会话」可打开二级弹窗滚动阅读消息（左侧目录跳转、右上角关键词查找与关闭）；「按工作区分组」右侧有胶囊按钮「对话检索」，点一下展开、再点一下收起检索面板，按关键词跨全部账号搜对话正文，并可「复制给 AI 检索」让本 Agent 用 `search` 命令做语义筛选汇总
-  - **对话迁移**（v1.4.0 重构，内含 4 个二级页签）：
-    * **迁移工作台**：三栏（来源/分组草稿篮 → 候选列表 → 常驻预检与执行计划）；「复制副本」（默认，源账号保留，生成新会话 ID）与「移动归属」（源不再显示）显式分开；逐条冲突策略（并存/跳过，复制时可选覆盖本工具克隆副本）；空选绝不迁移；复制不碰云端同步映射与 `session_usage`。
-    * **血缘账本**：三口径计数（本地副本数 / 不同内容版本数 / 最大相同份数）、五态关系（Identical / FastForward / Ahead / Diverge / Unknown，证据不足或跨族禁止覆盖）、四档来源可信度（实时观测 / 清单回溯 / 指纹推测 / 来源未知）与同名不同源提示；任意会话可打开「会话护照」抽屉看账号流转时间线、相同/分叉副本分组与真实双栏 diff。
-    * **分组与随迁**：自由钉选会话 + 空间/关键词动态收录（手动排除优先），「手动切号跟随」与「积分接力跟随」独立开关；冲突策略（暂停询问 pause 默认 / 相同跳过·分叉再问 / 分叉并存 keep_both / 仅覆盖工具克隆副本 overwrite_clone）；按组精细选择空间/记忆/连接器随附包（自动化默认不随迁防双号重复调度）；右侧预演 0 写入并可「立即同步到目标（不切登录态）」。
-    * **任务与回滚**：列出全部 v3 批次与历史 v2 清单（含已回滚记录），支持指定任意批次先 `dry_run` 查看逐条回滚计划再执行；对「数据已迁但切号失败」的批次可点「仅重试切换账号（不重迁对话）」。
+  - **对话迁移**（v1.5.0 起界面文案大白话化，内含 4 个二级页签；`data-mgtab` 值不变）：
+    * **复制与移动**（`workbench`）：三栏（选择来源与已选 → 对话列表 → 处理前检查）；「复制副本」（默认或按 `mg_default_mode`，源账号保留，生成新会话 ID）与「移动过去」（源不再显示）显式分开；两边内容不一样时逐条选并存/跳过；空选绝不迁移；复制不碰云端同步映射与 `session_usage`。默认简洁模式（`mg_show_tech=false`）隐藏 `L-` 编号、`hash` 串与来源标签。
+    * **来源与版本**（`ledger`）：看同一篇对话在各账号的副本数、不同内容版本数与相同份数，比较两份内容差异、把领先的新内容补到另一份；点「详情」（`mg_passport`）打开「对话详情」抽屉看来源与操作记录、相同版本分组与双栏内容对比。
+    * **分组跟随**（`groups`）：勾选会话 + 空间/关键词条件（手动排除优先），「手动切号时带上」与「积分接力时带上」独立开关；冲突策略（`pause` / `skip` / `keep_both` / `overwrite_clone`）与每组一起带过去的数据；右侧「看看会带哪些」0 写入预览，并可「现在就同步过去（不切账号）」。
+    * **历史与恢复**（`history`）：列出全部 v3 批次与历史 v2 清单（含已撤销记录），支持指定任意批次先 `dry_run` 预览再撤销（界面显示「撤销」，文件移入 `recycle/` 可找回）；对「数据已迁但切号失败」的批次可点「仅重试切换」。
+  - **左下角「设置」与初始引导（v1.5.0）**：侧栏底部齿轮按钮 `#openSettingsBtn` 打开设置弹窗，含 4 个页签：「总览」（`auto_checkin`、`travel_auto_enabled`、`travel_time`）、「账号与接力」（占位说明+跳转链接）、「上下文洞察」（占位说明+跳转链接）、「对话迁移」（`mg_default_mode`、`mg_filter_local`、`mg_extras` 5 项、`mg_follow_switch`、`mg_follow_relay`、`mg_show_tech`、`ui_hide_client_card` 隐藏左下角客户端状态小卡、恢复默认值、重开新手引导）。首次使用或升级到 1.5.0 且未完成/跳过本版引导时会自动弹出 3 步引导；「完成设置，开始使用」写入 `guide_done_version="1.5.0"`，「稍后再说」写入 `guide_snoozed_version="1.5.0"`（本版本不再自动弹）。URL 支持 `?guide=1` 强弹、`?guide=0` 或 `?noguide=1` 禁弹。
 - 当用户要“打开工具箱 / 界面 / 面板 / 点按钮操作”时：
   1. 运行 `... wb_toolbox.py ui start`（已运行会直接返回 `url`），取 `http://127.0.0.1:8765/`。
   2. 调用 `present_files` 打开该 URL，并用一句话说明四页能做什么。
@@ -71,19 +72,23 @@ python "<本技能目录的绝对路径>/scripts/wb_toolbox.py" <子命令> [参
 - 签到是幂等的，重复调用不会多领；**不要循环重复调用**领取接口。
 - 静默模式 `--silent` 供计划任务使用：不打印，写入 `~/.workbuddy/toolbox/logs/checkin.log`。
 
-## 1.1 派猫猫旅行（成长中心，手动 + 内置自动）
+## 1.1 派猫猫旅行与自动签到开关（成长中心，手动 + 可配置自动）
 
 - 只读状态：`... wb_toolbox.py travel status [账号名]`（缺省列出当前登录 + 全部绑定账号）。每行 `label` ∈ `untraveled`（可派出）/ `traveling`（旅行中）/ `arrived`（可领取）/ `finished`（今日已结束）/ `unsupported`（国际版不支持）/ `error`（读取失败），并带 `location_name`、`arrive_at`、`duration_hours`、`reward_credit`、`can_depart`、`can_claim`。
-- 手动派出：`... wb_toolbox.py travel depart [账号名]`；手动领取：`... wb_toolbox.py travel claim [账号名]`。**两者都是写操作，执行前必须获得用户确认**；不要循环调用。
-- **内置自动（默认开启，无开关）**：查看状态用 `... wb_toolbox.py travel auto status`（旧的 `on/off` 已取消，会提示无需开关）。
-  - 触发：每天 Windows 登录后一次 + 每天固定时刻一次（默认 `08:00`）；每次触发时对全部国内版账号合并执行「每日签到 + 派猫猫旅行」：未派出的派出，已到达的顺手领掉，已领过 / 旅行中 / 今日已达上限的跳过。电脑休眠、关机或错过时间点，下次开机 / 下一轮触发补跑；守护进程不再单独跑签到。
-  - 领取：派出成功后不在接口上轮询，按派出后固定 **4 小时 10 分（15000 秒）** 设一次性定时点，到点统一领取一波（同一批账号一起领），领完即止；暂未到达或网络失败会间隔重试，最多 8 次。当天没领到的待领取记录会保留，**下次开机时先补领，再完成当天的签到与派出**。
-  - 状态：保存于 `~/.workbuddy/toolbox/travel-auto.json`（待领取记录、当日是否已跑、最近触发 / 领取结果），重启不丢；`travel auto status` 返回 `enabled`、`time`、`claim_delay_sec`、`pending`、`run_day`、`last_trigger`、`last_summary`、`last_claim`。
+- 手动派出：`... wb_toolbox.py travel depart [账号名]`；手动领取：`... wb_toolbox.py travel claim [账号名]`。**两者都是写操作，执行前必须获得用户确认**；不要循环调用。总览的手动签到/派猫按钮不受自动开关影响，随时可用。
+- **自动开关与默认时间（v1.5.0，默认全开，相互独立）**：
+  - 查看自动状态：`... wb_toolbox.py travel auto status`（返回 `enabled`（自动派猫开关）、`auto_checkin`（自动签到开关）、`time`（默认时间）、`claim_delay_sec`、`pending`、`run_day`、`last_trigger`、`last_summary`、`last_claim`）。
+  - 开关自动派猫：`... wb_toolbox.py travel auto on` / `travel auto off`（写 `config.json` 的 `travel_auto_enabled`）。
+  - 修改默认执行时间：`... wb_toolbox.py travel auto --time 08:00`（`HH:MM` 格式，也支持 `travel auto on --time 08:00` 一起改）。
+  - 开关自动签到 / 其他面板偏好：`... wb_toolbox.py settings` 查看全部设置；`... wb_toolbox.py settings set --json '{"auto_checkin": false, "travel_time": "09:00"}'` 修改（走 `settings_save` 同一套白名单与格式校验，未知键忽略，`HH:MM` 错误报 `BAD_TIME`，类型错误报 `BAD_REQUEST`，失败不改盘）。
+  - 触发规则：每天 Windows 登录后一次 + 每天 `travel_time`（默认 `08:00`）一次。到点时按 `auto_checkin` 决定是否做「每日签到」、按 `travel_auto_enabled` 决定是否「派猫猫旅行」（未派出的派出，已到达的顺手领掉）。两个开关都关时不做空跑调度；**关闭自动派猫后，已在外面的猫到期仍会照常领回**（待领取定时领取始终运行）。电脑休眠、关机或错过时间点，下次开机/下一轮触发补跑。守护进程每 20 秒重新读取 `config.json`，改完无需重启服务即生效。
+  - 领取：派出成功后不在接口上轮询，按派出后固定 **4 小时 10 分（15000 秒）** 设一次性定时点，到点统一领取一波（同一批账号一起领），领完即止；暂未到达或网络失败会间隔重试，最多 8 次。当天没领到的待领取记录会保留，**下次开机时先补领，再执行当天已开启的任务**。
+  - 状态文件：待领取与运行记录保存在 `~/.workbuddy/toolbox/travel-auto.json`（重启不丢）；开关与时间在 `~/.workbuddy/toolbox/config.json`。
   - 依赖开机自启守护进程（`WorkBuddyToolbox-Daemon`，见第 6 节）运行；未安装登录自启时不会自动触发，提示用户安装 `-Autostart`（或 `autostart install`）。
 - 判断以服务端 `state` 为准：`idle` + `daily_limit_reached` 即官网「累了，明天再来吧」，按已结束汇报；缺 `state` 或未知 `state` 一律当失败，**不要当成 idle**；HTTP 429 只是限流，只有服务端文案明确 daily limit 才算当日已派；派出时按地点列表依次尝试，`location not available` 换下一个地点。
 - 结果码：`TRAVEL_DEPARTED`（已派出）/ `TRAVEL_CLAIMED`（已领取，`report` 带奖励积分）/ `TRAVEL_ALREADY`（已在旅行中）/ `TRAVEL_DAILY_LIMIT`（今日已派）/ `TRAVEL_ARRIVED`（已到达，需先领取）/ `TRAVEL_TRAVELING`（旅行中）/ `TRAVEL_NOT_ARRIVED`（还没回来）/ `TRAVEL_SKIPPED`（无地点 / 无 Buddy / 国际版）/ `TRAVEL_ERROR`（读取或操作失败，看 `report`）。
 - 仅国内版账号支持成长中心；国际版账号直接短路，不会发请求。
-- Web 控制台：与「每日签到」共用总览同一张卡片，右上角自绘深色下拉切换［每日签到 / 派猫猫旅行］，切到旅行模式才按需读取 `/api/travel`；逐账号给出「派出 / 领取 / 重试」按钮，卡片底部说明内置自动规则；选择记在 localStorage。
+- Web 控制台：与「每日签到」共用总览同一张卡片，右上角自绘下拉切换［每日签到 / 派猫猫旅行］，切到旅行模式才按需读取 `/api/travel`；逐账号给出「派出 / 领取 / 重试」按钮，卡片底部按真实开关与时间说明自动规则；选择记在 localStorage。
 
 ## 1.2 对话全文检索与查看会话（上下文洞察 → 会话卡片）
 
@@ -106,7 +111,7 @@ python "<本技能目录的绝对路径>/scripts/wb_toolbox.py" <子命令> [参
 - 切换：`... accounts switch <账号名>`
   - 说明：默认走“后台分离进程”——约 1.5 秒后自动关闭 WorkBuddy、写入目标账号登录态并重新拉起客户端。**当前对话会中断**，需提前告诉用户。
   - 客户端未运行时加 `--no-launch`：只备份并写入目标登录态，不关闭/启动客户端，下次打开 WorkBuddy 即生效（Web 控制台会自动这样处理）。
-  - **分组随切随迁（v1.4.0）**：默认会跟随开启了「手动切号跟随」的分组规则（没有任何分组时与旧版纯切号完全一致）；加 `--no-follow-groups` 本次不随组。执行顺序（C4 原子闸门）：① 在线预检目标令牌 + 分组预检（若分组有「暂停询问」冲突返回 `GROUP_CONFLICT_PAUSE`，客户端未关闭、0 数据改动）→ ② 关闭客户端并确认退出、取跨进程迁移锁 → ③ 分组会话原子随迁（`transferring` 阶段，按成员真实所在源分批、同事务提交；若随迁失败则**中止切号、不写入目标登录态**）→ ④ 写入目标凭据 → ⑤ 启动客户端并验证。目标本来就是当前账号（`ALREADY_ACTIVE`）时不会迁移/复制任何会话。
+  - **分组随切随迁**：默认读设置 `mg_follow_switch`（默认开，即跟随开启了「手动切号跟随」的分组规则；可在左下角「设置 → 对话迁移」关闭默认跟随；没有任何分组时与纯切号完全一致），`--follow-groups` / `--no-follow-groups` 显式指定时优先。执行顺序（C4 原子闸门）：① 在线预检目标令牌 + 分组预检（若分组有「暂停询问」冲突返回 `GROUP_CONFLICT_PAUSE`，客户端未关闭、0 数据改动）→ ② 关闭客户端并确认退出、取跨进程迁移锁 → ③ 分组会话原子随迁（`transferring` 阶段，按成员真实所在源分批、同事务提交；若随迁失败则**中止切号、不写入目标登录态**）→ ④ 写入目标凭据 → ⑤ 启动客户端并验证。目标本来就是当前账号（`ALREADY_ACTIVE`）时不会迁移/复制任何会话。
   - 必须先向用户确认“要切换到哪个账号、确认后客户端会自动重启”再执行。
   - 返回 `ALREADY_ACTIVE` 表示已是该账号，无需操作；`SWITCH_SCHEDULED` 表示已安排切换。
   - 切换前原登录态会自动备份到 `~/.workbuddy/toolbox/backups/pre-switch-*.info`。
@@ -194,9 +199,9 @@ python "<本技能目录的绝对路径>/scripts/wb_toolbox.py" <子命令> [参
 - 立即接力：`... relay now [--to <账号>] [--ids <id1,id2> | --all | --session-id <sid>] [--mode move|copy] [--follow-groups|--no-follow-groups]`
   - **v1.4.0 安全顺序变化（重要）**：先对目标快照做**在线 refreshToken 预检**——若目标令牌 401/已撤销（`SNAPSHOT_EXPIRED`）或网络不明（`PRECHECK_UNVERIFIED`），在**迁移任何对话与关闭客户端之前**直接中止，不会再出现「对话搬过去但号切不过去」。如浏览器授权已过期，引导 `accounts login start --account <账号名>` 重新登录后再接力。
   - 范围：默认取当前对话 `CODEBUDDY_SESSION_ID`（或 `--session-id`），`--ids` 指定多条，`--all` 显式全量；`--mode` 默认 `move`（交接当前进度，源不再显示），可选 `copy`（源保留副本，copy 模式下 `--all` 也不移交自动化归属）。
-  - 分组跟随：默认尊重各分组的 `trigger_relay`（开启「积分接力跟随」的分组会自动并入交接清单，跨组按家族去重），`--no-follow-groups` 可关闭。若分组有 `pause` 未决冲突，会在迁移前报 `GROUP_CONFLICT_PAUSE`（数据未动）。Web 控制台「立即接力」卡改为独立勾选框，不再复用迁移页草稿，未勾选且未选全量时绝不搬全部。
+  - 分组跟随：默认读设置 `mg_follow_relay`（默认开，开启后把 `trigger_relay` 分组并入交接清单，跨组按家族去重），CLI `--follow-groups` / `--no-follow-groups` 显式指定时优先于设置。若分组有 `pause` 未决冲突，会在迁移前报 `GROUP_CONFLICT_PAUSE`（数据未动）。Web 控制台「立即接力」卡使用独立勾选框，未勾选且未选全量时绝不搬全部。
   - 迁移完成后写 `group_transfer_done=True` 并以 `follow_groups=False` 启动切换 worker，避免接力已迁移后又触发一次分组随迁。目标令牌刷新在 `_apply_switch` 内会再次串行复核。
-  - **必须先向用户确认**：会处理对话并重启客户端（当前回应中断）；返回 `RELAY_SCHEDULED` 时分开说明「会话处理结果」与「稍后自动切号」，若返回 `RELAY_PARTIAL` 表示会话已处理但切号未排上（可在 Web「任务与回滚」点「仅重试切换账号」，不会重复迁移会话）。
+  - **必须先向用户确认**：会处理对话并重启客户端（当前回应中断）；返回 `RELAY_SCHEDULED` 时分开说明「会话处理结果」与「稍后自动切号」，若返回 `RELAY_PARTIAL` 表示会话已处理但切号未排上（可在 Web「历史与恢复」点「仅重试切换」，不会重复迁移会话）。
 - 自动接力：`... relay auto on [--threshold 30] [--every 5]` / `off` / `status`
   - 开启后守护进程每 N 分钟检查余额，≤ 阈值时**先在线预检目标快照**（未通过只写一条「自动接力已安全拦截」日志，0 数据改动），通过后才交接本地对话并切换重启。默认关闭；开启/关闭前必须向用户确认。
   - 日志：`~/.workbuddy/toolbox/logs/daemon.log`。
@@ -205,7 +210,7 @@ python "<本技能目录的绝对路径>/scripts/wb_toolbox.py" <子命令> [参
 ## 6. 开机自启签到与派猫猫（Windows）
 
 - 安装：`... autostart install`（默认 `--backend auto`：优先注册 Windows 计划任务；受限环境无法调用 `schtasks` 时自动回退为“用户启动文件夹 + 无窗口守护进程”）
-  - 计划任务后端：登录后延迟 1 分钟由守护进程执行「每日签到 + 派猫猫旅行」，派出后约 4 小时 10 分统一领取；错过会在下次开机补跑。
+  - 计划任务后端：登录后延迟 1 分钟由守护进程按当前 `auto_checkin` / `travel_auto_enabled` 开关执行自动签到与派猫，派出后约 4 小时 10 分统一领取；错过会在下次开机补跑。
   - 启动文件夹后端：登录后约 45 秒由无窗口守护进程执行同样流程，并负责自动接力的定时检查。
 - 状态：`... autostart status`（返回 `installed`、`backend`: `task` / `startup` / `none`、`tasks` 列表（同时识别 `WorkBuddyToolbox-Daemon` / `WorkBuddyToolbox-AutoCheckin` / `WorkBuddyToolbox-Web`），以及 `daemon_running`）
 - 卸载：`... autostart uninstall`

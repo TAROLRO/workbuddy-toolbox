@@ -38,7 +38,8 @@ from datetime import datetime
 from string import Template
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "1.4.1"
+VERSION = "1.5.0"
+GUIDE_VERSION = "1.5.0"
 
 _HELPER_LOCK = threading.Lock()
 _STATE_LOCK = threading.Lock()
@@ -2113,10 +2114,13 @@ def _travel_auto_account(st, t, now, today):
     return rec["last_msg"]
 
 
-def _travel_auto_daily_run(st, trigger, today, now, only_uids=None):
+def _travel_auto_daily_run(st, trigger, today, now, only_uids=None, do_checkin=True, do_travel=True):
     daily = st["daily"]
     checkin_note = daily.get("checkin") or ""
-    if trigger in ("startup", "scheduled") or (trigger == "retry" and not daily.get("checkin_ok")):
+    if not do_checkin:
+        checkin_note = "自动签到已关闭"
+        daily["checkin_ok"] = True
+    if do_checkin and (trigger in ("startup", "scheduled") or (trigger == "retry" and not daily.get("checkin_ok"))):
         rc = 1
         try:
             rc = main(["checkin", "--all", "--silent"])
@@ -2129,7 +2133,7 @@ def _travel_auto_daily_run(st, trigger, today, now, only_uids=None):
     summary = []
     failed = []
     pending_after = []
-    for t in _travel_targets():
+    for t in (_travel_targets() if do_travel else []):
         if only_uids is not None and t["uid"] not in only_uids:
             continue
         label = t.get("name") or t.get("nickname") or "当前登录"
@@ -2156,10 +2160,10 @@ def _travel_auto_daily_run(st, trigger, today, now, only_uids=None):
     daily["summary"] = "；".join(summary) if summary else checkin_note
     if daily.get("run_today") == today:
         daily.pop("run_today", None)
-    retry_uids = list(failed) + [
+    retry_uids = (list(failed) + [
         t["uid"] for t in _travel_targets()
         if (lambda r: isinstance(r.get("pending"), dict) and r.get("departed_day") != today)(st["accounts"].get(t["uid"]) or {})
-    ]
+    ]) if do_travel else []
     if retry_uids:
         next_retry = now + TRAVEL_DAILY_RETRY_MIN * 60
         if pending_after:
@@ -2189,6 +2193,8 @@ def _travel_auto_tick(cfg=None, now=None, startup=False, save=True):
     st = load_travel_auto_state()
     changed = _travel_auto_claim_pending(st, now)
     daily = st["daily"]
+    want_checkin = bool(cfg.get("auto_checkin", True))
+    want_travel = bool(cfg.get("travel_auto_enabled", True))
     hhmm = norm_hhmm(cfg.get("travel_time"), "08:00")
     h, mi = [int(x) for x in hhmm.split(":")]
     sched_ts = datetime.fromtimestamp(now).replace(hour=h, minute=mi, second=0, microsecond=0).timestamp()
@@ -2196,11 +2202,20 @@ def _travel_auto_tick(cfg=None, now=None, startup=False, save=True):
     only = None
     if daily.get("run_day") != today and (startup or now >= sched_ts):
         trigger = "startup" if startup else "scheduled"
-    elif daily.get("run_day") == today and daily.get("retry_uids") and now >= float(daily.get("next_retry") or 0):
+    elif want_travel and daily.get("run_day") == today and daily.get("retry_uids") and now >= float(daily.get("next_retry") or 0):
         trigger = "retry"
         only = set(str(u) for u in daily.get("retry_uids") or [])
     if trigger:
-        _travel_auto_daily_run(st, trigger, today, now, only)
+        if not want_checkin and not want_travel:
+            daily["run_day"] = today
+            daily["last_at"] = now
+            daily.pop("retry_uids", None)
+            daily.pop("next_retry", None)
+            daily["retry_count"] = 0
+            daily["summary"] = "自动签到与自动派猫均已关闭"
+            _daemon_log("daily auto skipped: auto_checkin and travel_auto_enabled both disabled")
+        else:
+            _travel_auto_daily_run(st, trigger, today, now, only, do_checkin=want_checkin, do_travel=want_travel)
         changed = True
     if changed and save:
         save_travel_auto_state(st)
@@ -2226,8 +2241,9 @@ def travel_auto_public():
     pending.sort(key=lambda x: x.get("claim_after") or 0)
     daily = st.get("daily") or {}
     return {
-        "enabled": True,
+        "enabled": bool(cfg.get("travel_auto_enabled", True)),
         "builtin": True,
+        "auto_checkin": bool(cfg.get("auto_checkin", True)),
         "time": norm_hhmm(cfg.get("travel_time"), "08:00"),
         "claim_delay_sec": TRAVEL_CLAIM_DELAY_SEC,
         "pending": pending,
@@ -2242,12 +2258,25 @@ def travel_auto_public():
 
 def cmd_travel_auto(args):
     flag = str(getattr(args, "name", None) or "").strip().lower()
-    if flag not in ("status", ""):
-        raise ToolError("BAD_REQUEST", "自动派猫猫旅行已内置默认开启，无需 on/off；可用 travel auto status 查看状态")
+    if flag not in ("status", "", "on", "off"):
+        raise ToolError("BAD_REQUEST", "用法：travel auto [status|on|off] [--time HH:MM]")
+    patch = {}
+    if flag in ("on", "off"):
+        patch["travel_auto_enabled"] = (flag == "on")
+    if getattr(args, "time", None):
+        patch["travel_time"] = args.time
+    if patch:
+        res = save_settings_payload({"settings": patch})
+        if not res.get("ok"):
+            raise ToolError((res.get("error") or {}).get("code") or "BAD_REQUEST",
+                            (res.get("error") or {}).get("message") or "保存设置失败")
     pub = travel_auto_public()
+    parts = []
+    parts.append("自动签到：" + ("开启" if pub.get("auto_checkin") else "关闭"))
+    parts.append("自动派猫：" + ("开启（每日 %s 派出）" % pub["time"] if pub.get("enabled") else "关闭（已在外面的猫到期仍会领回）"))
     pub.update({
         "ok": True, "command": "travel", "action": "auto",
-        "report": "自动派猫猫旅行已内置开启：每天登录后与每日 %s 自动签到并派出，约 4 小时 10 分钟后统一领取" % pub["time"],
+        "report": "；".join(parts) + "。可在面板左下角「设置」里修改开关与默认时间",
     })
     return emit(pub, 0)
 
@@ -5188,7 +5217,7 @@ def cmd_accounts_switch(args):
         raise ToolError("PRECHECK_UNVERIFIED", _switch_error("PRECHECK_UNVERIFIED", probe.get("reason") or "", entry["name"]))
 
     fg_flag = getattr(args, "follow_groups", None)
-    follow_groups = True if fg_flag is None else bool(fg_flag)
+    follow_groups = bool(load_config().get("mg_follow_switch", True)) if fg_flag is None else bool(fg_flag)
     follow_group_ids = None
     if follow_groups:
         fg_plan = _lineage().plan_groups(
@@ -6405,9 +6434,24 @@ def cmd_sessions_rollback(args):
 # ---------------------------------------------------------------------------
 # 积分池与接力（临期优先排序；余额不足时交接对话与上下文到下一个账号）
 # ---------------------------------------------------------------------------
+DEFAULT_MG_EXTRAS = {
+    "spaces": True, "memory": False, "connectors": True, "automations": False, "cloud_mapping": False,
+}
 DEFAULT_CONFIG = {
     "relay_auto": False, "relay_threshold": 30.0, "relay_every_min": 5.0,
     "travel_time": "08:00",
+    # v1.5.0 面板设置与初始引导
+    "auto_checkin": True,            # 每日自动签到（手动一键签到按钮不受限制）
+    "travel_auto_enabled": True,     # 自动派猫猫旅行（关闭后不自动派出新行程，已在外面的到期照常领回）
+    "guide_done_version": "",        # 完成过引导的版本号
+    "guide_snoozed_version": "",     # 用户选择「稍后再说」跳过的版本号
+    "mg_default_mode": "copy",       # 工作台默认模式：copy / move
+    "mg_filter_local": False,        # 工作台候选默认只看本地对话（隐藏云端只读会话）
+    "mg_show_tech": False,           # 工作台显示技术细节（编号、哈希值、来源标签），默认关闭即简洁模式
+    "mg_follow_switch": True,        # 切号默认跟随开启手动规则的分组（未显式指定时生效）
+    "mg_follow_relay": True,         # 积分接力默认跟随开启接力规则的分组（未显式指定时生效）
+    "ui_hide_client_card": False,    # 隐藏左下角客户端运行状态卡
+    "mg_extras": dict(DEFAULT_MG_EXTRAS),
 }
 
 
@@ -6428,6 +6472,7 @@ def norm_hhmm(value, default="08:00"):
 
 def load_config():
     cfg = dict(DEFAULT_CONFIG)
+    cfg["mg_extras"] = dict(DEFAULT_MG_EXTRAS)
     raw = read_json(config_path(), None)
     if isinstance(raw, dict):
         if isinstance(raw.get("relay_auto"), bool):
@@ -6438,11 +6483,100 @@ def load_config():
                 cfg[k] = float(v)
         if raw.get("travel_time"):
             cfg["travel_time"] = norm_hhmm(raw.get("travel_time"), DEFAULT_CONFIG["travel_time"])
+        for k in ("auto_checkin", "travel_auto_enabled", "mg_filter_local", "mg_show_tech",
+                  "mg_follow_switch", "mg_follow_relay", "ui_hide_client_card"):
+            if isinstance(raw.get(k), bool):
+                cfg[k] = raw[k]
+        if raw.get("mg_default_mode") in ("copy", "move"):
+            cfg["mg_default_mode"] = raw["mg_default_mode"]
+        for k in ("guide_done_version", "guide_snoozed_version"):
+            if isinstance(raw.get(k), str):
+                cfg[k] = raw[k][:32]
+        ex = raw.get("mg_extras")
+        if isinstance(ex, dict):
+            for ek in DEFAULT_MG_EXTRAS:
+                if isinstance(ex.get(ek), bool):
+                    cfg["mg_extras"][ek] = ex[ek]
     return cfg
 
 
 def save_config(cfg):
     write_json_atomic(config_path(), cfg)
+
+
+def save_settings_payload(payload):
+    """白名单校验并保存面板设置；写 config.json 后守护进程 20 秒内自动按新配置运行。"""
+    payload = payload or {}
+    src = payload.get("settings") if isinstance(payload.get("settings"), dict) else payload
+    cfg = load_config()
+    try:
+        for k in ("auto_checkin", "travel_auto_enabled", "mg_filter_local", "mg_show_tech",
+                  "mg_follow_switch", "mg_follow_relay", "ui_hide_client_card"):
+            if k in src:
+                if not isinstance(src[k], bool):
+                    raise ToolError("BAD_REQUEST", "设置项 %s 需要布尔值（开/关）" % k)
+                cfg[k] = src[k]
+        if "travel_time" in src:
+            raw_t = str(src.get("travel_time") or "").strip()
+            t = norm_hhmm(raw_t, "")
+            if not t:
+                raise ToolError("BAD_TIME", "默认时间格式不正确，请使用 HH:MM 格式（例如 08:00）")
+            cfg["travel_time"] = t
+        if "mg_default_mode" in src:
+            if src["mg_default_mode"] not in ("copy", "move"):
+                raise ToolError("BAD_REQUEST", "默认交接方式只能是 copy（复制副本）或 move（移动归属）")
+            cfg["mg_default_mode"] = src["mg_default_mode"]
+        ex = src.get("mg_extras")
+        if ex is not None:
+            if not isinstance(ex, dict):
+                raise ToolError("BAD_REQUEST", "随附内容设置格式不正确")
+            cur_ex = dict(cfg.get("mg_extras") or DEFAULT_MG_EXTRAS)
+            for ek in DEFAULT_MG_EXTRAS:
+                if ek in ex:
+                    if not isinstance(ex[ek], bool):
+                        raise ToolError("BAD_REQUEST", "随附项 %s 需要开/关值" % ek)
+                    cur_ex[ek] = ex[ek]
+            cfg["mg_extras"] = cur_ex
+        for k in ("guide_done_version", "guide_snoozed_version"):
+            if k in src and isinstance(src[k], str) and src[k]:
+                cfg[k] = src[k][:32]
+        # 显式标记优先级最高，防止 settings 里携带的旧空字符串把刚写入的标记冲掉
+        if payload.get("mark_guide_done") is True:
+            cfg["guide_done_version"] = GUIDE_VERSION
+        if payload.get("snooze_guide") is True:
+            cfg["guide_snoozed_version"] = GUIDE_VERSION
+        save_config(cfg)
+    except ToolError as e:
+        return e.to_dict()
+    except OSError as e:
+        return {"ok": False, "error": {"code": "WRITE_FAILED", "message": "保存设置失败：%s" % short(e)}}
+    _invalidate_state_cache()
+    return {"ok": True, "config": load_config(), "report": "设置已保存并生效"}
+
+
+def cmd_settings(args):
+    act = getattr(args, "settings_action", None) or "list"
+    if act in ("list", "status"):
+        cfg = load_config()
+        return emit({
+            "ok": True, "command": "settings", "action": "list", "config": cfg,
+            "report": "自动签到：%s；自动派猫：%s（默认时间 %s）" % (
+                "开启" if cfg.get("auto_checkin") else "关闭",
+                "开启" if cfg.get("travel_auto_enabled") else "关闭",
+                cfg.get("travel_time") or "08:00",
+            ),
+        }, 0)
+    if act == "set":
+        raw = getattr(args, "json_str", None) or ""
+        try:
+            data = json.loads(raw)
+        except ValueError:
+            raise ToolError("BAD_REQUEST", "--json 需要合法的 JSON 对象，例如 '{\"auto_checkin\":false}'")
+        if not isinstance(data, dict):
+            raise ToolError("BAD_REQUEST", "--json 需要是 JSON 对象")
+        res = save_settings_payload({"settings": data})
+        return emit(res, 0 if res.get("ok") else 1)
+    raise ToolError("BAD_REQUEST", "用法：settings [list] 或 settings set --json '{\"auto_checkin\":false}'")
 
 
 def _pool_entry(ctx, name, active, bound):
@@ -6999,7 +7133,7 @@ def cmd_relay_now(args):
 
     # C2/C3：合并开启 trigger_relay 的分组规则（默认尊重分组的 trigger_relay 开关；--no-follow-groups 可整体关闭）。
     fg_flag = getattr(args, "follow_groups", None)
-    follow_groups = True if fg_flag is None else bool(fg_flag)
+    follow_groups = bool(load_config().get("mg_follow_relay", True)) if fg_flag is None else bool(fg_flag)
     plan = None
     if follow_groups:
         plan = _lineage().plan_groups(trigger="relay", target_uid=target_uid, target_name=target_name, from_uid=source_uid)
@@ -8654,7 +8788,7 @@ def ui_action(payload):
         ids = [str(x) for x in (payload.get("ids") or []) if str(x).strip()]
         want_all = payload.get("all") is True
         fg_raw = payload.get("follow_groups")
-        fg = True if fg_raw is None else bool(fg_raw)
+        fg = bool(load_config().get("mg_follow_relay", True)) if fg_raw is None else bool(fg_raw)
         # 修复：不再把「未勾选」当作「全部接力」
         if not ids and not want_all and not fg:
             return {"ok": False, "error": {"code": "NO_SELECTION", "message": "请勾选要交接的对话、开启带接力跟随的分组，或显式选择「全部本地对话」；未执行任何迁移"}}
@@ -8669,6 +8803,8 @@ def ui_action(payload):
         if payload.get("allow_unverified") is True:
             argv.append("--allow-unverified")
         return _run_cli_json(argv)
+    if action == "settings_save":
+        return save_settings_payload(payload)
     if action == "relay_auto":
         enable = bool(payload.get("enable"))
         argv = ["relay", "auto", "on" if enable else "off"]
@@ -8718,6 +8854,8 @@ def _ui_proc_path():
 WEB_ASSETS = {
     "/assets/app.css": ("assets/app.css", "text/css; charset=utf-8"),
     "/assets/app.js": ("assets/app.js", "application/javascript; charset=utf-8"),
+    "/assets/settings.css": ("assets/settings.css", "text/css; charset=utf-8"),
+    "/assets/settings.js": ("assets/settings.js", "application/javascript; charset=utf-8"),
     "/assets/favicon.svg": ("assets/favicon.svg", "image/svg+xml"),
 }
 
@@ -9607,11 +9745,15 @@ def build_parser():
     p.add_argument("--all", action="store_true", help="签到全部绑定账号（含当前登录账号）")
     p.add_argument("--silent", action="store_true", help="无窗口运行模式：不打印，写入日志文件")
 
-    p = sub.add_parser("travel", help="派猫猫旅行（成长中心）：查看状态 / 手动派出 / 手动领取 / 查看内置自动状态")
+    p = sub.add_parser("settings", help="查看或修改面板设置（自动签到/派猫开关、默认时间、对话迁移偏好）")
+    p.add_argument("settings_action", nargs="?", choices=["list", "set"], default="list", help="list=查看（默认），set=修改")
+    p.add_argument("--json", dest="json_str", help='set 时的 JSON 设置项，如 {"auto_checkin":false,"travel_time":"09:30"}')
+
+    p = sub.add_parser("travel", help="派猫猫旅行（成长中心）：查看状态 / 手动派出 / 手动领取 / 自动派猫开关与时间")
     p.add_argument("travel_action", nargs="?", choices=["status", "depart", "claim", "auto"], default="status",
-                   help="status=只读状态（默认），depart=派出，claim=领取奖励，auto=查看内置自动状态")
-    p.add_argument("name", nargs="?", help="账号名；auto 模式下填 status")
-    p.add_argument("--time", dest="time", help="（保留参数，自动模式内置每日 08:00 触发）")
+                   help="status=只读状态（默认），depart=派出，claim=领取奖励，auto=自动派猫状态与开关")
+    p.add_argument("name", nargs="?", help="账号名；auto 模式下填 status/on/off")
+    p.add_argument("--time", dest="time", help="auto 模式下设置每天自动执行时间（HH:MM，如 08:00）")
 
     p = sub.add_parser("search", help="对话全文检索（跨全部账号，关键词检索用户/助手正文；供 AI 语义筛选汇总）")
     p.add_argument("query", nargs="+", help="关键词；空白分隔=同时包含，--any=任一包含")
@@ -9818,6 +9960,8 @@ def main(argv=None):
             return cmd_dashboard(args)
         if args.command == "checkin":
             return cmd_checkin(args)
+        if args.command == "settings":
+            return cmd_settings(args)
         if args.command == "travel":
             return cmd_travel(args)
         if args.command == "search":

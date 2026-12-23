@@ -1,0 +1,215 @@
+/* v1.5.0 设置面板与新手引导（仅 st- 前缀与 #stMask / #stGuideMask 作用域） */
+
+#stMask, #stGuideMask {
+  position: fixed;
+  inset: 0;
+  background: rgba(6, 12, 10, .42);
+  backdrop-filter: blur(2px);
+  -webkit-backdrop-filter: blur(2px);
+  z-index: 110;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: 20px;
+  color: var(--text);
+  font-size: 13px;
+}
+#stMask[hidden], #stGuideMask[hidden] { display: none !important; }
+#stGuideMask.st-guide-mask { z-index: 115; }
+
+#stMask .st-modal {
+  width: 760px;
+  max-width: calc(100vw - 32px);
+  max-height: min(680px, calc(100vh - 40px));
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  border-radius: 16px;
+  box-shadow: 0 24px 64px -20px rgba(0, 0, 0, .32), 0 4px 16px rgba(0, 0, 0, .10);
+  display: flex;
+  overflow: hidden;
+}
+#stMask .st-side {
+  width: 176px;
+  flex: none;
+  background: var(--surface-2);
+  border-right: 1px solid var(--line);
+  padding: 18px 12px;
+  display: flex;
+  flex-direction: column;
+  gap: 14px;
+}
+#stMask .st-side-title {
+  font-size: 14px;
+  font-weight: 650;
+  color: var(--text);
+  padding: 4px 10px;
+}
+#stMask .st-tabs {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+}
+#stMask .st-tab {
+  appearance: none;
+  border: 0;
+  background: transparent;
+  color: var(--text-2);
+  font-size: 13px;
+  font-weight: 500;
+  text-align: left;
+  padding: 10px 12px;
+  border-radius: 10px;
+  cursor: pointer;
+  transition: background .15s ease, color .15s ease;
+}
+#stMask .st-tab:hover { background: var(--surface-3); color: var(--text); }
+#stMask .st-tab.is-active,
+#stMask .st-tab[aria-selected="true"] { background: var(--brand-soft); color: var(--brand-ink); font-weight: 600; }
+
+#stMask .st-main {
+  flex: 1;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+}
+#stMask .st-head {
+  flex: none;
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 20px 22px 14px;
+  border-bottom: 1px solid var(--line);
+}
+#stMask .st-head-txt { min-width: 0; }
+#stMask .st-title { margin: 0; font-size: 16px; font-weight: 650; color: var(--text); line-height: 1.35; }
+#stMask .st-subtitle { margin: 5px 0 0; font-size: 12px; color: var(--text-3); line-height: 1.6; }
+#stMask .st-close-x { width: 32px; height: 32px; min-height: 32px; border-radius: 9px; flex: none; display: inline-flex; align-items: center; justify-content: center; }
+#stMask .st-content { flex: 1; min-height: 0; overflow-y: auto; padding: 20px 22px; }
+
+#stGuideMask .st-guide-modal {
+  width: 620px;
+  max-width: calc(100vw - 32px);
+  max-height: min(760px, calc(100vh - 40px));
+  overflow-y: auto;
+  background: var(--surface);
+  border: 1px solid var(--line-strong);
+  border-radius: 16px;
+  padding: 24px;
+  box-shadow: 0 24px 64px -20px rgba(0, 0, 0, .32), 0 4px 16px rgba(0, 0, 0, .10);
+}
+#stGuideMask .st-guide-top { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-bottom: 16px; }
+#stGuideMask .st-dots { display: flex; align-items: center; gap: 7px; }
+#stGuideMask .st-dot { width: 8px; height: 8px; border-radius: 999px; background: var(--surface-3); transition: width .2s ease, background .2s ease; }
+#stGuideMask .st-dot.is-on { width: 22px; background: var(--brand); }
+#stGuideMask .st-step-lbl { font-size: 12px; color: var(--text-3); }
+#stGuideMask .st-g-title { margin: 0 0 8px; font-size: 20px; font-weight: 700; color: var(--text); line-height: 1.35; }
+#stGuideMask .st-g-sub { margin: 0 0 12px; font-size: 13px; color: var(--text-2); line-height: 1.65; }
+#stGuideMask .st-guide-tags { display: flex; flex-wrap: wrap; gap: 8px; margin: 12px 0 18px; }
+#stGuideMask .st-guide-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  margin-top: 22px;
+  padding-top: 16px;
+  border-top: 1px solid var(--line);
+}
+#stGuideMask .st-guide-nav { display: flex; align-items: center; gap: 10px; }
+
+/* 共用内容块（限定在两个弹窗内） */
+#stMask .st-sec, #stGuideMask .st-sec { margin-bottom: 20px; }
+#stMask .st-sec:last-child, #stGuideMask .st-sec:last-child { margin-bottom: 0; }
+#stMask .st-sec-title, #stGuideMask .st-sec-title { margin: 0 0 4px; font-size: 13.5px; font-weight: 600; color: var(--text); }
+#stMask .st-sec-desc, #stGuideMask .st-sec-desc { margin: 0 0 10px; font-size: 12px; color: var(--text-3); line-height: 1.6; }
+#stMask .st-card, #stGuideMask .st-card { border: 1px solid var(--line); border-radius: 12px; background: var(--surface); padding: 0 14px; }
+#stMask .st-row, #stGuideMask .st-row { display: flex; align-items: center; justify-content: space-between; gap: 18px; padding: 14px 0; border-bottom: 1px solid var(--line); }
+#stMask .st-row:last-child, #stGuideMask .st-row:last-child { border-bottom: 0; }
+#stMask .st-row-txt, #stGuideMask .st-row-txt { flex: 1; min-width: 0; }
+#stMask .st-row-title, #stGuideMask .st-row-title { font-size: 13px; font-weight: 500; color: var(--text); line-height: 1.45; }
+#stMask .st-row-desc, #stGuideMask .st-row-desc { margin-top: 3px; font-size: 11.5px; color: var(--text-3); line-height: 1.55; }
+#stMask .st-switch, #stGuideMask .st-switch { flex: none; }
+#stMask .st-time-wrap, #stGuideMask .st-time-wrap { display: flex; align-items: center; gap: 10px; flex: none; }
+#stMask .st-time-input, #stGuideMask .st-time-input { width: 132px; min-height: 34px; height: 34px; flex: none; text-align: center; }
+#stGuideMask .st-time-note { font-size: 11.5px; color: var(--text-3); white-space: nowrap; }
+
+#stMask .st-mode-group, #stGuideMask .st-mode-group { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; margin: 6px 0 12px; }
+#stMask .st-mode-card, #stGuideMask .st-mode-card {
+  appearance: none;
+  text-align: left;
+  border: 1px solid var(--line-strong);
+  background: var(--surface);
+  border-radius: 12px;
+  padding: 12px 13px;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  gap: 5px;
+  color: var(--text);
+  transition: border-color .15s ease, background .15s ease;
+}
+#stMask .st-mode-card:hover, #stGuideMask .st-mode-card:hover { border-color: var(--brand); background: var(--surface-2); }
+#stMask .st-mode-card.is-active, #stGuideMask .st-mode-card.is-active {
+  border-color: var(--brand);
+  background: var(--brand-soft);
+  box-shadow: 0 0 0 1px var(--brand) inset;
+}
+#stMask .st-mode-title, #stGuideMask .st-mode-title { font-size: 13px; font-weight: 600; color: var(--text); }
+#stMask .st-mode-card.is-active .st-mode-title, #stGuideMask .st-mode-card.is-active .st-mode-title { color: var(--brand-ink); }
+#stMask .st-mode-desc, #stGuideMask .st-mode-desc { font-size: 11.5px; color: var(--text-3); line-height: 1.5; }
+
+#stMask .st-page-foot { display: flex; align-items: center; justify-content: space-between; gap: 12px; margin-top: 18px; padding-top: 16px; border-top: 1px solid var(--line); }
+#stMask .st-page-foot-left { display: flex; align-items: center; gap: 10px; flex-wrap: wrap; min-width: 0; }
+#stMask .st-page-foot-right { display: flex; align-items: center; gap: 10px; flex: none; }
+#stMask .st-foot {
+  flex: none;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 12px;
+  padding: 12px 22px;
+  border-top: 1px solid var(--line);
+  background: var(--surface);
+}
+#stMask .st-hint { font-size: 12px; color: var(--brand-ink); line-height: 1.5; }
+#stMask .st-placeholder { padding: 4px 0 12px; }
+
+/* 左侧入口按钮（ID 作用域，无全局污染） */
+.side-settings-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; }
+.side-settings-bar .side-ver { font-size: 11px; color: var(--text-3); font-variant-numeric: tabular-nums; white-space: nowrap; flex: none; padding-right: 2px; }
+#openSettingsBtn {
+  appearance: none;
+  flex: 1;
+  display: inline-flex;
+  align-items: center;
+  justify-content: flex-start;
+  gap: 8px;
+  min-height: 34px;
+  padding: 0 11px;
+  border: 1px solid var(--line);
+  border-radius: 10px;
+  background: var(--surface);
+  color: var(--text-2);
+  font-size: 12.5px;
+  font-weight: 500;
+  cursor: pointer;
+  transition: background .15s ease, color .15s ease, border-color .15s ease;
+}
+#openSettingsBtn:hover { background: var(--surface-2); border-color: var(--brand); color: var(--brand-ink); }
+#openSettingsBtn svg { flex: none; }
+
+@media (max-width: 720px) {
+  #stMask .st-modal { flex-direction: column; max-height: calc(100vh - 32px); }
+  #stMask .st-side { width: 100%; border-right: 0; border-bottom: 1px solid var(--line); padding: 10px 12px; gap: 8px; }
+  #stMask .st-side-title { display: none; }
+  #stMask .st-tabs { flex-direction: row; overflow-x: auto; gap: 6px; }
+  #stMask .st-tab { white-space: nowrap; flex: none; padding: 8px 11px; }
+  #stMask .st-head { padding: 14px 16px 12px; }
+  #stMask .st-content { padding: 16px; }
+  #stMask .st-foot { padding: 10px 16px; }
+  #stMask .st-mode-group, #stGuideMask .st-mode-group { grid-template-columns: 1fr; }
+  #stGuideMask .st-guide-modal { padding: 18px 16px; }
+  #stGuideMask .st-guide-foot { flex-wrap: wrap; }
+  #stGuideMask .st-time-note { display: none; }
+}

@@ -17,15 +17,15 @@
     overview: { title: "总览", sub: "积分、签到与用量一览" },
     accounts: { title: "账号与接力", sub: "绑定、切换账号，管理积分池与接力顺序" },
     insights: { title: "上下文洞察", sub: "本机全部会话的用量、构成与活动分布" },
-    migration: { title: "对话迁移", sub: "移动/复制会话、血缘护照与分组随切随迁" }
+    migration: { title: "对话迁移", sub: "把对话复制或移到另一个账号；也能设分组跟着切号一起走" }
   };
 
   var EXTRA_LABEL = {
-    spaces: "空间归属",
+    spaces: "所在空间",
     memory: "长期记忆",
-    connectors: "连接器",
-    automations: "自动化",
-    cloud_mapping: "云端映射"
+    connectors: "连接器配置",
+    automations: "定时自动化任务",
+    cloud_mapping: "云端同步"
   };
 
   function $(s, root) { return (root || document).querySelector(s); }
@@ -345,7 +345,7 @@
       if (cancelBtn.parentNode) cancelBtn.parentNode.removeChild(cancelBtn);
       req("/api/action", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "switch_cancel", op_id: W.opId }) })
         .catch(function () {});
-      updateToast(toast, "已停止等待（后台流程可能仍在进行，不会自动回滚）。可点刷新查看当前状态。", "info");
+      updateToast(toast, "已停止等待（后台流程可能仍在进行，不会自动撤销）。可点刷新查看当前状态。", "info");
     });
 
     function nextDelay() { return tries <= 12 ? 1200 : 2000; }
@@ -866,17 +866,25 @@
   };
 
   function travelFootText() {
+    var cfg = (state.data && state.data.config) || {};
     var ta = (state.data && state.data.travel_auto) || null;
-    var time = (ta && ta.time) || "08:00";
-    var bits = ["每天登录后与每日 " + time + " 自动签到并派出猫猫，约 4 小时 10 分钟后统一领取一波（不轮询接口）"];
-    if (ta && ta.pending && ta.pending.length) {
-      bits.push("待领取 " + ta.pending.length + " 个，约 " + (ta.pending[0].claim_time || "—") + " 自动领取");
+    var time = cfg.travel_time || (ta && ta.time) || "08:00";
+    var ck = cfg.auto_checkin != null ? cfg.auto_checkin !== false : (!ta || ta.auto_checkin !== false);
+    var tv = cfg.travel_auto_enabled != null ? cfg.travel_auto_enabled !== false : (!ta || ta.enabled !== false);
+    var pendN = (ta && ta.pending && ta.pending.length) || 0;
+    var pendBit = pendN ? "有 " + pendN + " 只猫在外旅行，到期仍会帮你领回" : "";
+    var main = "";
+    if (!ck && !tv) {
+      main = "自动签到和自动派猫都已关闭（总览手动按钮仍可正常使用）" + (pendBit ? "；" + pendBit : "");
+    } else if (ck && tv) {
+      main = "每天登录后和每天 " + time + " 自动签到、派猫猫出门，旅行结束（约 4 小时 10 分）后自动领取奖励";
+      if (pendBit) main += "；" + pendBit;
+    } else if (ck && !tv) {
+      main = "每天自动签到（已开启）；自动派猫已关闭（不会自动派出，已在外的猫到点仍会自动领回）";
+    } else {
+      main = "每天 " + time + " 自动派猫出门并在旅行结束后领取奖励；自动签到已关闭（可手动签到）";
     }
-    if (ta && ta.last_claim && ta.last_claim.at) {
-      bits.push("最近领取：" + (ta.last_claim.name || "账号") + " " + (ta.last_claim.report || ""));
-    }
-    bits.push("当天没领到的会在下次开机时补领；仅国内版账号支持成长中心");
-    return bits.join("；") + "。";
+    return main + "。在左下角「设置」可修改。";
   }
 
   function fmtEpoch(sec) {
@@ -1257,7 +1265,7 @@
       row.classList.add("flash");
       if (row.scrollIntoView) row.scrollIntoView({ block: "center" });
     }
-    showToast("已加入草稿：" + (hit.title || hit.id), "ok");
+    showToast("已帮你勾选：" + (hit.title || hit.id), "ok");
   }
 
   /* ---------- 渲染：账号与接力 ---------- */
@@ -1382,7 +1390,8 @@
     gPreview: null, gPreviewLoading: false, gPreviewSeq: 0, gOverrides: {},
     addPick: null, addSessions: [], addUid: "", addQuery: "",
     batches: null, batchSummary: {}, histFilter: "all", histQuery: "", highlightOp: "", rollbackRef: null,
-    relayGroups: null, relayGroupsAt: 0, pendingPassport: ""
+    relayGroups: null, relayGroupsAt: 0, pendingPassport: "",
+    showTech: false, _prefsModeTouched: false, _prefsFilterTouched: false, _prefsInitDone: false
   };
   MG.idempotencyKey = newIdemKey();
   window.__WBT_MG = MG;
@@ -1402,23 +1411,127 @@
   function confClass(c) {
     return c === "observed" ? "observed" : (c === "manifest" ? "manifest" : (c === "inferred" ? "inferred" : "unknown"));
   }
+  function plainify(text) {
+    var s = String(text == null ? "" : text);
+    if (!s) return s;
+    var pairs = [
+      ["数据库写锁检查失败", "数据库正忙，暂时无法写入"],
+      ["数据库写锁可用", "数据库状态正常"],
+      ["无法取得写锁", "暂时无法写入（数据库被占用）"],
+      ["写锁", "写入保护"],
+      ["规范化哈希一致的同族副本，幂等跳过", "内容完全相同的副本，直接跳过"],
+      ["规范化内容完全相同的副本，幂等跳过", "内容完全相同的副本，直接跳过"],
+      ["目标已有相同副本（手动跳过）", "两边内容一样（已手动跳过）"],
+      ["目标已有相同副本·移动后并存", "两边内容一样·移动后并存"],
+      ["目标有同族不同版本副本", "两边版本不同"],
+      ["目标存在同族副本", "目标已有同来源副本"],
+      ["干净落地（目标无同族副本）", "可以直接处理（目标无同来源副本）"],
+      ["干净落地", "可以处理"],
+      ["同族", "同源"],
+      ["血缘账本", "来源与版本"],
+      ["血缘护照", "来源详情"],
+      ["血缘事件", "来源记录"],
+      ["血缘", "来源"],
+      ["幂等跳过", "内容相同跳过"],
+      ["幂等/跳过", "内容相同跳过"],
+      ["幂等", "去重"],
+      ["双向分叉", "两边各不一样"],
+      ["源与目标副本已双向分叉", "两边各不一样"],
+      ["同族分叉", "两边各不一样"],
+      ["分叉", "版本不同"],
+      ["hash ", "版本号 "],
+      ["无hash", "未检查版本"],
+      ["规范化", "整理后"],
+      ["草稿共勾选", "共勾选"],
+      ["未选入草稿", "未勾选"],
+      ["并入草稿", "加入已选"],
+      ["加入草稿", "加入已选"],
+      ["草稿为空", "尚未勾选"],
+      ["草稿", "已选"],
+      ["预检", "检查"],
+      ["预演", "预览"],
+      ["会话护照", "对话详情"],
+      ["护照", "详情"],
+      ["安全回滚", "安全撤销"],
+      ["已回滚", "已撤销"],
+      ["回滚", "撤销"],
+      ["随附包", "一起带过去的数据"],
+      ["随附项", "一起带过去的数据"],
+      ["随附提醒", "其他数据提醒"],
+      ["指纹推测", "内容比对推测"],
+      ["内容指纹", "内容特征"],
+      ["指纹", "版本信息"],
+      ["克隆副本", "工具副本"],
+      ["克隆", "副本"],
+      ["登录态", "登录状态"],
+      ["E3 守卫", "云端同步确认"],
+      ["映射守卫", "云端同步确认"],
+      ["edge_sync_mapping", "云端同步"],
+      ["msg_channel", "同步通道"],
+      ["云端映射", "云端同步"],
+      ["线性先后版本", "一版比一版新"],
+      ["可快进（右侧领先）", "另一份内容更新"],
+      ["当前领先（左侧领先）", "这一份内容更新"],
+      ["快进更新", "补入新内容"],
+      ["快进", "补入"],
+      ["：ok", "：正常"],
+      [": ok", ": 正常"],
+      ["登录状态缓存状态", "登录状态"],
+      ["登录状态缓存", "登录状态"],
+      ["降级 keep_both", "改为两边都保留"],
+      ["keep_both", "两边都保留"]
+    ];
+    for (var i = 0; i < pairs.length; i++) {
+      s = s.split(pairs[i][0]).join(pairs[i][1]);
+    }
+    return s;
+  }
+  function pairStateLabel(st, fallback) {
+    var map = {
+      Identical: "完全相同",
+      FastForward: "一份领先另一份",
+      Ahead: "另一份领先",
+      Diverge: "两边各不一样",
+      Unknown: "暂时无法比较"
+    };
+    return map[st] || plainify(fallback || st);
+  }
   function confChipHtml(f) {
     var c = (f && f.origin_confidence) || "unknown";
-    var lbl = (f && f.origin_confidence_label) || { observed: "实时观测", manifest: "清单回溯", inferred: "指纹推测", unknown: "来源未知" }[c] || "来源未知";
-    return '<span class="chip conf-chip ' + confClass(c) + '">' + esc(lbl) + "</span>";
+    var lbl = (f && f.origin_confidence_label) || { observed: "实时观测", manifest: "清单回溯", inferred: "内容比对推测", unknown: "来源未知" }[c] || "来源未知";
+    return '<span class="chip conf-chip ' + confClass(c) + '">' + esc(plainify(lbl)) + "</span>";
+  }
+  function applyMigrationPrefs(cfg, force) {
+    cfg = cfg || {};
+    MG.showTech = !!cfg.mg_show_tech;
+    if (force === true || !MG._prefsModeTouched) {
+      MG.mode = cfg.mg_default_mode === "move" ? "move" : "copy";
+    }
+    if (force === true || !MG._prefsFilterTouched) {
+      MG.filter = cfg.mg_filter_local ? "local" : "all";
+    }
+    if (cfg.mg_extras && typeof cfg.mg_extras === "object") {
+      ["spaces", "memory", "connectors", "automations", "cloud_mapping"].forEach(function (k) {
+        if (cfg.mg_extras[k] != null) MG.extras[k] = !!cfg.mg_extras[k];
+      });
+    }
+    syncWbStaticControls();
+    if (state.sessions) renderSessions();
+    renderPrecheck();
+    if (state.checked && state.checked.size) schedulePrecheck(60);
   }
   function originKindText(r) {
     if (r && r.transport === "cloud") return "云端";
     var k = (r && r.origin_kind) || "";
     if (k === "copy" || (r && r.is_clone)) return "复制而来";
-    if (k === "move") return "移动归属";
-    if (k === "fast_forward") return "快进更新";
+    if (k === "move") return "移动过去";
+    if (k === "fast_forward") return "补入新内容";
     return "原始 / 直接";
   }
   function pairSid(x) { return typeof x === "string" ? x : (x && (x.sid || x.id)) || ""; }
   function kindLabel(k) {
     k = String(k || "");
-    if (k === "fast_forward") return "快进更新";
+    if (k === "fast_forward") return "补入新内容";
     if (k === "group_follow" || k === "group_manual" || k === "group_switch" || k.indexOf("group") === 0) return "分组随迁";
     if (k === "relay" || k.indexOf("relay") === 0) return "积分接力";
     if (k === "legacy_manifest") return "历史清单";
@@ -1618,14 +1731,14 @@
     if (!box) return;
     var list = MG.wbGroups || [];
     if (!list.length) {
-      box.innerHTML = '<div class="mg-mini-empty">' + (MG.wbGroups ? "暂无分组，可到「分组与随迁」新建。" : "暂无分组数据。") + "</div>";
+      box.innerHTML = '<div class="mg-mini-empty">' + (MG.wbGroups ? "暂无分组，可到「分组跟随」新建。" : "暂无分组数据。") + "</div>";
       return;
     }
     box.innerHTML = list.map(function (g) {
       var n = Number(g.local_resolved_count != null ? g.local_resolved_count : (g.resolved_members || []).length || (g.resolved_count || 0));
       return '<div class="mg-wb-grp-item">' +
         '<div class="mg-wb-grp-name" title="' + esc(g.name) + '">' + esc(g.name) + "<small>" + n + " 个本地成员 · " + (g.mode === "move" ? "移动" : "复制") + "</small></div>" +
-        '<button type="button" class="btn small ghost" data-act="mg_draft_group" data-gid="' + esc(g.group_id) + '">并入草稿</button></div>';
+        '<button type="button" class="btn small ghost" data-act="mg_draft_group" data-gid="' + esc(g.group_id) + '">加入已选</button></div>';
     }).join("");
   }
 
@@ -1633,14 +1746,14 @@
     var g = (MG.wbGroups || []).filter(function (x) { return String(x.group_id) === String(gid); })[0];
     if (!g) return;
     var mems = (g.resolved_members || []).filter(function (m) { return m && m.sid && m.transport !== "cloud"; });
-    if (!mems.length) { showToast("分组「" + g.name + "」当前没有可并入的本地成员。", "info"); return; }
+    if (!mems.length) { showToast("分组「" + g.name + "」当前没有可加入的本地成员。", "info"); return; }
     var added = 0;
     mems.forEach(function (m) { if (!state.checked.has(m.sid)) { state.checked.add(m.sid); added++; } });
     touchDraft();
     renderSessions();
     renderPrecheck();
     schedulePrecheck(20);
-    showToast("已将分组「" + g.name + "」的 " + mems.length + " 个成员并入草稿" + (added < mems.length ? "（" + (mems.length - added) + " 个已在草稿中）" : "") + "。", "ok");
+    showToast("已将分组「" + g.name + "」的 " + mems.length + " 个成员加入已选" + (added < mems.length ? "（" + (mems.length - added) + " 个之前已勾选）" : "") + "。", "ok");
   }
 
   /* ---------- 候选列表与预检 ---------- */
@@ -1736,33 +1849,33 @@
     if (it) {
       var st = it.status || "";
       var map = {
-        ready: ["ok", "干净落地"],
-        conflict: ["warm", it.relation_label ? ("目标分叉 · " + it.relation_label) : (it.status_label || "目标有分叉/不同版本")],
-        skip_identical: ["plain", "目标已有相同副本"],
-        same_content_move: ["ok", "移动后并存"],
+        ready: ["ok", MG.mode === "move" ? "可以移动" : "可以复制"],
+        conflict: ["warm", "两边版本不同"],
+        skip_identical: ["plain", "两边内容一样"],
+        same_content_move: ["ok", "移动后两边并存"],
         already_in_target: ["plain", "已在目标账号"],
-        cloud_skipped: ["cloud", "云端只读 · 跳过"],
-        same_title: ["warm", "同名不同源 · 不合并"],
-        edge_blocked: ["bad", "映射守卫 · 待确认"]
+        cloud_skipped: ["cloud", "云端会话，跳过"],
+        same_title: ["warm", "同名不同内容"],
+        edge_blocked: ["bad", "已开云端同步，需确认"]
       };
       if (it.planned_action === "blocked" || it.blocked || st === "blocked") {
-        return '<span class="mg-pill bad" title="' + esc(it.reason || it.status_label || "阻断") + '">' + esc(it.edge_mapped && MG.mode === "move" ? "映射守卫待确认" : (it.status_label || "待处理阻断")) + "</span>";
+        return '<span class="mg-pill bad" title="' + esc(plainify(it.reason || it.status_label || "暂不能处理")) + '">' + esc(it.edge_mapped && MG.mode === "move" ? "已开云端同步，需确认" : plainify(it.status_label || "暂不能处理")) + "</span>";
       }
-      var m = map[st] || ["ok", it.status_label || "可执行"];
-      return '<span class="mg-pill ' + m[0] + '" title="' + esc(it.reason || it.status_label || m[1]) + '">' + esc(m[1]) + "</span>";
+      var m = map[st] || ["ok", plainify(it.status_label || "可处理")];
+      return '<span class="mg-pill ' + m[0] + '" title="' + esc(plainify(it.reason || it.status_label || m[1])) + '">' + esc(m[1]) + "</span>";
     }
-    if (s.transport === "cloud") return '<span class="mg-pill cloud">云端只读</span>';
-    if (MG.confirmMap && s.edge_mapped && MG.mode === "move") return '<span class="mg-pill ok">已确认映射</span>';
-    return '<span class="mg-pill plain">' + (state.checked.has(s.id) ? "预检排队中" : "未选入草稿") + "</span>";
+    if (s.transport === "cloud") return '<span class="mg-pill cloud">云端会话，跳过</span>';
+    if (MG.confirmMap && s.edge_mapped && MG.mode === "move") return '<span class="mg-pill ok">已确认</span>';
+    return '<span class="mg-pill plain">' + (state.checked.has(s.id) ? "正在检查…" : "未勾选") + "</span>";
   }
 
   function rowDecHtml(sid, it) {
     if (!it || it.status !== "conflict" || !(it.allowed_decisions || []).length) return "";
     var cur = MG.decisions[sid] != null ? MG.decisions[sid] : (it.decision || it.allowed_decisions[0].value);
     var opts = it.allowed_decisions.map(function (o) {
-      return '<option value="' + esc(o.value) + '"' + (o.value === cur ? " selected" : "") + ">" + esc(o.label || o.value) + "</option>";
+      return '<option value="' + esc(o.value) + '"' + (o.value === cur ? " selected" : "") + ">" + esc(plainify(o.label || o.value)) + "</option>";
     }).join("");
-    return '<select class="select slim" data-dec-sid="' + esc(sid) + '" aria-label="冲突处理方式">' + opts + "</select>";
+    return '<select class="select slim" data-dec-sid="' + esc(sid) + '" aria-label="处理方式">' + opts + "</select>";
   }
 
   function renderSessions() {
@@ -1790,20 +1903,20 @@
         var it = MG.preMap[s.id];
         var fm = s.family || {};
         var tags = "";
-        if (s.code) tags += '<span class="mg-mono mg-small">' + esc(s.code) + "</span>";
+        if (MG.showTech && s.code) tags += '<span class="mg-mono mg-small">' + esc(s.code) + "</span>";
         if (s.transport === "cloud") tags += '<span class="chip plain">云端</span>';
         else if (s.is_clone) tags += '<span class="chip plain">副本</span>';
-        if (Number(fm.same_title_count || 0) > 1) tags += '<span class="chip warm">同名不同源</span>';
-        if (s.origin_confidence_label) tags += '<span class="chip plain">' + esc(s.origin_confidence_label) + "</span>";
+        if (Number(fm.same_title_count || 0) > 1) tags += '<span class="chip warm">同名不同内容</span>';
+        if (MG.showTech && s.origin_confidence_label) tags += '<span class="chip plain">' + esc(plainify(s.origin_confidence_label)) + "</span>";
         var meta = [];
         if (s.space) meta.push(highlight(s.space, q));
         if (s.transport !== "cloud" && s.messages != null) meta.push(esc(s.messages) + " 条消息");
-        if (s.hash_short) meta.push('<span class="mg-mono">hash ' + esc(s.hash_short) + "</span>");
+        if (MG.showTech && s.hash_short) meta.push('<span class="mg-mono">hash ' + esc(s.hash_short) + "</span>");
         if (s.updated) meta.push(esc(String(s.updated).slice(5, 16)));
         if (s.origin_history_label) meta.push(esc(s.origin_history_label));
         var key = s.logical_id || s.id;
         return '<div class="mg-cand-row' + (state.checked.has(s.id) ? " is-checked" : "") + '" data-row-sid="' + esc(s.id) + '">' +
-          '<input type="checkbox" class="chk sess-check" data-id="' + esc(s.id) + '"' + (state.checked.has(s.id) ? " checked" : "") + ' aria-label="选择该会话">' +
+          '<input type="checkbox" class="chk sess-check" data-id="' + esc(s.id) + '"' + (state.checked.has(s.id) ? " checked" : "") + ' aria-label="选择该对话">' +
           '<div class="mg-cand-body" data-act="mg_row_toggle" data-sid="' + esc(s.id) + '">' +
             '<div class="mg-cand-title-line"><span class="mg-cand-title">' + highlight(s.title || "(无标题)", q) + "</span>" + tags + "</div>" +
             (s.preview ? '<div class="mg-cand-preview">' + highlight(s.preview, q) + "</div>" : "") +
@@ -1811,7 +1924,7 @@
           "</div>" +
           '<div class="mg-cand-ops"><span data-wb-pill="' + esc(s.id) + '">' + wbPillHtml(s, it) + "</span>" +
             '<div style="display:flex;gap:4px;justify-content:flex-end;flex-wrap:wrap">' +
-              '<button type="button" class="btn small ghost" data-act="mg_passport" data-key="' + esc(key) + '">护照</button>' +
+              '<button type="button" class="btn small ghost" data-act="mg_passport" data-key="' + esc(key) + '">详情</button>' +
             "</div>" +
             '<span data-wb-decsel="' + esc(s.id) + '">' + rowDecHtml(s.id, it) + "</span>" +
           "</div></div>";
@@ -1849,11 +1962,11 @@
     var pickedVis = vis.filter(function (s) { return state.checked.has(s.id); }).length;
     var n = state.checked.size;
     var pc = $("#wbPickedChip"), dc = $("#wbDraftChip"), ca = $("#wbCheckAll"), lbl = $("#wbSelAllLbl"), cc = $("#wbCandCount");
-    if (pc) { pc.textContent = "草稿 " + n + " 项"; pc.className = "chip" + (n ? " ok" : " plain"); }
-    if (dc) dc.textContent = "草稿 " + n + " 项";
+    if (pc) { pc.textContent = "已选 " + n + " 项"; pc.className = "chip" + (n ? " ok" : " plain"); }
+    if (dc) { dc.textContent = "已选 " + n + " 项"; dc.className = "chip" + (n ? " ok" : " plain"); }
     if (ca) { ca.checked = vis.length > 0 && pickedVis === vis.length; ca.indeterminate = pickedVis > 0 && pickedVis < vis.length; }
     if (lbl) lbl.textContent = "全选当前筛选 " + vis.length + " 个";
-    if (cc) cc.textContent = (MG.query ? "匹配 " + vis.length + " / 共 " + (state.sessions || []).length : "共 " + (state.sessions || []).length) + " 个候选";
+    if (cc) cc.textContent = MG.query ? ("匹配 " + vis.length + " / 共 " + (state.sessions || []).length + " 条") : ("共 " + (state.sessions || []).length + " 条对话");
   }
 
   function buildPrecheckSpec() {
@@ -1885,7 +1998,7 @@
   function runPrecheck(force) {
     clearTimeout(MG.precheckTimer);
     if (!state.checked.size) {
-      MG.precheck = { ok: true, summary: { selected: 0, execute: 0, skip: 0, conflict: 0, cloud_skipped: 0, blocked_items: 0, identical_skip: 0, keep_both: 0 }, items: [], gates: [], blocked: true, block_reasons: ["尚未勾选会话：草稿为空，未选择不会写入任何内容"] };
+      MG.precheck = { ok: true, summary: { selected: 0, execute: 0, skip: 0, conflict: 0, cloud_skipped: 0, blocked_items: 0, identical_skip: 0, keep_both: 0 }, items: [], gates: [], blocked: true, block_reasons: ["先在左边勾选要处理的对话，没勾选不会改动任何内容"] };
       MG.preMap = {};
       MG.precheckLoading = false;
       renderPrecheck();
@@ -1902,7 +2015,7 @@
     var seq = ++MG.precheckSeq;
     MG.precheckLoading = true;
     var stEl = $("#wbPreState");
-    if (stEl) stEl.textContent = "预检中…";
+    if (stEl) stEl.textContent = "正在检查…";
     updateExecBtn();
     return postAction(Object.assign({ action: "sessions_precheck" }, buildPrecheckSpec())).then(function (d) {
       if (seq !== MG.precheckSeq) return MG.precheck;
@@ -1922,7 +2035,7 @@
       if (seq !== MG.precheckSeq) return MG.precheck;
       MG.precheckLoading = false;
       if (e && e.unauthorized) { handleUnauthorized(); return MG.precheck; }
-      MG.precheck = { ok: false, summary: { selected: state.checked.size, execute: 0, skip: 0, conflict: 0, cloud_skipped: 0 }, items: [], gates: [], blocked: true, block_reasons: ["预检请求失败：" + (e && e.message ? e.message : e)] };
+      MG.precheck = { ok: false, summary: { selected: state.checked.size, execute: 0, skip: 0, conflict: 0, cloud_skipped: 0 }, items: [], gates: [], blocked: true, block_reasons: ["检查请求失败：" + (e && e.message ? e.message : e)] };
       MG.preMap = {};
       renderPrecheck();
       renderPrecheckPills();
@@ -1930,18 +2043,27 @@
     });
   }
 
+  function precheckGateLabel(g, s) {
+    var k = String((g && g.key) || "");
+    if (k === "db_lock") return g && g.ok === false ? "数据库当前正忙" : "数据库状态正常";
+    if (k === "snapshot") return g && g.warn ? "目标账号登录已过期（不影响复制）" : "目标账号登录状态正常";
+    if (k === "switch_auth") return "切号前会自动检查登录状态";
+    if (k === "selection") return "已勾选 " + ((s && s.selected) || 0) + " 个对话，本次会处理 " + ((s && s.execute) || 0) + " 个";
+    return plainify((g && (g.label || g.key)) || "检查项");
+  }
+
   function renderPrecheck() {
     var p = MG.precheck;
     var stEl = $("#wbPreState");
-    if (stEl) stEl.textContent = MG.precheckLoading ? "预检中…" : (p && !MG.precheckLoading ? "已更新" : "");
+    if (stEl) stEl.textContent = MG.precheckLoading ? "正在检查…" : (p ? "已检查" : "");
     var s = (p && p.summary) || {};
     var sumBox = $("#wbPreSummary");
     if (sumBox) {
       var cells = [
-        [s.execute || 0, "直接执行"],
-        [s.identical_skip != null && s.skip === s.identical_skip ? s.identical_skip : (s.skip != null ? s.skip : (s.identical_skip || 0)), "幂等跳过"],
-        [s.keep_both != null ? s.keep_both : (s.conflict || 0), "分叉并存"],
-        [(s.cloud_skipped || 0), "云端/无效跳过"]
+        [s.execute || 0, "可以直接处理"],
+        [s.identical_skip != null && s.skip === s.identical_skip ? s.identical_skip : (s.skip != null ? s.skip : (s.identical_skip || 0)), "内容相同跳过"],
+        [s.keep_both != null ? s.keep_both : (s.conflict || 0), "需要你选择"],
+        [(s.cloud_skipped || 0), "其他跳过"]
       ];
       sumBox.innerHTML = cells.map(function (c) { return '<div class="c"><b>' + c[0] + "</b><span>" + c[1] + "</span></div>"; }).join("");
     }
@@ -1954,16 +2076,16 @@
       var isWarn = !isBad && (warnGate || (p.warnings || []).length > 0);
       gate.className = "mg-gate-box " + (isBad ? "is-bad" : (isWarn ? "is-warn" : "is-ok"));
       var reasons = (p && p.block_reasons) || [];
-      var title = !p ? "勾选左侧会话后自动预检" : (isBad ? "暂不可执行（已安全阻断）" : (isWarn ? "可执行（有提示需留意）" : "预检通过，可直接执行"));
+      var title = !p ? "先在左边勾选要处理的对话，会自动帮你检查" : (isBad ? "现在还不能执行" : (isWarn ? "可以执行（有提示请看一下）" : "检查通过，可以执行"));
       var html = '<div class="mg-gate-title">' + esc(title) + "</div>";
-      if (reasons.length) html += "<ul>" + reasons.slice(0, 4).map(function (r) { return "<li>" + esc(r) + "</li>"; }).join("") + "</ul>";
+      if (reasons.length) html += "<ul>" + reasons.slice(0, 4).map(function (r) { return "<li>" + esc(plainify(r)) + "</li>"; }).join("") + "</ul>";
       if (gates.length) {
         html += '<div class="mg-gate-chips">' + gates.map(function (g) {
           var cls = g.warn ? "warm" : (g.ok === false ? "danger" : "ok");
-          return '<span class="chip ' + cls + '">' + esc(g.label || g.key) + "</span>";
+          return '<span class="chip ' + cls + '" title="' + esc(plainify(g.label || "")) + '">' + esc(precheckGateLabel(g, s)) + "</span>";
         }).join("") + "</div>";
       }
-      if (p && (p.warnings || []).length) html += "<ul>" + p.warnings.slice(0, 3).map(function (w) { return "<li>" + esc(w) + "</li>"; }).join("") + "</ul>";
+      if (p && (p.warnings || []).length) html += "<ul>" + p.warnings.slice(0, 3).map(function (w) { return "<li>" + esc(plainify(w)) + "</li>"; }).join("") + "</ul>";
       gate.innerHTML = html;
       var sw = $("#wbSnapWarn");
       if (sw) {
@@ -1993,7 +2115,7 @@
         dl.innerHTML = confs.map(function (it) {
           var cur = MG.decisions[it.src_sid] != null ? MG.decisions[it.src_sid] : (it.decision || (it.allowed_decisions[0] && it.allowed_decisions[0].value));
           var opts = it.allowed_decisions.map(function (o) {
-            return '<option value="' + esc(o.value) + '"' + (o.value === cur ? " selected" : "") + ">" + esc(o.label || o.value) + "</option>";
+            return '<option value="' + esc(o.value) + '"' + (o.value === cur ? " selected" : "") + ">" + esc(plainify(o.label || o.value)) + "</option>";
           }).join("");
           return '<div class="mg-dec-item"><b title="' + esc(it.title) + '">' + esc(it.title || shortId(it.src_sid)) + '</b>' +
             '<select class="select slim" data-dec-sid="' + esc(it.src_sid) + '">' + opts + "</select></div>";
@@ -2013,7 +2135,7 @@
     var p = MG.precheck, s = (p && p.summary) || {};
     var m = Number(s.execute || 0);
     btn.disabled = !!(state.busy || MG.precheckLoading || !state.checked.size || !p || p.blocked || p.ok === false || m <= 0);
-    btn.textContent = (MG.mode === "copy" ? "执行复制" : "执行移动") + "（实写 " + m + " 项）";
+    btn.textContent = (MG.mode === "copy" ? "复制所选（" : "移动所选（") + m + " 项）";
   }
 
   /* ---------- 通用宽弹窗与确认 ---------- */
@@ -2100,30 +2222,31 @@
     if (state.busy) return;
     runPrecheck(true).then(function (p) {
       if (!p || p.ok === false || p.blocked || !p.summary || !(p.summary.execute > 0)) {
-        showToast((p && p.block_reasons && p.block_reasons[0]) || "当前预检未通过，未执行任何写入。", "err");
+        showToast(plainify((p && p.block_reasons && p.block_reasons[0]) || "当前检查未通过，没有改动任何内容。"), "err");
         renderPrecheck();
         return;
       }
       var s = p.summary || {};
       var spec = buildPrecheckSpec();
       var modeTxt = MG.mode === "copy"
-        ? '<div class="mg-banner copy"><b>复制副本：源账号保留这些对话，目标生成新副本</b>（相同内容副本自动幂等跳过）</div>'
-        : '<div class="mg-banner warn"><b>移动归属：原账号将不再显示这些对话</b>（源归属直接改为目标账号，写入前自动备份数据库）</div>';
+        ? '<div class="mg-banner copy"><b>复制后原账号仍保留这些对话；内容一样的会自动跳过</b></div>'
+        : '<div class="mg-banner warn"><b>移动后原账号列表里不再显示这些对话</b>（执行前会自动备份数据）</div>';
       var items = (p.items || []).slice().sort(function (a, b) { return (b.executable ? 1 : 0) - (a.executable ? 1 : 0); });
       var rows = items.slice(0, 8).map(function (it) {
-        var act = it.planned_action === "copy" ? "复制" : (it.planned_action === "move" ? "移动" : (it.planned_action === "skip" ? "跳过" : "阻断"));
-        return '<tr><td><b>' + esc(it.title || shortId(it.src_sid)) + '</b><span class="sub">' + esc(it.reason || it.status_label || "") + "</span></td>" +
+        var act = it.planned_action === "copy" ? "复制" : (it.planned_action === "move" ? "移动" : (it.planned_action === "skip" ? "跳过" : "暂不处理"));
+        return '<tr><td><b>' + esc(it.title || shortId(it.src_sid)) + '</b><span class="sub">' + esc(plainify(it.reason || it.status_label || "")) + "</span></td>" +
           "<td>" + esc(it.from_label || shortId(it.from_uid)) + " → " + esc(it.to_label || state.toName) + "</td>" +
           '<td><span class="chip ' + (it.planned_action === "copy" || it.planned_action === "move" ? "ok" : "plain") + '">' + act + "</span></td></tr>";
       }).join("");
+      var extrasTxt = Object.keys(extraFlags()).filter(function (k) { return extraFlags()[k]; }).map(function (k) { return EXTRA_LABEL[k] || k; }).join("、") || "无";
       var html = modeTxt +
-        '<p>路线：<b>' + esc(p.from_label || "所选来源") + " → " + esc(p.to_label || state.toName) + "</b>　草稿共勾选 " + spec.ids.length + " 项</p>" +
-        '<div class="mg-kpi4 mg-mb10"><div class="c"><b>' + (s.execute || 0) + '</b><span>直接执行</span></div><div class="c"><b>' + (s.skip || 0) + '</b><span>幂等/跳过</span></div><div class="c"><b>' + (s.conflict || 0) + '</b><span>冲突处理</span></div><div class="c"><b>' + (s.cloud_skipped || 0) + '</b><span>云端跳过</span></div></div>' +
-        '<div class="mg-table-wrap"><table class="mg-table"><thead><tr><th>会话与原因（前 8 条）</th><th>方向</th><th>计划动作</th></tr></thead><tbody>' + (rows || '<tr><td colspan="3">无明细</td></tr>') + "</tbody></table></div>" +
-        '<p class="mg-card-sub">随附项：' + Object.keys(extraFlags()).filter(function (k) { return extraFlags()[k]; }).map(function (k) { return EXTRA_LABEL[k] || k; }).join("、") + "。执行前自动备份 workbuddy.db；所有写入支持在「任务与回滚」中按批撤回（副本软删除并移入回收区，绝不硬删用户数据）。</p>";
+        '<p>方向：<b>' + esc(p.from_label || "所选来源") + " → " + esc(p.to_label || state.toName) + "</b>　共勾选 " + spec.ids.length + " 项</p>" +
+        '<div class="mg-kpi4 mg-mb10"><div class="c"><b>' + (s.execute || 0) + '</b><span>直接处理</span></div><div class="c"><b>' + (s.skip || 0) + '</b><span>内容相同跳过</span></div><div class="c"><b>' + (s.conflict || 0) + '</b><span>需选择处理</span></div><div class="c"><b>' + (s.cloud_skipped || 0) + '</b><span>其他跳过</span></div></div>' +
+        '<div class="mg-table-wrap"><table class="mg-table"><thead><tr><th>对话与原因（前 8 条）</th><th>方向</th><th>本次动作</th></tr></thead><tbody>' + (rows || '<tr><td colspan="3">无明细</td></tr>') + "</tbody></table></div>" +
+        '<p class="mg-card-sub">一起带过去的其他数据：' + esc(extrasTxt) + "。执行前会自动备份数据；之后如需撤回，可在「历史与恢复」里按批撤销（移入回收文件夹，绝不直接删除）。" + "</p>";
       mgRichConfirm({
-        title: (MG.mode === "copy" ? "确认执行复制" : "确认执行移动"), wide: true, html: html,
-        okText: "确认执行（实写 " + s.execute + " 项）", defaultCancel: true,
+        title: (MG.mode === "copy" ? "确认复制所选对话" : "确认移动所选对话"), wide: true, html: html,
+        okText: (MG.mode === "copy" ? "确认复制（" : "确认移动（") + (s.execute || 0) + " 项）", defaultCancel: true,
         onOk: function () { return performWorkbenchExecute(spec); }
       });
     });
@@ -2132,18 +2255,20 @@
   function performWorkbenchExecute(spec) {
     setBusy(true);
     var payload = Object.assign({ action: "sessions_execute", idempotency_key: MG.idempotencyKey }, spec);
-    var toast = showToast("正在写入并备份，请稍候…", "info", true);
+    var toast = showToast("正在备份并处理，请稍候…", "info", true);
     return postAction(payload).then(function (d) {
       setBusy(false);
       if (!d || !d.ok) {
-        updateToast(toast, msgOf(d), "err");
+        updateToast(toast, plainify(msgOf(d)), "err");
         runPrecheck(false);
         return false;
       }
       removeToast(toast);
       var warns = d.warnings || [];
-      showToast(msgOf(d), warns.length ? "warn" : "ok", true);
-      if (warns.length) showToast("随附提醒：" + warns.slice(0, 2).join("；"), "warn", true);
+      var copied = d.copied != null ? d.copied : 0, moved = d.moved != null ? d.moved : 0, skipped = d.skipped != null ? d.skipped : 0;
+      var doneText = "已复制 " + copied + " 个对话（原账号保留），已移动 " + moved + " 个对话，跳过 " + skipped + " 个";
+      showToast(doneText, warns.length ? "warn" : "ok", true);
+      if (warns.length) showToast("其他数据提醒：" + plainify(warns.slice(0, 2).join("；")), "warn", true);
       spec.ids.forEach(function (id) { state.checked.delete(id); });
       MG.decisions = {};
       MG.idempotencyKey = newIdemKey();
@@ -2153,16 +2278,15 @@
       loadSessions(state.fromUid, true, { silent: true });
       renderSessions();
       schedulePrecheck(80);
-      var copied = d.copied != null ? d.copied : 0, moved = d.moved != null ? d.moved : 0, skipped = d.skipped != null ? d.skipped : 0;
       openMgModal({
-        title: "迁移执行完成", wide: false,
-        html: '<div class="mg-banner info"><b>' + esc(d.report || msgOf(d)) + "</b></div>" +
-          '<div class="mg-kpi4"><div class="c"><b>' + copied + '</b><span>复制写入</span></div><div class="c"><b>' + moved + '</b><span>移动归属</span></div><div class="c"><b>' + skipped + '</b><span>跳过</span></div><div class="c"><b>' + (d.op_id ? "✓" : "—") + '</b><span>已记录批次</span></div></div>' +
+        title: "处理完成", wide: false,
+        html: '<div class="mg-banner info"><b>' + esc(doneText) + "</b></div>" +
+          '<div class="mg-kpi4"><div class="c"><b>' + copied + '</b><span>复制保留原件</span></div><div class="c"><b>' + moved + '</b><span>移动过去</span></div><div class="c"><b>' + skipped + '</b><span>跳过</span></div><div class="c"><b>' + (d.op_id ? "✓" : "—") + '</b><span>已记录历史</span></div></div>' +
           (d.manifest ? '<div class="mg-path-row"><code>' + esc(d.manifest) + "</code></div>" : "") +
-          '<p class="mg-card-sub mg-mt10">批次号 <span class="mg-mono">' + esc(d.op_id || "") + '</span> 已入库，可随时查看清单或安全回滚。</p>',
+          '<p class="mg-card-sub mg-mt10">批次号 <span class="mg-mono">' + esc(d.op_id || "") + '</span> 已记录，之后可在「历史与恢复」里查看或撤销。</p>',
         buttons: [
           { label: "关闭", cls: "btn ghost" },
-          { label: "前往任务与回滚", cls: "btn primary", onClick: function () {
+          { label: "查看历史记录", cls: "btn primary", onClick: function () {
             setView("migration");
             setMgTab("history");
           } }
@@ -2189,11 +2313,11 @@
         renderLedger();
         if (d.summary && d.summary.scanning) scheduleScanPoll();
       } else {
-        showToast(msgOf(d), "err");
+        showToast(plainify(msgOf(d)), "err");
       }
     }).catch(function (e) {
       MG.overviewLoading = false;
-      if (!(e && e.unauthorized)) showToast("读取血缘账本失败：" + e, "err");
+      if (!(e && e.unauthorized)) showToast("读取来源与版本列表失败：" + e, "err");
     });
   }
 
@@ -2212,11 +2336,11 @@
     var btn = $("#mgScanBtn");
     if (btn) btn.disabled = true;
     var line = $("#mgScanLine");
-    if (line) { line.hidden = false; line.innerHTML = '<span class="spin"></span>正在扫描并计算本地副本内容指纹…'; }
+    if (line) { line.hidden = false; line.innerHTML = '<span class="spin"></span>正在检查本地各副本的版本…'; }
     postAction({ action: "lineage_scan" }).then(function (d) {
       if (btn) btn.disabled = false;
       if (d && d.ok) {
-        showToast(d.report || "指纹扫描完成", "ok");
+        showToast(plainify(d.report || "版本检查完成"), "ok");
         MG.overviewLoading = false;
         loadOverview(true);
       } else {
@@ -2236,10 +2360,10 @@
     var s = o.summary || {}, kpis = $("#mgLedgerKpis");
     if (kpis) {
       kpis.innerHTML = [
-        ["逻辑会话族数", s.logical_count || 0, "同一来源血缘归一族"],
-        ["本地副本总数", s.replica_count || 0, "存活本地副本（不含云端 " + (s.cloud_count || 0) + "）"],
-        ["不同内容版本总数", s.version_sum || 0, "按规范化内容指纹统计"],
-        ["最大相同份数", s.max_identical || 0, "同族单版本最大副本数"]
+        ["同来源对话组数", s.logical_count || 0, "按同一来源的对话归为一组"],
+        ["本地副本总数", s.replica_count || 0, "本机现有的对话份数（不含云端 " + (s.cloud_count || 0) + " 份）"],
+        ["不同内容版本数", s.version_sum || 0, "内容不一样的版本各算一个"],
+        ["最多相同份数", s.max_identical || 0, "同一版本最多的副本份数"]
       ].map(function (c) { return '<div class="mg-kpi-cell"><span>' + c[0] + "</span><b>" + c[1] + "</b><small>" + c[2] + "</small></div>"; }).join("");
     }
     $$("#mgConfChips [data-mgconf]").forEach(function (b) {
@@ -2250,10 +2374,10 @@
     var hb = $("#mgHashBar");
     if (hb) {
       hb.hidden = !(s.unhashed_replicas > 0);
-      if (!hb.hidden) hb.innerHTML = '<span>还有 <b>' + s.unhashed_replicas + '</b> 个副本未计算内容指纹，相关分组暂按不同版本/待确认计数。</span><button type="button" class="btn small" data-act="mg_scan">立即计算指纹</button>';
+      if (!hb.hidden) hb.innerHTML = '<span>还有 <b>' + s.unhashed_replicas + '</b> 份副本尚未检查版本，暂时无法判断是否完全相同。</span><button type="button" class="btn small" data-act="mg_scan">立即检查版本</button>';
     }
     var sl = $("#mgScanLine");
-    if (sl && s.scanning) { sl.hidden = false; sl.innerHTML = '<span class="spin"></span>正在后台计算本地副本内容指纹，完成后自动刷新…'; }
+    if (sl && s.scanning) { sl.hidden = false; sl.innerHTML = '<span class="spin"></span>正在后台检查本地副本版本，完成后自动刷新…'; }
     else if (sl) sl.hidden = true;
     renderLedgerList();
   }
@@ -2271,13 +2395,13 @@
         return [f.title, f.code, f.origin_label, f.space_names && f.space_names.join(" "), ac].join(" ").toLowerCase().indexOf(q) >= 0;
       });
     }
-    if (!fams.length) { box.innerHTML = '<div class="empty">没有符合筛选条件的会话家族。</div>'; return; }
+    if (!fams.length) { box.innerHTML = '<div class="empty">这里用来看同一篇对话在哪些账号有副本、内容是否一样。当前筛选下暂无记录。</div>'; return; }
     box.innerHTML = '<div class="mg-fam-list">' + fams.map(function (f) {
       var tags = "";
-      if (f.has_divergence) tags += '<span class="chip warm">有分叉</span>';
+      if (f.has_divergence) tags += '<span class="chip warm">版本不同</span>';
       if (f.has_duplicates) tags += '<span class="chip mg-tag-copy">有重复</span>';
-      if (f.is_move_chain) tags += '<span class="chip plain">纯移动链</span>';
-      if (Number(f.same_title_count || 0) > 1) tags += '<span class="chip warm">同名不同源 ×' + f.same_title_count + "</span>";
+      if (f.is_move_chain) tags += '<span class="chip plain">只移动过</span>';
+      if (Number(f.same_title_count || 0) > 1) tags += '<span class="chip warm">同名不同内容 ×' + f.same_title_count + "</span>";
       if (f.cloud_count) tags += '<span class="chip plain">云端 ' + f.cloud_count + "</span>";
       var accts = (f.accounts || []).map(function (a) {
         return '<span class="mg-acct-pill">' + esc(a.label || shortId(a.uid)) + (a.active ? " · 当前" : "") + " ×" + (a.count || 1) + "</span>";
@@ -2285,9 +2409,9 @@
       var firstLocal = (f.replicas || []).filter(function (r) { return r.transport !== "cloud"; })[0] || (f.replicas || [])[0] || {};
       return '<article class="mg-fam-card" data-fam-code="' + esc(f.code || "") + '">' +
         '<div class="mg-fam-top"><div class="mg-fam-main"><div class="mg-fam-title-row"><span class="mg-fam-title">' + esc(f.title || "(无标题)") + '</span><span class="chip plain mg-mono">' + esc(f.code || "") + "</span>" + confChipHtml(f) + "</div>" +
-        '<div class="mg-fam-tags">' + tags + (f.origin_label ? '<span class="mg-small">' + esc(f.origin_label) + "</span>" : "") + "</div></div>" +
-        '<div class="mg-fam-acts"><button type="button" class="btn small" data-act="mg_passport" data-key="' + esc(f.logical_id || f.code || firstLocal.sid || "") + '">护照</button>' +
-        '<button type="button" class="btn small ghost" data-act="mg_family_to_wb" data-key="' + esc(f.logical_id || "") + '" data-sid="' + esc(firstLocal.sid || "") + '" data-uid="' + esc(firstLocal.uid || "") + '">在工作台处理</button></div></div>' +
+        '<div class="mg-fam-tags">' + tags + (f.origin_label ? '<span class="mg-small">' + esc(plainify(f.origin_label)) + "</span>" : "") + "</div></div>" +
+        '<div class="mg-fam-acts"><button type="button" class="btn small" data-act="mg_passport" data-key="' + esc(f.logical_id || f.code || firstLocal.sid || "") + '">详情</button>' +
+        '<button type="button" class="btn small ghost" data-act="mg_family_to_wb" data-key="' + esc(f.logical_id || "") + '" data-sid="' + esc(firstLocal.sid || "") + '" data-uid="' + esc(firstLocal.uid || "") + '">去复制/移动</button></div></div>' +
         '<div class="mg-fam-bottom"><span><b>' + (f.replica_count || 0) + "</b> 副本 · <b>" + (f.version_count || 0) + "</b> 内容版本 · 最多 <b>" + (f.max_identical || 0) + "</b> 份相同</span>" +
         '<div class="mg-fam-accts">' + accts + "</div><span>" + esc(f.latest_updated_text || "") + "</span></div></article>";
     }).join("") + "</div>";
@@ -2311,7 +2435,7 @@
       applyPendingSelect();
     });
     schedulePrecheck(80);
-    showToast("已把该家族副本加入工作台草稿。", "ok");
+    showToast("已帮你勾选：这篇对话的一个副本（可在「复制与移动」继续处理）。", "ok");
   }
 
   /* ---------- 会话护照抽屉与差异对比 ---------- */
@@ -2322,8 +2446,8 @@
     if (!mask) return;
     mask.hidden = false;
     document.body.classList.add("mg-lock-scroll");
-    $("#mgDrawerTitle").textContent = "会话护照";
-    $("#mgDrawerBody").innerHTML = '<div class="sess-loading"><span class="spin"></span>正在读取护照与血缘事件…</div>';
+    $("#mgDrawerTitle").textContent = "对话详情";
+    $("#mgDrawerBody").innerHTML = '<div class="sess-loading"><span class="spin"></span>正在读取对话详情与来源记录…</div>';
     req("/api/lineage/passport?key=" + encodeURIComponent(key)).then(function (d) {
       if (MG.passport.key !== String(key)) return;
       if (!d || !d.ok) {
@@ -2338,7 +2462,7 @@
       renderPassport();
     }).catch(function (e) {
       if (MG.passport.key !== String(key)) return;
-      $("#mgDrawerBody").innerHTML = '<div class="empty">读取护照失败：' + esc(String(e)) + "</div>";
+      $("#mgDrawerBody").innerHTML = '<div class="empty">读取详情失败：' + esc(String(e)) + "</div>";
     });
   }
 
@@ -2370,103 +2494,111 @@
     var d = MG.passport.data;
     if (!d) return;
     var f = d.family || {};
-    $("#mgDrawerTitle").textContent = "会话护照 · " + (f.title || f.code || "");
+    $("#mgDrawerTitle").textContent = "对话详情 · " + (f.title || (MG.showTech ? f.code : "") || "对话");
     var locs = (f.replicas || []).filter(function (r) { return r.transport !== "cloud"; });
     var ps = d.pair_states || [];
-    var rel = "单一副本";
+    var rel = "只有一份";
     if (locs.length >= 2) {
       var states = {};
       ps.forEach(function (p) { states[p.state] = (states[p.state] || 0) + 1; });
-      rel = states.Identical === ps.length ? "全部内容一致" : ((states.Diverge || states.Unknown) ? "存在分叉 / 差异" : "线性先后版本");
+      rel = states.Identical === ps.length ? "全部内容一致" : ((states.Diverge || states.Unknown) ? "内容存在差异" : "一版比一版新");
     }
     var groupsHtml = (d.replica_groups || []).map(function (g) {
       var rows = (g.replicas || []).map(function (r) {
+        var subBits = [];
+        if (MG.showTech && r.hash_short) subBits.push("hash " + r.hash_short);
+        subBits.push(r.transport === "cloud" ? "云端记录" : (r.messages || 0) + " 条消息");
+        if (r.updated_text) subBits.push(r.updated_text);
         return '<div class="mg-pp-rep"><span class="chip plain">' + esc(r.account_label || shortId(r.uid)) + "</span>" +
-          '<div class="mg-pp-rep-main">' + esc(r.title || "") + "<small>hash " + esc(r.hash_short || "未计算") + " · " + (r.transport === "cloud" ? "云端记录" : (r.messages || 0) + " 条消息") + " · " + esc(r.updated_text || "") + "</small></div>" +
+          '<div class="mg-pp-rep-main">' + esc(r.title || "") + "<small>" + esc(subBits.join(" · ")) + "</small></div>" +
           '<span class="chip plain">' + esc(originKindText(r)) + "</span></div>";
       }).join("");
-      return '<div class="mg-pp-group"><div class="mg-pp-group-h"><span>' + esc(g.label || (g.kind === "identical" ? "内容完全一致" : "分支 / 不同版本")) + '</span><span class="chip plain">' + (g.count || (g.replicas || []).length) + " 份</span></div>" + rows + "</div>";
+      return '<div class="mg-pp-group"><div class="mg-pp-group-h"><span>' + esc(plainify(g.label || (g.kind === "identical" ? "内容完全一致" : "不同版本"))) + '</span><span class="chip plain">' + (g.count || (g.replicas || []).length) + " 份</span></div>" + rows + "</div>";
     }).join("");
 
     var aVal = MG.passport.a, bVal = MG.passport.b;
     var repOpts = function (selSid) {
       return locs.map(function (r) {
-        return '<option value="' + esc(r.sid) + '"' + (r.sid === selSid ? " selected" : "") + '>' + esc((r.account_label || "") + " · " + (r.hash_short || "无hash") + " · " + (r.messages || 0) + " 条") + "</option>";
+        var label = (r.account_label || "") + " · " + (MG.showTech && r.hash_short ? r.hash_short + " · " : "") + (r.messages || 0) + " 条";
+        return '<option value="' + esc(r.sid) + '"' + (r.sid === selSid ? " selected" : "") + '>' + esc(label) + "</option>";
       }).join("");
     };
-    var cmpHtml = '<div class="mg-pp-cmp-box"><div class="mg-sec-title" style="margin-top:0">选择两个副本对比</div>';
+    var cmpHtml = '<div class="mg-pp-cmp-box"><div class="mg-sec-title" style="margin-top:0">对比两份内容</div>';
     if (locs.length >= 2) {
       cmpHtml += '<div class="mg-pp-cmp-grid"><label class="mini-field"><span>副本 A</span><select id="ppCmpA" class="select" data-pp-side="a">' + repOpts(aVal) + '</select></label>' +
         '<label class="mini-field"><span>副本 B</span><select id="ppCmpB" class="select" data-pp-side="b">' + repOpts(bVal) + "</select></label></div>" +
-        '<div style="margin-top:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap"><button type="button" class="btn small primary" data-act="mg_diff">对比差异</button><span class="mg-small">对比仅读取转录序列，不做任何写入</span></div>';
+        '<div style="margin-top:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap"><button type="button" class="btn small primary" data-act="mg_diff">对比差异</button><span class="mg-small">对比只读取内容，不会修改任何数据</span></div>';
       if (ps.length) {
         cmpHtml += '<div class="mg-pp-pair-chips">' + ps.slice(0, 12).map(function (p) {
-          var lbl = p.label || p.state;
+          var lbl = pairStateLabel(p.state, p.label);
           return '<button type="button" class="mg-chip" data-act="mg_pair_pick" data-a="' + esc(pairSid(p.a)) + '" data-b="' + esc(pairSid(p.b)) + '">' + esc(lbl) + "</button>";
         }).join("") + "</div>";
       }
     } else {
-      cmpHtml += '<p class="mg-card-sub">当前家族只有 ' + locs.length + " 个本地副本，暂无对比对象（至少需要 2 个本地副本）。</p>";
+      cmpHtml += '<p class="mg-card-sub">这篇对话本地只有 ' + locs.length + " 份，暂无对比对象（至少需要 2 份本地副本）。</p>";
     }
     cmpHtml += "</div>";
 
     var evs = (d.events || []).map(function (ev) {
-      return '<li class="mg-tl-item"><div class="mg-tl-meta"><span class="chip plain">' + esc(ev.type_label || ev.type || "事件") + "</span>" +
-        (ev.confidence_label ? '<span class="chip conf-chip ' + confClass(ev.confidence) + '">' + esc(ev.confidence_label) + "</span>" : "") +
+      return '<li class="mg-tl-item"><div class="mg-tl-meta"><span class="chip plain">' + esc(plainify(ev.type_label || ev.type || "记录")) + "</span>" +
+        (ev.confidence_label ? '<span class="chip conf-chip ' + confClass(ev.confidence) + '">' + esc(plainify(ev.confidence_label)) + "</span>" : "") +
         (ev.from_label || ev.to_label ? '<span class="mg-small">' + esc(ev.from_label || "—") + " → " + esc(ev.to_label || "—") + "</span>" : "") + "</div>" +
-        '<div class="mg-tl-desc">' + esc(ev.description || "") + '</div><div class="mg-tl-time">' + esc(fmtWhen(ev.at) || ev.at || "") + "</div></li>";
+        '<div class="mg-tl-desc">' + esc(plainify(ev.description || "")) + '</div><div class="mg-tl-time">' + esc(fmtWhen(ev.at) || ev.at || "") + "</div></li>";
     }).join("");
 
     var bch = (d.batches || []).map(function (b) {
       var bid = b.op_id || b.manifest_path || "";
-      return '<button type="button" class="link-btn" data-act="mg_passport_batch" data-opid="' + esc(bid) + '" title="在「任务与回滚」中查看此批次">' + esc(b.status_label || b.op_id || "批次") + " · " + esc(b.created_at ? fmtWhen(b.created_at) : "") + " →</button>";
+      return '<button type="button" class="link-btn" data-act="mg_passport_batch" data-opid="' + esc(bid) + '" title="在「历史与恢复」中查看此批次">' + esc(plainify(b.status_label || b.op_id || "批次")) + " · " + esc(b.created_at ? fmtWhen(b.created_at) : "") + " →</button>";
     }).join("");
 
-    var html = '<div class="mg-fam-title-row"><h3 style="font-size:16px;font-weight:650">' + esc(f.title || "(无标题)") + '</h3><span class="chip plain mg-mono">' + esc(f.code || "") + "</span>" + confChipHtml(f) + "</div>" +
-      (f.origin_label ? '<p class="mg-card-sub mg-mt10">' + esc(f.origin_label) + "</p>" : "") +
+    var html = '<div class="mg-fam-title-row"><h3 style="font-size:16px;font-weight:650">' + esc(f.title || "(无标题)") + '</h3>' + (f.code ? '<span class="chip plain mg-mono">' + esc(f.code) + "</span>" : "") + confChipHtml(f) + "</div>" +
+      (f.origin_label ? '<p class="mg-card-sub mg-mt10">' + esc(plainify(f.origin_label)) + "</p>" : "") +
       '<div class="mg-pp-metrics"><div class="mg-pp-metric"><span>本地副本数（云端另计 ' + (f.cloud_count || 0) + '）</span><b>' + (f.replica_count != null ? f.replica_count : locs.length) + '</b></div>' +
       '<div class="mg-pp-metric"><span>不同内容版本数</span><b>' + (f.version_count || 0) + '</b></div><div class="mg-pp-metric"><span>关系结论</span><b>' + esc(rel) + "</b></div></div>" +
-      '<div class="mg-pp-sec"><h4>副本分组（' + (d.replica_groups || []).length + ' 组）</h4>' + (groupsHtml || '<div class="mg-mini-empty">暂无副本记录</div>') + cmpHtml + "</div>" +
-      (d.notes && d.notes.length ? '<div class="mg-banner warn mg-mt10">' + d.notes.map(function (n) { return "<div>" + esc(n) + "</div>"; }).join("") + "</div>" : "") +
-      '<div class="mg-pp-sec"><h4>流转时间线（新 → 旧）</h4><ul class="mg-tl">' + (evs || '<li class="mg-mini-empty">暂无流转事件</li>') + "</ul></div>" +
-      (bch ? '<div class="mg-pp-sec"><h4>关联批次</h4><div class="mg-link-list">' + bch + "</div></div>" : "");
+      '<div class="mg-pp-sec"><h4>有哪些相同的版本（' + (d.replica_groups || []).length + ' 组）</h4>' + (groupsHtml || '<div class="mg-mini-empty">暂无副本记录</div>') + cmpHtml + "</div>" +
+      (d.notes && d.notes.length ? '<div class="mg-banner warn mg-mt10">' + d.notes.map(function (n) { return "<div>" + esc(plainify(n)) + "</div>"; }).join("") + "</div>" : "") +
+      '<div class="mg-pp-sec"><h4>来源与操作记录（新 → 旧）</h4><ul class="mg-tl">' + (evs || '<li class="mg-mini-empty">暂无操作记录</li>') + "</ul></div>" +
+      (bch ? '<div class="mg-pp-sec"><h4>相关记录</h4><div class="mg-link-list">' + bch + "</div></div>" : "");
     $("#mgDrawerBody").innerHTML = html;
     enhanceSelectsIn($("#mgDrawerBody"));
   }
 
   function runLineageDiff() {
     var a = MG.passport.a, b = MG.passport.b;
-    if (!a || !b) { showToast("请选择两个本地副本进行对比。", "err"); return; }
-    if (a === b) { showToast("请分别选择两个不同的副本。", "err"); return; }
+    if (!a || !b) { showToast("请选择两份本地副本进行对比。", "err"); return; }
+    if (a === b) { showToast("请分别选择两份不同的副本。", "err"); return; }
     openMgModal({
-      title: "副本差异对比", wide: true,
-      html: '<div class="sess-loading"><span class="spin"></span>正在逐条比对规范化消息序列…</div>',
+      title: "内容差异对比", wide: true,
+      html: '<div class="sess-loading"><span class="spin"></span>正在逐条比对消息内容…</div>',
       buttons: [{ label: "关闭", cls: "btn ghost" }]
     });
     postAction({ action: "lineage_diff", a: a, b: b }).then(function (d) {
       if (!$("#mgModal").classList.contains("show")) return;
       if (!d || !d.ok) {
-        $("#mgModalBody").innerHTML = '<div class="mg-banner danger">' + esc(msgOf(d)) + "</div>";
+        $("#mgModalBody").innerHTML = '<div class="mg-banner danger">' + esc(plainify(msgOf(d))) + "</div>";
         return;
       }
       var st = d.state || "Unknown";
-      var stLabel = d.state_label || { Identical: "完全一致", FastForward: "B 可快进（B 领先）", Ahead: "A 可快进（A 领先）", Diverge: "同族分叉", Unknown: "来源未知 / 证据不足" }[st] || st;
-      var html = '<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px"><span class="mg-state-badge ' + esc(st) + '">' + esc(st) + '</span><b style="color:var(--text)">' + esc(stLabel) + '</b></div>' +
-        (d.summary_text ? '<p style="color:var(--text)">' + esc(d.summary_text) + "</p>" : "");
+      var stLabel = pairStateLabel(st, d.state_label);
+      var html = '<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px"><span class="mg-state-badge ' + esc(st) + '">' + esc(stLabel) + '</span></div>' +
+        (d.summary_text ? '<p style="color:var(--text)">' + esc(plainify(d.summary_text)) + "</p>" : "");
       var aInfo = d.a || {}, bInfo = d.b || {};
-      html += '<div class="mg-table-wrap"><table class="mg-table"><thead><tr><th>对比方</th><th>账号 / 会话</th><th>指纹 / 条数</th></tr></thead><tbody>' +
-        "<tr><td><b>A</b></td><td>" + esc(aInfo.account_label || "") + " · " + esc(aInfo.title || shortId(aInfo.sid)) + '</td><td><span class="mg-mono">' + esc(aInfo.hash_short || "—") + "</span> · " + (aInfo.messages || aInfo.entries || 0) + " 条</td></tr>" +
-        "<tr><td><b>B</b></td><td>" + esc(bInfo.account_label || "") + " · " + esc(bInfo.title || shortId(bInfo.sid)) + '</td><td><span class="mg-mono">' + esc(bInfo.hash_short || "—") + "</span> · " + (bInfo.messages || bInfo.entries || 0) + " 条</td></tr></tbody></table></div>";
+      var sideCell = function (info) {
+        return (MG.showTech && info.hash_short ? '<span class="mg-mono">' + esc(info.hash_short) + "</span> · " : "") + (info.messages || info.entries || 0) + " 条消息";
+      };
+      html += '<div class="mg-table-wrap"><table class="mg-table"><thead><tr><th>对比方</th><th>账号 / 对话</th><th>条数</th></tr></thead><tbody>' +
+        "<tr><td><b>A</b></td><td>" + esc(aInfo.account_label || "") + " · " + esc(aInfo.title || shortId(aInfo.sid)) + "</td><td>" + sideCell(aInfo) + "</td></tr>" +
+        "<tr><td><b>B</b></td><td>" + esc(bInfo.account_label || "") + " · " + esc(bInfo.title || shortId(bInfo.sid)) + "</td><td>" + sideCell(bInfo) + "</td></tr></tbody></table></div>";
 
       if (st === "Identical") {
-        html += '<div class="mg-banner info" style="font-size:14px;text-align:center;padding:18px">两份副本规范化内容完全一致（共 ' + (d.common_prefix != null ? d.common_prefix : (aInfo.entries || aInfo.messages || 0)) + " 条规范化记录）· 无需任何处理</div>";
+        html += '<div class="mg-banner info" style="font-size:14px;text-align:center;padding:18px">两份内容完全一致（共 ' + (d.common_prefix != null ? d.common_prefix : (aInfo.entries || aInfo.messages || 0)) + " 条记录）· 无需任何处理</div>";
       } else if (st === "Unknown") {
-        html += '<div class="mg-banner danger"><b>证据不足或跨族同名不同源：禁止任何自动覆盖/快进。</b><br>只能人工查看下方摘录，或在「血缘账本」中确认来源后再处理。</div>';
+        html += '<div class="mg-banner danger"><b>暂时无法确认两份内容的关系：不会自动覆盖或合并。</b><br>只能人工查看下方摘录，或到「来源与版本」确认来源后再处理。</div>';
       } else {
         var samples = (d.common_samples || []).slice(0, 3).map(function (m) {
           return '<div class="mg-diff-msg"><div class="mg-diff-msg-head">' + roleChip(m.role) + "<span>" + esc(m.at || "") + "</span></div><div class=\"mg-diff-msg-txt\">" + esc(m.text || "") + "</div></div>";
         }).join("");
-        html += '<details class="mg-fold"><summary>共同前缀 ' + (d.common_prefix || 0) + " 条规范化记录（点击展开抽样示例）</summary>" + (samples || '<div class="mg-mini-empty">无抽样内容</div>') + "</details>";
+        html += '<details class="mg-fold"><summary>共同部分记录 ' + (d.common_prefix || 0) + " 条（点击展开抽样示例）</summary>" + (samples || '<div class="mg-mini-empty">无抽样内容</div>') + "</details>";
       }
       if (st !== "Identical") {
         var uniq = function (arr) {
@@ -2488,22 +2620,15 @@
         var aheadIsA = d.ahead_side !== "b"; // 'a' 表示 A 领先
         var fromR = aheadIsA ? aInfo : bInfo, toR = aheadIsA ? bInfo : aInfo;
         var fromSid = aheadIsA ? a : b, toSid = aheadIsA ? b : a;
-        var dirText = (aheadIsA ? "用 A 更新 B" : "用 B 更新 A") + "（" + (fromR.account_label || "") + " → " + (toR.account_label || "") + "）";
+        var dirText = (aheadIsA ? "把 A 的新内容补到 B" : "把 B 的新内容补到 A") + "（" + (fromR.account_label || "") + " → " + (toR.account_label || "") + "）";
         var ffBtn = document.createElement("button");
         ffBtn.type = "button"; ffBtn.className = "btn primary"; ffBtn.id = "mgFfBtn";
-        ffBtn.textContent = "快进更新落后副本（先备份 JSONL）";
+        ffBtn.textContent = "把领先的新内容补到另一份";
         ffBtn.addEventListener("click", function () { runFastForward(fromSid, toSid, dirText); });
         foot.appendChild(ffBtn);
-        var dirLine = document.createElement("p");
-        dirLine.className = "mg-card-sub";
-        dirLine.style.width = "100%";
-        dirLine.textContent = "快进方向：" + dirText + "；源为 " + (aheadIsA ? "A" : "B") + "，目标为 " + (aheadIsA ? "B" : "A") + "，只追加缺失尾部，不改写公共前缀。";
-        foot.parentNode.insertBefore(dirLine, foot);
-        setTimeout(function () { if (dirLine.parentNode) dirLine.parentNode.removeChild(dirLine); }, 0);
-        // 将方向说明直接放进 modalBody 末尾，避免生命周期残留
         var noteP = document.createElement("p");
         noteP.className = "mg-card-sub mg-mt10";
-        noteP.textContent = "可安全快进：" + dirText + "。仅追加领先方尾部多出的消息，写入前先备份目标 JSONL。";
+        noteP.textContent = "方向：" + dirText + "。只会把多出来的新消息补到另一份末尾，写入前会先备份原文件。";
         $("#mgModalBody").appendChild(noteP);
       }
     }).catch(function (e) {
@@ -2517,23 +2642,23 @@
   }
 
   function runFastForward(fromSid, toSid, dirText) {
-    uiConfirm("确认执行快进更新？\n\n方向：" + dirText + "\n\n操作会先备份落后副本的 JSONL 文件，再把领先副本多出的消息追加到目标文件末尾。完成后可在「任务与回滚」中回滚本批次。", "确认快进更新", { danger: true }).then(function (ok) {
+    uiConfirm("确认把较新的内容补到另一份吗？\n\n方向：" + dirText + "\n\n操作会先备份另一份的原始文件，再把多出的新消息补到末尾。完成后可在「历史与恢复」中撤销本次操作。", "确认同步新内容", { danger: true }).then(function (ok) {
       if (!ok) return;
-      var t = showToast("正在备份并执行快进…", "info", true);
+      var t = showToast("正在备份并同步新内容…", "info", true);
       postAction({ action: "lineage_fast_forward", from_sid: fromSid, to_sid: toSid }).then(function (d) {
         if (d && d.ok) {
-          updateToast(t, msgOf(d), "ok");
+          updateToast(t, plainify(msgOf(d)), "ok");
           closeMgModal(true);
           var key = MG.passport.loadedKey || MG.passport.key;
           if (key) openPassportDrawer(key);
           if (MG.overview) { MG.overviewLoading = false; loadOverview(true); }
           MG.batches = null;
         } else {
-          updateToast(t, msgOf(d), "err");
+          updateToast(t, plainify(msgOf(d)), "err");
         }
       }).catch(function (e) {
         if (e && e.unauthorized) return handleUnauthorized();
-        updateToast(t, "快进请求失败：" + e, "err");
+        updateToast(t, "同步新内容失败：" + e, "err");
       });
     });
   }
@@ -2577,7 +2702,7 @@
     var box = $("#grpList");
     if (!box) return;
     if (!MG.groups.length) {
-      box.innerHTML = '<div class="mg-mini-empty">' + (MG.groupsLoaded ? "还没有分组。点上方「新建分组」创建第一个随切随迁规则。" : "正在加载分组…") + "</div>";
+      box.innerHTML = '<div class="mg-mini-empty">' + (MG.groupsLoaded ? "还没有分组。点上方「新建分组」创建第一个跟随规则。" : "正在加载分组…") + "</div>";
       return;
     }
     box.innerHTML = MG.groups.map(function (g) {
@@ -2639,42 +2764,42 @@
     var mems = g.resolved_members || [];
     var memHtml = mems.length ? mems.map(function (m) {
       return '<div class="mg-ge-mem"><div class="mg-ge-mem-main"><b>' + esc(m.title || shortId(m.sid)) + '</b><small>' + esc(m.account_label || shortId(m.uid)) + (m.space ? " · " + esc(m.space) : "") + "</small></div>" +
-        '<button type="button" class="btn small ghost" data-act="mg_passport" data-key="' + esc(m.sid) + '">护照</button>' +
+        '<button type="button" class="btn small ghost" data-act="mg_passport" data-key="' + esc(m.sid) + '">详情</button>' +
         '<button type="button" class="btn small danger-ghost" data-act="mg_grp_remove_member" data-sid="' + esc(m.sid) + '">移出</button></div>';
-    }).join("") : '<div class="mg-mini-empty">暂无钉选成员。可「添加会话到组」或填写下方动态条件。</div>';
+    }).join("") : '<div class="mg-mini-empty">还没有手动指定的成员。可点「添加对话到组」，或填写下方筛选条件自动匹配。</div>';
 
     box.innerHTML =
       '<div class="mg-ge-head"><div style="flex:1;min-width:180px"><label class="mini-field"><span>分组名称（1–40 字）</span><input class="input" id="geName" data-ge-name="1" value="' + esc(g.name) + '" maxlength="40"></label></div>' +
       '<div style="display:flex;flex-direction:column;align-items:flex-end;gap:6px"><span class="mg-dirty-pill' + (MG.gDirty ? " is-dirty" : "") + '" id="geDirtyHint">' + (MG.gDirty ? "有未保存修改" : "已保存") + '</span>' +
       '<label class="switch" title="启用此分组"><input type="checkbox" data-ge="enabled"' + (g.enabled !== false ? " checked" : "") + '><span></span></label></div></div>' +
       '<div class="mg-ge-row2 mg-mb10">' +
-        '<label class="mini-field"><span>随迁模式</span><select class="select" data-ge="mode"><option value="copy"' + (g.mode !== "move" ? " selected" : "") + '>复制副本（源保留）</option><option value="move"' + (g.mode === "move" ? " selected" : "") + '>移动归属（源不再显示）</option></select></label>' +
-        '<label class="mini-field"><span>目标策略</span><select class="select" data-ge="target_policy"><option value="to_target"' + (g.target_policy !== "fixed" && g.target_policy !== "next_pool" ? " selected" : "") + '>跟随本次切号目标</option><option value="fixed"' + (g.target_policy === "fixed" ? " selected" : "") + '>固定绑定账号</option><option value="next_pool"' + (g.target_policy === "next_pool" ? " selected" : "") + '>跟随积分池下一站</option></select></label>' +
+        '<label class="mini-field"><span>跟随方式</span><select class="select" data-ge="mode"><option value="copy"' + (g.mode !== "move" ? " selected" : "") + '>复制副本（原账号保留）</option><option value="move"' + (g.mode === "move" ? " selected" : "") + '>移动过去（原账号不再显示）</option></select></label>' +
+        '<label class="mini-field"><span>跟到哪个账号</span><select class="select" data-ge="target_policy"><option value="to_target"' + (g.target_policy !== "fixed" && g.target_policy !== "next_pool" ? " selected" : "") + '>跟随本次切号目标</option><option value="fixed"' + (g.target_policy === "fixed" ? " selected" : "") + '>固定绑定账号</option><option value="next_pool"' + (g.target_policy === "next_pool" ? " selected" : "") + '>跟随积分池下一站</option></select></label>' +
       "</div>" +
       '<div class="mg-mb10" id="geFixedWrap"' + (g.target_policy === "fixed" ? "" : " hidden") + '><label class="mini-field"><span>固定目标账号（已绑定）</span><select class="select" data-ge="fixed_target_uid">' + (fixedOpts || '<option value="">无可用绑定账号</option>') + "</select></label></div>" +
-      '<div class="mg-sec-title">成员与动态条件（手动排除优先于包含规则）</div>' +
-      '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:7px;flex-wrap:wrap"><span class="mg-card-sub">已解析本地成员 ' + (g.local_resolved_count != null ? g.local_resolved_count : mems.length) + " 个 · 钉选 " + (g.member_sids || []).length + " · 排除 " + (g.excluded_sids || []).length + '</span><button type="button" class="btn small" data-act="mg_grp_add_member">添加会话到组</button></div>' +
+      '<div class="mg-sec-title">组里包含哪些对话（手动排除优先）</div>' +
+      '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:7px;flex-wrap:wrap"><span class="mg-card-sub">已选 ' + (g.member_sids || []).length + " 个 · 手动排除 " + (g.excluded_sids || []).length + " 个（按条件共匹配 " + (g.local_resolved_count != null ? g.local_resolved_count : mems.length) + ' 个）</span><button type="button" class="btn small" data-act="mg_grp_add_member">添加对话到组</button></div>' +
       '<div class="mg-ge-mem-list" id="geMembers">' + memHtml + "</div>" +
       '<div class="mg-ge-row2 mg-mt10">' +
         '<label class="mini-field"><span>空间名称包含</span><input class="input" data-ge-filter="space" value="' + esc(g.filter.space) + '" placeholder="如：工作空间（可留空）"></label>' +
         '<label class="mini-field"><span>标题 / 关键词包含</span><input class="input" data-ge-filter="keyword" value="' + esc(g.filter.keyword) + '" placeholder="如：周报（可留空）"></label>' +
       "</div>" +
-      '<div class="mg-sec-title">触发器与冲突处理</div>' +
+      '<div class="mg-sec-title">什么时候跟随、不一样时怎么办</div>' +
       '<div class="mg-ge-switches">' +
-        '<div class="mg-ge-sw-item"><div>手动切号时跟随<small>账号卡点击切换时预演</small></div><label class="switch"><input type="checkbox" data-ge="trigger_manual"' + (g.trigger_manual ? " checked" : "") + '><span></span></label></div>' +
-        '<div class="mg-ge-sw-item"><div>积分接力时跟随<small>接力交接时自动并入</small></div><label class="switch"><input type="checkbox" data-ge="trigger_relay"' + (g.trigger_relay ? " checked" : "") + '><span></span></label></div>' +
+        '<div class="mg-ge-sw-item"><div>手动切号时带上<small>切换账号前会先给你看会带哪些</small></div><label class="switch"><input type="checkbox" data-ge="trigger_manual"' + (g.trigger_manual ? " checked" : "") + '><span></span></label></div>' +
+        '<div class="mg-ge-sw-item"><div>积分接力时带上<small>积分接力交接时自动一起带过去</small></div><label class="switch"><input type="checkbox" data-ge="trigger_relay"' + (g.trigger_relay ? " checked" : "") + '><span></span></label></div>' +
       "</div>" +
-      '<label class="mini-field mg-mt10"><span>冲突策略（目标有同族副本时）</span><select class="select" data-ge="conflict_policy">' +
-        '<option value="pause"' + (g.conflict_policy === "pause" ? " selected" : "") + ">暂停询问（默认，切号前拦截）</option>" +
-        '<option value="skip_identical"' + (g.conflict_policy === "skip_identical" ? " selected" : "") + ">相同跳过 / 分叉再问</option>" +
-        '<option value="keep_both"' + (g.conflict_policy === "keep_both" ? " selected" : "") + ">分叉并存保留</option>" +
-        '<option value="overwrite_clone"' + (g.conflict_policy === "overwrite_clone" ? " selected" : "") + ">仅覆盖本工具克隆副本</option></select></label>" +
-      '<div class="mg-sec-title">随附包开关</div>' +
+      '<label class="mini-field mg-mt10"><span>两边内容不一样时默认怎么处理</span><select class="select" data-ge="conflict_policy">' +
+        '<option value="pause"' + (g.conflict_policy === "pause" ? " selected" : "") + ">先暂停问我（推荐，切号前提示）</option>" +
+        '<option value="skip_identical"' + (g.conflict_policy === "skip_identical" ? " selected" : "") + ">内容一样就跳过，不一样再问</option>" +
+        '<option value="keep_both"' + (g.conflict_policy === "keep_both" ? " selected" : "") + ">两边都保留</option>" +
+        '<option value="overwrite_clone"' + (g.conflict_policy === "overwrite_clone" ? " selected" : "") + ">只覆盖本工具复制的副本</option></select></label>" +
+      '<div class="mg-sec-title">一起带过去的其他数据</div>' +
       '<div class="mg-ge-switches">' +
-        geExtraSw("spaces", "空间映射", "同名空间复用/创建", g.extras.spaces) +
-        geExtraSw("connectors", "连接器", "合并连接器配置", g.extras.connectors) +
-        geExtraSw("memory", "长期记忆", "合并记忆文件", g.extras.memory) +
-        geExtraSw("automations", "自动化（防重复调度）", "默认关闭，谨慎开启", g.extras.automations) +
+        geExtraSw("spaces", "所在空间", "目标没有同名空间时自动新建", g.extras.spaces) +
+        geExtraSw("connectors", "连接器配置", "合并目标已有的连接器", g.extras.connectors) +
+        geExtraSw("memory", "长期记忆", "合并长期记忆文件", g.extras.memory) +
+        geExtraSw("automations", "定时自动化任务", "默认关闭，谨慎开启", g.extras.automations) +
       "</div>" +
       '<div class="mg-ge-actions">' + (g.group_id ? '<button type="button" class="btn danger-ghost small" data-act="mg_grp_del" data-gid="' + esc(g.group_id) + '">删除分组</button>' : "<span></span>") +
       '<div class="mg-ge-actions-r"><button type="button" class="btn small ghost" data-act="mg_grp_reload">放弃未保存修改</button>' +
@@ -2692,9 +2817,9 @@
     var mems = g.resolved_members || [];
     el.innerHTML = mems.length ? mems.map(function (m) {
       return '<div class="mg-ge-mem"><div class="mg-ge-mem-main"><b>' + esc(m.title || shortId(m.sid)) + '</b><small>' + esc(m.account_label || shortId(m.uid)) + "</small></div>" +
-        '<button type="button" class="btn small ghost" data-act="mg_passport" data-key="' + esc(m.sid) + '">护照</button>' +
+        '<button type="button" class="btn small ghost" data-act="mg_passport" data-key="' + esc(m.sid) + '">详情</button>' +
         '<button type="button" class="btn small danger-ghost" data-act="mg_grp_remove_member" data-sid="' + esc(m.sid) + '">移出</button></div>';
-    }).join("") : '<div class="mg-mini-empty">暂无成员，点击「添加会话到组」选择会话。</div>';
+    }).join("") : '<div class="mg-mini-empty">暂无成员，点击「添加对话到组」选择对话。</div>';
   }
 
   function markGroupDirty() {
@@ -2830,7 +2955,7 @@
       var inGrp = memSids.has(s.id);
       var ck = MG.addPick.has(s.id) || inGrp;
       return '<label class="mg-relay-item" style="padding:8px 0"><input type="checkbox" class="chk" data-ga-sid="' + esc(s.id) + '"' + (ck ? " checked" : "") + (inGrp ? " disabled" : "") + ">" +
-        '<span title="' + esc(s.title) + '">' + esc(s.title || "(无标题)") + (inGrp ? "（已在钉选中）" : "") + '</span><small>' + esc(s.space || "") + "</small></label>";
+        '<span title="' + esc(s.title) + '">' + esc(s.title || "(无标题)") + (inGrp ? "（已在组里）" : "") + '</span><small>' + esc(s.space || "") + "</small></label>";
     }).join("") : '<div class="empty">没有匹配的本地会话</div>';
     var c = $("#gaCount");
     if (c) c.textContent = "共 " + MG.addSessions.length + " 个本地会话，当前列表 " + rows.length + " 个 · 已选 " + MG.addPick.size + " 个";
@@ -2886,7 +3011,7 @@
 
   function renderGroupPreviewPlaceholder() {
     var out = $("#grpPreviewOut"), rb = $("#grpRunBtn");
-    if (out) out.innerHTML = '<div class="mg-mini-empty">点击「计算预演」查看命中组与去重后明细（0 写入）。若有未保存修改会先自动保存。</div>';
+    if (out) out.innerHTML = '<div class="mg-mini-empty">选好条件后点「看看会带哪些」预览结果（不会改动任何数据）</div>';
     if (out) enhanceSelectsIn(out);
     if (rb) rb.disabled = true;
   }
@@ -2910,22 +3035,22 @@
     var doReq = function () {
       var spec = groupPreviewSpec();
       if (!spec.target_uid && !spec.target_name) {
-        if (!opts.silent) showToast("请先选择预演目标账号。", "err");
+        if (!opts.silent) showToast("请先选择预览的目标账号。", "err");
         return Promise.resolve();
       }
       var seq = ++MG.gPreviewSeq;
       MG.gPreviewLoading = true;
-      if (!opts.silent) $("#grpPreviewOut").innerHTML = '<div class="sess-loading"><span class="spin"></span>正在计算分组预演…</div>';
+      if (!opts.silent) $("#grpPreviewOut").innerHTML = '<div class="sess-loading"><span class="spin"></span>正在计算会带哪些对话…</div>';
       return postAction(Object.assign({ action: "groups_preview" }, spec)).then(function (d) {
         if (seq !== MG.gPreviewSeq) return;
         MG.gPreviewLoading = false;
-        MG.gPreview = (d && d.ok) ? d : { ok: false, summary: {}, items: [], blocked_reason: msgOf(d), can_execute: false };
+        MG.gPreview = (d && d.ok) ? d : { ok: false, summary: {}, items: [], blocked_reason: plainify(msgOf(d)), can_execute: false };
         renderGroupPreview();
       }).catch(function (e) {
         if (seq !== MG.gPreviewSeq) return;
         MG.gPreviewLoading = false;
         if (e && e.unauthorized) return handleUnauthorized();
-        MG.gPreview = { ok: false, summary: {}, items: [], blocked_reason: "预演请求失败：" + e, can_execute: false };
+        MG.gPreview = { ok: false, summary: {}, items: [], blocked_reason: "预览请求失败：" + e, can_execute: false };
         renderGroupPreview();
       });
     };
@@ -2948,43 +3073,52 @@
     }).join("");
     var rows = (p.items || []).map(function (it) {
       var stCls = it.planned_action === "blocked" ? "bad" : (it.planned_action === "skip" ? "plain" : "ok");
-      var stTxt = it.status_label || (it.planned_action === "skip" ? "跳过" : (it.item_mode === "move" ? "移动" : "复制"));
+      var stMap = {
+        "冲突待确认（暂停）": "请选择处理方式",
+        "目标有同族不同版本副本": "两边版本不同",
+        "并存复制（已确认）": "并存复制（已选好）",
+        "并存移动（已确认）": "并存移动（已选好）",
+        "覆盖克隆副本（已确认）": "覆盖副本（已选好）",
+        "干净落地": "可以直接处理"
+      };
+      var rawSt = it.status_label || "";
+      var stTxt = stMap[rawSt] || plainify(rawSt || (it.planned_action === "skip" ? "跳过" : (it.item_mode === "move" ? "移动" : "复制")));
       var ctrl = "";
       var showOvSel = (it.status === "conflict" || it.decision === "ask" || MG.gOverrides[it.src_sid] != null) && it.status !== "skip_identical";
       if (showOvSel) {
         var cur = MG.gOverrides[it.src_sid] != null ? MG.gOverrides[it.src_sid] : (it.decision || "");
         ctrl = '<select class="select slim" data-gov-sid="' + esc(it.src_sid) + '">' +
           '<option value=""' + (cur === "" ? " selected" : "") + '>请选择处理方式</option>' +
-          '<option value="keep_both"' + (cur === "keep_both" ? " selected" : "") + '>并存保留</option>' +
+          '<option value="keep_both"' + (cur === "keep_both" ? " selected" : "") + '>两边都保留</option>' +
           '<option value="skip"' + (cur === "skip" ? " selected" : "") + '>本次跳过</option>' +
-          (cur === "overwrite_clone" ? '<option value="overwrite_clone" selected>覆盖克隆副本</option>' : "") + "</select>";
+          (cur === "overwrite_clone" ? '<option value="overwrite_clone" selected>覆盖工具副本</option>' : "") + "</select>";
       }
       return '<div class="mg-gp-item"><div class="mg-gp-item-top"><span class="chip ' + stCls + '">' + esc(stTxt) + '</span><span class="chip ' + (it.item_mode === "move" ? "warm" : "plain") + '">' + (it.item_mode === "move" ? "移动" : "复制") + "</span>" +
         (it.group_names || []).map(function (n) { return '<span class="chip plain">' + esc(n) + "</span>"; }).join("") + "</div>" +
         '<div class="mg-gp-item-t">' + esc(it.title || shortId(it.src_sid)) + "</div>" +
         '<div class="mg-gp-item-meta">' + esc(it.actual_from_label || it.from_label || shortId(it.actual_from_uid || it.from_uid)) + " → " + esc(it.to_label || "") + "</div>" +
-        (it.reason ? '<div class="mg-gp-item-reason">' + esc(it.reason) + "</div>" : "") + ctrl + "</div>";
+        (it.reason ? '<div class="mg-gp-item-reason">' + esc(plainify(it.reason)) + "</div>" : "") + ctrl + "</div>";
     }).join("");
 
     var blockedNote = "";
     if ((s.pause_blocked || 0) > 0 || p.ok === false) {
-      blockedNote = '<div class="mg-banner warn mg-mt10">' + esc(p.blocked_reason || ("有 " + (s.pause_blocked || 0) + " 项冲突暂停")) +
-        ((s.pause_blocked || 0) > 0 ? '<br><b>正式切号会在第 ① 步前被安全拦截，不会关掉客户端。</b>' : "") + "</div>";
+      blockedNote = '<div class="mg-banner warn mg-mt10">' + esc(plainify(p.blocked_reason || ("有 " + (s.pause_blocked || 0) + " 项还没选处理方式"))) +
+        ((s.pause_blocked || 0) > 0 ? '<br><b>正式切号会在开始前先提示你，不会直接关掉客户端。</b>' : "") + "</div>";
     } else if (p.blocked_reason) {
-      blockedNote = '<div class="mg-banner info mg-mt10">' + esc(p.blocked_reason) + "</div>";
+      blockedNote = '<div class="mg-banner info mg-mt10">' + esc(plainify(p.blocked_reason)) + "</div>";
     }
     out.innerHTML =
-      '<div class="mg-sec-title" style="margin-top:4px">命中分组（' + (s.groups_matched != null ? s.groups_matched : (p.matched_groups || []).length) + '）</div>' +
-      '<div class="mg-chips">' + (matched || '<span class="mg-mini-empty">当前触发场景下没有命中分组</span>') + "</div>" + other +
+      '<div class="mg-sec-title" style="margin-top:4px">会跟随的分组（' + (s.groups_matched != null ? s.groups_matched : (p.matched_groups || []).length) + '）</div>' +
+      '<div class="mg-chips">' + (matched || '<span class="mg-mini-empty">当前场景下没有会跟随的分组</span>') + "</div>" + other +
       '<div class="mg-gp-sum">' +
-        '<div class="c"><b>' + (s.candidate_families != null ? s.candidate_families : (p.items || []).length) + '</b><span>候选家族</span></div>' +
+        '<div class="c"><b>' + (s.candidate_families != null ? s.candidate_families : (p.items || []).length) + '</b><span>候选对话</span></div>' +
         '<div class="c"><b>' + (s.copy || 0) + '</b><span>复制</span></div>' +
         '<div class="c"><b>' + (s.move || 0) + '</b><span>移动</span></div>' +
         '<div class="c"><b>' + (s.skip != null ? s.skip : (s.skip_identical || 0)) + '</b><span>跳过</span></div>' +
-        '<div class="c"><b>' + (s.pause_blocked || 0) + '</b><span>暂停冲突</span></div>' +
+        '<div class="c"><b>' + (s.pause_blocked || 0) + '</b><span>待你选择</span></div>' +
         '<div class="c"><b>' + (s.cloud_skipped || 0) + '</b><span>云端跳过</span></div>' +
       "</div>" + blockedNote +
-      '<div class="mg-gp-items">' + (rows || '<div class="mg-mini-empty">无可列出的候选明细</div>') + "</div>";
+      '<div class="mg-gp-items">' + (rows || '<div class="mg-mini-empty">暂无可列出的对话明细</div>') + "</div>";
     enhanceSelectsIn(out);
     if (rb) rb.disabled = !(p.ok && p.can_execute);
   }
@@ -2992,7 +3126,7 @@
   function runGroupPlan() {
     var spec = groupPreviewSpec();
     var p = MG.gPreview;
-    if (!p || !p.can_execute) { showToast((p && p.blocked_reason) || "当前预演不可执行，请先处理暂停冲突。", "err"); return; }
+    if (!p || !p.can_execute) { showToast(plainify((p && p.blocked_reason) || "当前预览还不能同步，请先选好不一样内容的处理方式。"), "err"); return; }
     var s = p.summary || {};
     var pairs = {};
     (p.items || []).forEach(function (it) {
@@ -3001,12 +3135,12 @@
       pairs[k] = (pairs[k] || 0) + 1;
     });
     var pairList = Object.keys(pairs).map(function (k) { return "<li>" + esc(k) + "：" + pairs[k] + " 项</li>"; }).join("");
-    var html = '<div class="mg-banner info"><b>立即同步到目标（不切登录态）</b>：本次只写入对话与归属数据，<b>不切换登录账号、不重启 WorkBuddy 客户端</b>。</div>' +
-      '<p>触发场景：' + (spec.trigger === "relay" ? "积分接力场景" : "手动切号场景") + '　目标：' + esc(p.target_label || p.target_name || spec.target_name) + "</p>" +
+    var html = '<div class="mg-banner info"><b>同步过去到目标（不切账号）</b>：本次只写入对话与归属数据，<b>不切换登录账号、不重启 WorkBuddy 客户端</b>。</div>' +
+      '<p>什么情况下跟随：' + (spec.trigger === "relay" ? "积分接力时" : "手动切号时") + '　目标：' + esc(p.target_label || p.target_name || spec.target_name) + "</p>" +
       '<div class="mg-kpi4 mg-mb10"><div class="c"><b>' + (s.copy || 0) + '</b><span>复制</span></div><div class="c"><b>' + (s.move || 0) + '</b><span>移动</span></div><div class="c"><b>' + (s.skip || s.skip_identical || 0) + '</b><span>跳过</span></div><div class="c"><b>' + (p.items || []).length + '</b><span>明细总数</span></div></div>' +
       (pairList ? "<p>各来源方向：</p><ul>" + pairList + "</ul>" : "");
     mgRichConfirm({
-      title: "确认立即同步分组到目标", wide: true, html: html, okText: "立即同步（不切登录态）",
+      title: "确认把分组对话同步到目标", wide: true, html: html, okText: "同步过去（不切账号）",
       onOk: function () {
         var t = showToast("正在执行分组同步…", "info", true);
         return postAction(Object.assign({ action: "groups_run", idempotency_key: newIdemKey() }, spec)).then(function (d) {
@@ -3055,9 +3189,9 @@
     if (kpis) {
       kpis.innerHTML = [
         ["总批次", s.total != null ? s.total : (MG.batches || []).length],
-        ["可回滚", s.rollbackable || 0],
-        ["切号待处理", s.partial_switch || 0],
-        ["已回滚", s.rolled_back || 0]
+        ["可撤销", s.rollbackable || 0],
+        ["切号没完成", s.partial_switch || 0],
+        ["已撤销", s.rolled_back || 0]
       ].map(function (c) { return '<div class="mg-kpi-cell"><span>' + c[0] + "</span><b>" + c[1] + "</b></div>"; }).join("");
     }
     $$("#histFilterChips [data-mghfilter]").forEach(function (b) {
@@ -3089,17 +3223,18 @@
         ? '<div class="mg-bs-line"><span>账号切换</span><b style="color:' + (b.switch_status === "failed" ? "var(--danger)" : (b.switch_status === "done" ? "var(--brand-ink)" : "var(--warm)")) + '">' +
           esc(b.switch_status === "done" ? "已完成" : (b.switch_status === "failed" ? "切换失败" : (b.switch_status === "pending" ? "进行中" : "未知"))) + "</b></div>"
         : "";
-      var warns = (b.warnings || []).length ? '<details class="mg-warn-fold"><summary>' + b.warnings.length + ' 条警告</summary><ul style="margin:4px 0 0;padding-left:18px">' + b.warnings.slice(0, 5).map(function (w) { return "<li>" + esc(w) + "</li>"; }).join("") + "</ul></details>" : "";
+      var warns = (b.warnings || []).length ? '<details class="mg-warn-fold"><summary>' + b.warnings.length + ' 条提醒</summary><ul style="margin:4px 0 0;padding-left:18px">' + b.warnings.slice(0, 5).map(function (w) { return "<li>" + esc(plainify(w)) + "</li>"; }).join("") + "</ul></details>" : "";
       var retryBtn = (b.switch_status === "failed" || b.kind === "RELAY_PARTIAL" || b.status === "RELAY_PARTIAL" || b.status_label === "RELAY_PARTIAL" || (b.migration_status === "partial" && b.switch_status !== "done"))
         ? '<button type="button" class="btn small danger-ghost" data-act="mg_batch_retry_switch" data-opid="' + esc(b.op_id || "") + '">仅重试切换</button>' : "";
       var ident = b.op_id || b.manifest_path || "";
+      var stLabelTxt = plainify(b.status_label || b.status || "");
       return '<article class="mg-batch-card' + (MG.highlightOp && MG.highlightOp === ident ? " mg-hl" : "") + '" data-op-card="' + esc(ident) + '">' +
-        '<div class="mg-batch-top"><div><div class="mg-batch-route">' + modeChip + '<span class="chip plain">' + esc(kindLabel(b.kind)) + '</span><span>' + esc(b.from_label || shortId(b.from_uid)) + " → " + esc(b.to_label || b.to_name || shortId(b.to_uid)) + '</span><span class="chip ' + stCls + '">' + esc(b.status_label || b.status || "") + "</span></div>" +
-        '<div class="mg-batch-meta"><span class="mg-mono" title="' + esc(ident) + '">批次 ' + esc(shortId(ident)) + "</span><span>" + esc(fmtWhen(b.created_at) || b.created_at || "") + "</span><span>共 " + (b.count || (b.items || []).length) + " 条（执行 " + (b.executed != null ? b.executed : "—") + " · 跳过 " + (b.skipped || 0) + "）</span>" + (b.kind === "legacy_manifest" || b.real_sample ? '<span class="chip plain">历史清单</span>' : "") + "</div></div>" +
+        '<div class="mg-batch-top"><div><div class="mg-batch-route">' + modeChip + '<span class="chip plain">' + esc(kindLabel(b.kind)) + '</span><span>' + esc(b.from_label || shortId(b.from_uid)) + " → " + esc(b.to_label || b.to_name || shortId(b.to_uid)) + '</span><span class="chip ' + stCls + '">' + esc(stLabelTxt) + "</span></div>" +
+        '<div class="mg-batch-meta"><span class="mg-mono" title="' + esc(ident) + '">批次 ' + esc(shortId(ident)) + "</span><span>" + esc(fmtWhen(b.created_at) || b.created_at || "") + "</span><span>共 " + (b.count || (b.items || []).length) + " 条（处理 " + (b.executed != null ? b.executed : "—") + " · 跳过 " + (b.skipped || 0) + "）</span>" + (b.kind === "legacy_manifest" || b.real_sample ? '<span class="chip plain">历史清单</span>' : "") + "</div></div>" +
         '<div class="mg-batch-acts"><button type="button" class="btn small ghost" data-act="mg_batch_manifest" data-opid="' + esc(ident) + '">查看清单</button>' +
-        '<button type="button" class="btn small" data-act="mg_batch_rollback" data-opid="' + esc(b.op_id || "") + '" data-manifest="' + esc(b.manifest_path || "") + '" data-legacy="' + (b.kind === "legacy_manifest" ? "1" : "0") + '"' + (rb ? "" : " disabled") + '>' + (b.status === "rolled_back" || b.rolled_back_at ? "已回滚" : "回滚此批") + "</button>" +
+        '<button type="button" class="btn small" data-act="mg_batch_rollback" data-opid="' + esc(b.op_id || "") + '" data-manifest="' + esc(b.manifest_path || "") + '" data-legacy="' + (b.kind === "legacy_manifest" ? "1" : "0") + '"' + (rb ? "" : " disabled") + '>' + (b.status === "rolled_back" || b.rolled_back_at ? "已撤销" : "撤销此批") + "</button>" +
         retryBtn + "</div></div>" +
-        '<div class="mg-batch-status"><div class="mg-bs-line"><span>数据迁移</span><b>' + esc(migTxt) + "</b></div>" + (swLine || '<div class="mg-bs-line"><span>账号切换</span><b>本批不涉及切号</b></div>') + "</div>" + warns + "</article>";
+        '<div class="mg-batch-status"><div class="mg-bs-line"><span>数据处理</span><b>' + esc(migTxt) + "</b></div>" + (swLine || '<div class="mg-bs-line"><span>账号切换</span><b>本批不涉及切号</b></div>') + "</div>" + warns + "</article>";
     }).join("") + "</div>";
     if (MG.highlightOp) {
       var hl = document.querySelector('.mg-batch-card[data-op-card="' + cssEsc(MG.highlightOp) + '"]');
@@ -3115,11 +3250,11 @@
     var b = findBatch(id);
     if (!b) { showToast("未找到该批次，请刷新列表。", "err"); return; }
     var rows = (b.items || []).map(function (it) {
-      return '<tr><td class="mg-mono">' + esc(shortId(it.src_sid)) + "</td><td class=\"mg-mono\">" + esc(it.dst_sid ? shortId(it.dst_sid) : "—") + "</td><td>" + esc(it.action || "") + '</td><td><span class="chip plain">' + esc(it.status || "") + '</span><span class="sub">' + esc(it.title || "") + "</span></td></tr>";
+      return '<tr><td class="mg-mono">' + esc(shortId(it.src_sid)) + "</td><td class=\"mg-mono\">" + esc(it.dst_sid ? shortId(it.dst_sid) : "—") + "</td><td>" + esc(plainify(it.action || "")) + '</td><td><span class="chip plain">' + esc(plainify(it.status || "")) + '</span><span class="sub">' + esc(it.title || "") + "</span></td></tr>";
     }).join("");
-    var html = '<p>批次 <span class="mg-mono">' + esc(b.op_id || "历史清单") + "</span> · " + esc(b.status_label || "") + "</p>" +
-      '<div class="mg-table-wrap"><table class="mg-table"><thead><tr><th>源 SID</th><th>目标 SID</th><th>动作</th><th>状态 / 标题</th></tr></thead><tbody>' + (rows || '<tr><td colspan="4">无逐条记录</td></tr>') + "</tbody></table></div>";
-    if (b.manifest_path) html += '<div class="mg-sec-title">v3 Manifest 清单文件</div><div class="mg-path-row"><code>' + esc(b.manifest_path) + '</code><button type="button" class="btn small ghost" data-act="mg_copy_path" data-path="' + esc(b.manifest_path) + '">复制路径</button></div>';
+    var html = '<p>批次 <span class="mg-mono">' + esc(b.op_id || "历史清单") + "</span> · " + esc(plainify(b.status_label || "")) + "</p>" +
+      '<div class="mg-table-wrap"><table class="mg-table"><thead><tr><th>来源编号</th><th>目标编号</th><th>动作</th><th>状态 / 标题</th></tr></thead><tbody>' + (rows || '<tr><td colspan="4">无逐条记录</td></tr>') + "</tbody></table></div>";
+    if (b.manifest_path) html += '<div class="mg-sec-title">记录清单文件</div><div class="mg-path-row"><code>' + esc(b.manifest_path) + '</code><button type="button" class="btn small ghost" data-act="mg_copy_path" data-path="' + esc(b.manifest_path) + '">复制路径</button></div>';
     if (b.db_backup) html += '<div class="mg-sec-title">数据库备份</div><div class="mg-path-row"><code>' + esc(b.db_backup) + '</code><button type="button" class="btn small ghost" data-act="mg_copy_path" data-path="' + esc(b.db_backup) + '">复制路径</button></div>';
     openMgModal({ title: "批次清单与备份路径", wide: true, html: html, buttons: [{ label: "关闭", cls: "btn ghost" }] });
   }
@@ -3141,42 +3276,42 @@
     var ref = isLegacy || (!opId && manifestPath) ? { manifest: manifestPath } : { op_id: opId };
     if (isLegacy && manifestPath) ref.manifest = manifestPath;
     MG.rollbackRef = ref;
-    var t = showToast("正在计算安全回滚计划（只读预演）…", "info", true);
+    var t = showToast("正在计算撤销计划（只读预览，不改数据）…", "info", true);
     postAction(Object.assign({ action: "batch_rollback", dry_run: true }, ref)).then(function (d) {
       removeToast(t);
-      if (!d || !d.ok) { showToast(msgOf(d), "err"); return; }
+      if (!d || !d.ok) { showToast(plainify(msgOf(d)), "err"); return; }
       var rows = (d.items || []).map(function (it) {
-        return '<tr><td><b>' + esc(it.item_action_label || it.item_action || "") + '</b></td><td>' + esc(it.title || shortId(it.dst_sid || it.sid)) + '<span class="sub mg-mono">' + esc(shortId(it.dst_sid || it.sid)) + '</span></td><td>' + esc(it.reason || "") + "</td></tr>";
+        return '<tr><td><b>' + esc(plainify(it.item_action_label || it.item_action || "")) + '</b></td><td>' + esc(it.title || shortId(it.dst_sid || it.sid)) + '<span class="sub mg-mono">' + esc(shortId(it.dst_sid || it.sid)) + '</span></td><td>' + esc(plainify(it.reason || "")) + "</td></tr>";
       }).join("");
-      var warns = (d.warnings || []).length ? '<div class="mg-banner warn">' + d.warnings.slice(0, 4).map(function (w) { return "<div>" + esc(w) + "</div>"; }).join("") + "</div>" : "";
-      var html = '<div class="mg-banner warn"><b>安全回滚原则：只撤回仍符合安全条件的项，绝不覆盖目标后续新对话。</b><br>复制项移入回收区（可恢复，不硬删）；迁移后又有新对话的副本保留不动或另存恢复副本。</div>' +
-        '<div class="mg-kpi4 mg-mb10"><div class="c"><b>' + (d.reverted || 0) + '</b><span>撤回归属</span></div><div class="c"><b>' + (d.recycled || 0) + '</b><span>移入回收区</span></div><div class="c"><b>' + (d.conflict_copied || 0) + '</b><span>另存恢复副本</span></div><div class="c"><b>' + (d.skipped || 0) + '</b><span>跳过</span></div></div>' +
+      var warns = (d.warnings || []).length ? '<div class="mg-banner warn">' + d.warnings.slice(0, 4).map(function (w) { return "<div>" + esc(plainify(w)) + "</div>"; }).join("") + "</div>" : "";
+      var html = '<div class="mg-banner warn"><b>撤销原则：只撤回还能安全撤回的项，绝不覆盖目标账号之后的新对话。</b><br>复制项移到回收文件夹（可找回，不直接删除）；移动后又有新对话的副本保留不动或另存恢复副本。</div>' +
+        '<div class="mg-kpi4 mg-mb10"><div class="c"><b>' + (d.reverted || 0) + '</b><span>撤回归属</span></div><div class="c"><b>' + (d.recycled || 0) + '</b><span>移到回收文件夹</span></div><div class="c"><b>' + (d.conflict_copied || 0) + '</b><span>另存恢复副本</span></div><div class="c"><b>' + (d.skipped || 0) + '</b><span>跳过</span></div></div>' +
         (d.kept_changed ? '<p class="mg-card-sub">另有 ' + d.kept_changed + " 项复制后已继续对话，将保留不动。</p>" : "") +
-        '<div class="mg-table-wrap"><table class="mg-table"><thead><tr><th>回滚计划动作</th><th>会话</th><th>原因</th></tr></thead><tbody>' + (rows || '<tr><td colspan="3">无可回滚写入项</td></tr>') + "</tbody></table></div>" + warns;
+        '<div class="mg-table-wrap"><table class="mg-table"><thead><tr><th>撤销动作</th><th>对话</th><th>原因</th></tr></thead><tbody>' + (rows || '<tr><td colspan="3">没有可撤销的写入项</td></tr>') + "</tbody></table></div>" + warns;
       mgRichConfirm({
-        title: "确认执行回滚？", wide: true, html: html, okText: "确认执行回滚",
+        title: "确认撤销这次处理？", wide: true, html: html, okText: "确认撤销",
         onOk: function () { return confirmBatchRollback(ref); }
       });
     }).catch(function (e) {
       removeToast(t);
-      showToast("回滚预演失败：" + e, "err");
+      showToast("撤销预览失败：" + e, "err");
     });
   }
 
   function confirmBatchRollback(ref) {
-    var t = showToast("正在执行回滚…", "info", true);
+    var t = showToast("正在撤销…", "info", true);
     return postAction(Object.assign({ action: "batch_rollback", dry_run: false }, ref)).then(function (d) {
       if (d && d.ok) {
-        updateToast(t, d.report || msgOf(d), "ok", true);
-        if (d.warnings && d.warnings.length) showToast(d.warnings.slice(0, 2).join("；"), "warn", true);
+        updateToast(t, plainify(d.report || msgOf(d)), "ok", true);
+        if (d.warnings && d.warnings.length) showToast(plainify(d.warnings.slice(0, 2).join("；")), "warn", true);
         MG.overview = null;
         loadBatches(true);
         return true;
       }
-      updateToast(t, msgOf(d), "err", true);
+      updateToast(t, plainify(msgOf(d)), "err", true);
       return false;
     }).catch(function (e) {
-      updateToast(t, "回滚失败：" + e, "err", true);
+      updateToast(t, "撤销失败：" + e, "err", true);
       return false;
     });
   }
@@ -3331,8 +3466,8 @@
       if (d && d.ok && s.groups_matched > 0) {
         var pauseN = s.pause_blocked || 0;
         var canExec = d.can_execute !== false && pauseN === 0;
-        var gText = qs + "\n\n将按分组规则随迁：X 个复制、Y 个移动、Z 个幂等跳过（具体计数见下方括号）".replace("X 个复制、Y 个移动、Z 个幂等跳过（具体计数见下方括号）",
-          (s.copy || 0) + " 个复制、" + (s.move || 0) + " 个移动、" + (s.skip || s.skip_identical || 0) + " 个幂等跳过") +
+        var gText = qs + "\n\n将按分组规则随迁：X 个复制、Y 个移动、Z 个内容相同跳过（具体计数见下方括号）".replace("X 个复制、Y 个移动、Z 个内容相同跳过（具体计数见下方括号）",
+          (s.copy || 0) + " 个复制、" + (s.move || 0) + " 个移动、" + (s.skip || s.skip_identical || 0) + " 个内容相同跳过") +
           "。\n命中分组 " + s.groups_matched + " 个。";
         if (!canExec || pauseN > 0) gText += "\n\n注意：有 " + pauseN + " 项分组冲突设为暂停询问，直接带组切换会在关客户端前被拦截；已默认不勾选本次随迁。可先去分组页调整，或取消勾选本次不随组。";
         uiConfirmCheck(gText, "切换", "本次同时按规则随迁分组会话", canExec, true).then(function (r) {
@@ -3388,7 +3523,7 @@
         });
         issues.forEach(function (s) { state.checked.add(s.id); });
         touchDraft(); renderSessions(); schedulePrecheck(30);
-        showToast("已加入 " + issues.length + " 个有重复/分叉的候选到草稿。", issues.length ? "ok" : "info");
+        showToast("已勾选 " + issues.length + " 个有重复或版本不同的对话。", issues.length ? "ok" : "info");
         return true;
       }
       case "mg_draft_group":
@@ -3579,6 +3714,8 @@
     if (state.cardMode === "travel") {
       if (!state.travelLoading && Date.now() - state.travelAt > 60000) loadTravel();
       renderTravel();
+      var tFoot = $("#checkinFoot");
+      if (tFoot) tFoot.textContent = travelFootText();
     } else {
       renderCheckin(d, v);
     }
@@ -3597,6 +3734,12 @@
       renderRelayBox();
     }
     var cfg = d.config || {};
+    var cc = $("#clientCard");
+    if (cc) cc.style.display = (d.config && d.config.ui_hide_client_card) ? "none" : "";
+    if (d.config && !MG._prefsInitDone) {
+      MG._prefsInitDone = true;
+      applyMigrationPrefs(d.config, false);
+    }
     var ar = $("#autoRelay"), at = $("#autoThreshold"), ae = $("#autoEvery");
     if (document.activeElement !== ar) ar.checked = !!cfg.relay_auto;
     if (document.activeElement !== at) at.value = cfg.relay_threshold != null ? cfg.relay_threshold : 30;
@@ -3647,6 +3790,12 @@
       if (d && d.ok) {
         lastLoadedAt = Date.now();
         state.data = d;
+        if (d.config && !MG._prefsInitDone) {
+          MG._prefsInitDone = true;
+          applyMigrationPrefs(d.config, false);
+        }
+        var cc = $("#clientCard");
+        if (cc) cc.style.display = (d.config && d.config.ui_hide_client_card) ? "none" : "";
         var lbl = $("#syncLbl");
         if (lbl) lbl.textContent = "更新于 " + clockNow();
         if (state.view !== viewAt || state.days !== daysAt) return; // 已切页/切范围：只更新数据，不重绘当前页面
@@ -5351,10 +5500,11 @@
     var wbModeBtn = target.closest("[data-wbmode]");
     if (wbModeBtn) {
       MG.mode = wbModeBtn.getAttribute("data-wbmode") === "move" ? "move" : "copy";
+      MG._prefsModeTouched = true;
       touchDraft(); syncWbStaticControls(); schedulePrecheck(40); renderPrecheck(); return;
     }
     var wbFilterBtn = target.closest("[data-wbfilter]");
-    if (wbFilterBtn) { MG.filter = wbFilterBtn.getAttribute("data-wbfilter") || "all"; renderSessions(); return; }
+    if (wbFilterBtn) { MG.filter = wbFilterBtn.getAttribute("data-wbfilter") || "all"; MG._prefsFilterTouched = true; renderSessions(); return; }
     var confBtn = target.closest("[data-mgconf]");
     if (confBtn) {
       var cf = confBtn.getAttribute("data-mgconf");
@@ -5487,8 +5637,8 @@
       return;
     }
     if (act === "rollback") {
-      uiConfirm("回滚最近一次可回滚迁移？建议先在「任务与回滚」查看逐条安全计划。\n确定直接回滚最近一批？", "回滚", { danger: true }).then(function (ok) {
-        if (ok) doAction({ action: "rollback" }, "正在回滚…", function () { MG.batches = null; loadBatches(false); });
+      uiConfirm("撤销最近一次可撤销的迁移？建议先在「历史与恢复」查看逐条计划。\n确定直接撤销最近一批？", "撤销", { danger: true }).then(function (ok) {
+        if (ok) doAction({ action: "rollback" }, "正在撤销…", function () { MG.batches = null; loadBatches(false); });
       });
       return;
     }
@@ -5811,6 +5961,19 @@
     Array.prototype.forEach.call(root.querySelectorAll("select.select, select.mode-sel"), function (s) { list.push(s); });
     list.forEach(enhanceSelect);
   }
+
+  /* ---------- 对设置与引导模块暴露的稳定桥接接口（settings.js 依赖） ---------- */
+  window.WBTBridge = {
+    postAction: function (payload) { return postAction(payload); },
+    showToast: function (text, kind) { showToast(text, kind); },
+    loadState: function (opts) { return loadState(opts); },
+    getState: function () { return state; },
+    getMG: function () { return MG; },
+    setView: function (view) { setView(view); },
+    setMgTab: function (tab) { setMgTab(tab); },
+    enhanceSelectsIn: function (el) { enhanceSelectsIn(el); },
+    applyMigrationPrefs: function (cfg, force) { applyMigrationPrefs(cfg, force); }
+  };
 
   /* ---------- 初始化 ---------- */
   enhanceAllSelects();
