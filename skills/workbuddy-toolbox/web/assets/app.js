@@ -1684,7 +1684,7 @@
         var navC = $("#navSessions");
         if (navC) navC.textContent = state.sessions.length;
         // 搜索输入或行内下拉持有焦点时，静默轮询只刷新数据，不重绘行 DOM
-        var busyFocus = silent && (document.activeElement === $("#wbSearch") || ($("#wbList") && $("#wbList").contains(document.activeElement)));
+        var busyFocus = silent && (document.activeElement === $("#wbSearch") || isCselActiveIn($("#wbList")) || ($("#wbList") && $("#wbList").contains(document.activeElement)));
         if (state.view === "migration" && MG.tab === "workbench" && !busyFocus) renderSessions();
         applyPendingSelect();
       })
@@ -1762,7 +1762,7 @@
     var opts = it.allowed_decisions.map(function (o) {
       return '<option value="' + esc(o.value) + '"' + (o.value === cur ? " selected" : "") + ">" + esc(o.label || o.value) + "</option>";
     }).join("");
-    return '<select class="mg-sel mg-cand-dec" data-dec-sid="' + esc(sid) + '" aria-label="冲突处理方式">' + opts + "</select>";
+    return '<select class="select slim" data-dec-sid="' + esc(sid) + '" aria-label="冲突处理方式">' + opts + "</select>";
   }
 
   function renderSessions() {
@@ -1831,7 +1831,7 @@
       if (byId[sid]) el.innerHTML = wbPillHtml(byId[sid], MG.preMap[sid]);
     });
     $$("[data-wb-decsel]").forEach(function (el) {
-      if (el.contains(document.activeElement)) {
+      if (el.contains(document.activeElement) || isCselActiveIn(el)) {
         $$("[data-dec-sid]", el).forEach(function (sel) {
           var sid = sel.getAttribute("data-dec-sid"), v = MG.decisions[sid];
           if (v != null) sel.value = v;
@@ -1841,6 +1841,7 @@
       var sid = el.getAttribute("data-wb-decsel");
       el.innerHTML = rowDecHtml(sid, MG.preMap[sid]);
     });
+    enhanceSelectsIn($("#wbList"));
   }
 
   function updatePicked() {
@@ -1988,17 +1989,21 @@
     if (dl && confs.length) {
       var curVals = {};
       $$("[data-dec-sid]", dl).forEach(function (sel) { curVals[sel.getAttribute("data-dec-sid")] = sel.value; });
-      if (!dl.contains(document.activeElement)) {
+      if (!dl.contains(document.activeElement) && !isCselActiveIn(dl)) {
         dl.innerHTML = confs.map(function (it) {
           var cur = MG.decisions[it.src_sid] != null ? MG.decisions[it.src_sid] : (it.decision || (it.allowed_decisions[0] && it.allowed_decisions[0].value));
           var opts = it.allowed_decisions.map(function (o) {
             return '<option value="' + esc(o.value) + '"' + (o.value === cur ? " selected" : "") + ">" + esc(o.label || o.value) + "</option>";
           }).join("");
           return '<div class="mg-dec-item"><b title="' + esc(it.title) + '">' + esc(it.title || shortId(it.src_sid)) + '</b>' +
-            '<select class="mg-sel" data-dec-sid="' + esc(it.src_sid) + '">' + opts + "</select></div>";
+            '<select class="select slim" data-dec-sid="' + esc(it.src_sid) + '">' + opts + "</select></div>";
         }).join("");
       }
+    } else if (dl) {
+      dl.innerHTML = "";
+      pruneDetachedCsel();
     }
+    enhanceSelectsIn(dl);
     updateExecBtn();
   }
 
@@ -2040,6 +2045,7 @@
       foot.appendChild(btn);
     });
     mask.classList.add("show");
+    enhanceSelectsIn(box);
     mgModalCloser = function (byUser) { mask.classList.remove("show"); if (opts.onClose) opts.onClose(byUser); };
     (function () {
       var target = null;
@@ -2058,6 +2064,7 @@
   function closeMgModal(fromButton) {
     var mask = $("#mgModal");
     if (!mask) return;
+    if (CSEL.open && mask.contains(CSEL.open.sel)) cselClose();
     mask.classList.remove("show");
     var cb = mgModalCloser;
     mgModalCloser = null;
@@ -2338,6 +2345,8 @@
   function closePassportDrawer() {
     var mask = $("#mgDrawerMask");
     if (!mask || mask.hidden) return;
+    var drawer = $("#mgDrawer");
+    if (CSEL.open && drawer && drawer.contains(CSEL.open.sel)) cselClose();
     mask.hidden = true;
     document.body.classList.remove("mg-lock-scroll");
     MG.passport.key = "";
@@ -2387,8 +2396,8 @@
     };
     var cmpHtml = '<div class="mg-pp-cmp-box"><div class="mg-sec-title" style="margin-top:0">选择两个副本对比</div>';
     if (locs.length >= 2) {
-      cmpHtml += '<div class="mg-pp-cmp-grid"><label class="mini-field"><span>副本 A</span><select id="ppCmpA" class="mg-sel" data-pp-side="a">' + repOpts(aVal) + '</select></label>' +
-        '<label class="mini-field"><span>副本 B</span><select id="ppCmpB" class="mg-sel" data-pp-side="b">' + repOpts(bVal) + "</select></label></div>" +
+      cmpHtml += '<div class="mg-pp-cmp-grid"><label class="mini-field"><span>副本 A</span><select id="ppCmpA" class="select" data-pp-side="a">' + repOpts(aVal) + '</select></label>' +
+        '<label class="mini-field"><span>副本 B</span><select id="ppCmpB" class="select" data-pp-side="b">' + repOpts(bVal) + "</select></label></div>" +
         '<div style="margin-top:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap"><button type="button" class="btn small primary" data-act="mg_diff">对比差异</button><span class="mg-small">对比仅读取转录序列，不做任何写入</span></div>';
       if (ps.length) {
         cmpHtml += '<div class="mg-pp-pair-chips">' + ps.slice(0, 12).map(function (p) {
@@ -2410,7 +2419,7 @@
 
     var bch = (d.batches || []).map(function (b) {
       var bid = b.op_id || b.manifest_path || "";
-      return '<button type="button" class="mg-chip" data-act="mg_passport_batch" data-opid="' + esc(bid) + '" title="跳转到任务与回滚">' + esc(b.status_label || b.op_id || "批次") + " · " + esc(b.created_at ? fmtWhen(b.created_at) : "") + "</button>";
+      return '<button type="button" class="link-btn" data-act="mg_passport_batch" data-opid="' + esc(bid) + '" title="在「任务与回滚」中查看此批次">' + esc(b.status_label || b.op_id || "批次") + " · " + esc(b.created_at ? fmtWhen(b.created_at) : "") + " →</button>";
     }).join("");
 
     var html = '<div class="mg-fam-title-row"><h3 style="font-size:16px;font-weight:650">' + esc(f.title || "(无标题)") + '</h3><span class="chip plain mg-mono">' + esc(f.code || "") + "</span>" + confChipHtml(f) + "</div>" +
@@ -2420,8 +2429,9 @@
       '<div class="mg-pp-sec"><h4>副本分组（' + (d.replica_groups || []).length + ' 组）</h4>' + (groupsHtml || '<div class="mg-mini-empty">暂无副本记录</div>') + cmpHtml + "</div>" +
       (d.notes && d.notes.length ? '<div class="mg-banner warn mg-mt10">' + d.notes.map(function (n) { return "<div>" + esc(n) + "</div>"; }).join("") + "</div>" : "") +
       '<div class="mg-pp-sec"><h4>流转时间线（新 → 旧）</h4><ul class="mg-tl">' + (evs || '<li class="mg-mini-empty">暂无流转事件</li>') + "</ul></div>" +
-      (bch ? '<div class="mg-pp-sec"><h4>关联批次</h4><div class="mg-chips">' + bch + "</div></div>" : "");
+      (bch ? '<div class="mg-pp-sec"><h4>关联批次</h4><div class="mg-link-list">' + bch + "</div></div>" : "");
     $("#mgDrawerBody").innerHTML = html;
+    enhanceSelectsIn($("#mgDrawerBody"));
   }
 
   function runLineageDiff() {
@@ -2617,6 +2627,7 @@
     var g = MG.gDraft;
     if (!g) {
       box.innerHTML = '<div class="empty">在左侧选择一个分组进行编辑，或点击「新建分组」。</div>';
+      pruneDetachedCsel();
       return;
     }
     g.extras = defaultGroupExtras(g.extras);
@@ -2637,10 +2648,10 @@
       '<div style="display:flex;flex-direction:column;align-items:flex-end;gap:6px"><span class="mg-dirty-pill' + (MG.gDirty ? " is-dirty" : "") + '" id="geDirtyHint">' + (MG.gDirty ? "有未保存修改" : "已保存") + '</span>' +
       '<label class="switch" title="启用此分组"><input type="checkbox" data-ge="enabled"' + (g.enabled !== false ? " checked" : "") + '><span></span></label></div></div>' +
       '<div class="mg-ge-row2 mg-mb10">' +
-        '<label class="mini-field"><span>随迁模式</span><select class="mg-sel" data-ge="mode"><option value="copy"' + (g.mode !== "move" ? " selected" : "") + '>复制副本（源保留）</option><option value="move"' + (g.mode === "move" ? " selected" : "") + '>移动归属（源不再显示）</option></select></label>' +
-        '<label class="mini-field"><span>目标策略</span><select class="mg-sel" data-ge="target_policy"><option value="to_target"' + (g.target_policy !== "fixed" && g.target_policy !== "next_pool" ? " selected" : "") + '>跟随本次切号目标</option><option value="fixed"' + (g.target_policy === "fixed" ? " selected" : "") + '>固定绑定账号</option><option value="next_pool"' + (g.target_policy === "next_pool" ? " selected" : "") + '>跟随积分池下一站</option></select></label>' +
+        '<label class="mini-field"><span>随迁模式</span><select class="select" data-ge="mode"><option value="copy"' + (g.mode !== "move" ? " selected" : "") + '>复制副本（源保留）</option><option value="move"' + (g.mode === "move" ? " selected" : "") + '>移动归属（源不再显示）</option></select></label>' +
+        '<label class="mini-field"><span>目标策略</span><select class="select" data-ge="target_policy"><option value="to_target"' + (g.target_policy !== "fixed" && g.target_policy !== "next_pool" ? " selected" : "") + '>跟随本次切号目标</option><option value="fixed"' + (g.target_policy === "fixed" ? " selected" : "") + '>固定绑定账号</option><option value="next_pool"' + (g.target_policy === "next_pool" ? " selected" : "") + '>跟随积分池下一站</option></select></label>' +
       "</div>" +
-      '<div class="mg-mb10" id="geFixedWrap"' + (g.target_policy === "fixed" ? "" : " hidden") + '><label class="mini-field"><span>固定目标账号（已绑定）</span><select class="mg-sel" data-ge="fixed_target_uid">' + (fixedOpts || '<option value="">无可用绑定账号</option>') + "</select></label></div>" +
+      '<div class="mg-mb10" id="geFixedWrap"' + (g.target_policy === "fixed" ? "" : " hidden") + '><label class="mini-field"><span>固定目标账号（已绑定）</span><select class="select" data-ge="fixed_target_uid">' + (fixedOpts || '<option value="">无可用绑定账号</option>') + "</select></label></div>" +
       '<div class="mg-sec-title">成员与动态条件（手动排除优先于包含规则）</div>' +
       '<div style="display:flex;align-items:center;justify-content:space-between;gap:8px;margin-bottom:7px;flex-wrap:wrap"><span class="mg-card-sub">已解析本地成员 ' + (g.local_resolved_count != null ? g.local_resolved_count : mems.length) + " 个 · 钉选 " + (g.member_sids || []).length + " · 排除 " + (g.excluded_sids || []).length + '</span><button type="button" class="btn small" data-act="mg_grp_add_member">添加会话到组</button></div>' +
       '<div class="mg-ge-mem-list" id="geMembers">' + memHtml + "</div>" +
@@ -2653,7 +2664,7 @@
         '<div class="mg-ge-sw-item"><div>手动切号时跟随<small>账号卡点击切换时预演</small></div><label class="switch"><input type="checkbox" data-ge="trigger_manual"' + (g.trigger_manual ? " checked" : "") + '><span></span></label></div>' +
         '<div class="mg-ge-sw-item"><div>积分接力时跟随<small>接力交接时自动并入</small></div><label class="switch"><input type="checkbox" data-ge="trigger_relay"' + (g.trigger_relay ? " checked" : "") + '><span></span></label></div>' +
       "</div>" +
-      '<label class="mini-field mg-mt10"><span>冲突策略（目标有同族副本时）</span><select class="mg-sel" data-ge="conflict_policy">' +
+      '<label class="mini-field mg-mt10"><span>冲突策略（目标有同族副本时）</span><select class="select" data-ge="conflict_policy">' +
         '<option value="pause"' + (g.conflict_policy === "pause" ? " selected" : "") + ">暂停询问（默认，切号前拦截）</option>" +
         '<option value="skip_identical"' + (g.conflict_policy === "skip_identical" ? " selected" : "") + ">相同跳过 / 分叉再问</option>" +
         '<option value="keep_both"' + (g.conflict_policy === "keep_both" ? " selected" : "") + ">分叉并存保留</option>" +
@@ -2668,6 +2679,7 @@
       '<div class="mg-ge-actions">' + (g.group_id ? '<button type="button" class="btn danger-ghost small" data-act="mg_grp_del" data-gid="' + esc(g.group_id) + '">删除分组</button>' : "<span></span>") +
       '<div class="mg-ge-actions-r"><button type="button" class="btn small ghost" data-act="mg_grp_reload">放弃未保存修改</button>' +
       '<button type="button" class="' + (MG.gDirty ? "btn small primary" : "btn small") + '" id="geSaveBtn" data-act="mg_grp_save">保存分组</button></div></div>';
+    enhanceSelectsIn(box);
   }
 
   function geExtraSw(key, label, sub, on) {
@@ -2776,9 +2788,9 @@
     MG.addUid = state.fromUid || activeLocalUid();
     openMgModal({
       title: "添加会话到分组", wide: true,
-      html: '<div class="mg-cand-toolbar mg-mb10"><label class="mini-field" style="flex:1"><span>来源账号</span><select id="gaUid" class="mg-sel">' +
+      html: '<div class="mg-cand-toolbar mg-mb10"><label class="mini-field" style="flex:1"><span>来源账号</span><select id="gaUid" class="select">' +
         localAccounts().map(function (a) { return '<option value="' + esc(a.uid) + '"' + (String(a.uid) === String(MG.addUid) ? " selected" : "") + ">" + esc(a.label || a.name) + "</option>"; }).join("") +
-        '</select></label><label class="mini-field" style="flex:1"><span>筛选</span><input class="input slim" id="gaSearch" placeholder="搜索标题或空间" value=""></label></div>' +
+        '</select></label><label class="mini-field" style="flex:1"><span>筛选</span><input class="input" id="gaSearch" placeholder="搜索标题或空间" value=""></label></div>' +
         '<div class="mg-card-sub" id="gaCount">正在读取会话…</div><div class="mg-ge-mem-list" id="gaList" style="max-height:380px;margin-top:8px"><div class="sess-loading">正在加载…</div></div>',
       buttons: [
         { label: "取消", cls: "btn ghost" },
@@ -2875,6 +2887,7 @@
   function renderGroupPreviewPlaceholder() {
     var out = $("#grpPreviewOut"), rb = $("#grpRunBtn");
     if (out) out.innerHTML = '<div class="mg-mini-empty">点击「计算预演」查看命中组与去重后明细（0 写入）。若有未保存修改会先自动保存。</div>';
+    if (out) enhanceSelectsIn(out);
     if (rb) rb.disabled = true;
   }
 
@@ -2940,7 +2953,7 @@
       var showOvSel = (it.status === "conflict" || it.decision === "ask" || MG.gOverrides[it.src_sid] != null) && it.status !== "skip_identical";
       if (showOvSel) {
         var cur = MG.gOverrides[it.src_sid] != null ? MG.gOverrides[it.src_sid] : (it.decision || "");
-        ctrl = '<select class="mg-sel mg-mt10" data-gov-sid="' + esc(it.src_sid) + '">' +
+        ctrl = '<select class="select slim" data-gov-sid="' + esc(it.src_sid) + '">' +
           '<option value=""' + (cur === "" ? " selected" : "") + '>请选择处理方式</option>' +
           '<option value="keep_both"' + (cur === "keep_both" ? " selected" : "") + '>并存保留</option>' +
           '<option value="skip"' + (cur === "skip" ? " selected" : "") + '>本次跳过</option>' +
@@ -2972,6 +2985,7 @@
         '<div class="c"><b>' + (s.cloud_skipped || 0) + '</b><span>云端跳过</span></div>' +
       "</div>" + blockedNote +
       '<div class="mg-gp-items">' + (rows || '<div class="mg-mini-empty">无可列出的候选明细</div>') + "</div>";
+    enhanceSelectsIn(out);
     if (rb) rb.disabled = !(p.ok && p.can_execute);
   }
 
@@ -5536,6 +5550,7 @@
     if (dm) dm.addEventListener("click", function (e) { if (e.target === dm) closePassportDrawer(); });
     document.addEventListener("keydown", function (e) {
       if (e.key !== "Escape" && e.key !== "Esc") return;
+      if (CSEL.open) { e.preventDefault(); e.stopImmediatePropagation(); cselClose(); return; }
       if (mm && mm.classList.contains("show")) {
         e.preventDefault(); e.stopImmediatePropagation(); closeMgModal(true); return;
       }
@@ -5623,7 +5638,7 @@
       var on = i === sel.selectedIndex;
       html += '<div class="csel-opt' + (on ? " is-on" : "") + (op.disabled ? " is-disabled" : "") +
         '" role="option" aria-selected="' + (on ? "true" : "false") + '" data-i="' + i + '">' +
-        '<span class="csel-txt">' + esc(op.text) + "</span>" +
+        '<span class="csel-txt" title="' + esc(op.text) + '">' + esc(op.text) + "</span>" +
         '<svg class="csel-ck" viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="2.4" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.5 4.5L19 7.5"/></svg>' +
         "</div>";
     });
@@ -5721,9 +5736,10 @@
       });
     }
     if (window.MutationObserver) {
-      new MutationObserver(function () { cselSync(o); })
-        .observe(sel, { childList: true, subtree: true, attributes: true, attributeFilter: ["disabled", "label"] });
+      o.mo = new MutationObserver(function () { cselSync(o); });
+      o.mo.observe(sel, { childList: true, subtree: true, attributes: true, attributeFilter: ["disabled", "label"] });
     }
+    pop.__cselOwner = o;
 
     btn.addEventListener("click", function (ev) {
       ev.preventDefault();
@@ -5767,6 +5783,33 @@
 
   function enhanceAllSelects() {
     $$("select.select, select.mode-sel").forEach(enhanceSelect);
+  }
+
+  // 动态列表 innerHTML 重绘后，回收已脱离文档的原生 select 对应的浮动弹层（pop 挂在 body 下）
+  function pruneDetachedCsel() {
+    $$("body > .csel-pop").forEach(function (pop) {
+      var o = pop.__cselOwner;
+      if (!o) return;
+      if (document.contains(o.sel) && document.contains(o.wrap)) return;
+      if (CSEL.open === o) cselClose();
+      if (o.mo) { try { o.mo.disconnect(); } catch (e) {} }
+      if (pop.parentNode) pop.parentNode.removeChild(pop);
+    });
+  }
+  // 某容器内的 csel 弹层正在展开，或其触发按钮持有焦点时，后台轮询不得重建其 innerHTML
+  function isCselActiveIn(root) {
+    if (!root) return false;
+    if (CSEL.open && root.contains(CSEL.open.sel)) return true;
+    var ae = document.activeElement;
+    return !!(ae && root.contains(ae) && ae.classList && ae.classList.contains("csel-btn"));
+  }
+  function enhanceSelectsIn(root) {
+    pruneDetachedCsel();
+    if (!root || !root.querySelectorAll) return;
+    var list = [];
+    if (root.matches && root.matches("select.select, select.mode-sel")) list.push(root);
+    Array.prototype.forEach.call(root.querySelectorAll("select.select, select.mode-sel"), function (s) { list.push(s); });
+    list.forEach(enhanceSelect);
   }
 
   /* ---------- 初始化 ---------- */

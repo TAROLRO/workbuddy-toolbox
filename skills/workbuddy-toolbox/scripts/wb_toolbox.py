@@ -38,7 +38,7 @@ from datetime import datetime
 from string import Template
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "1.4.0"
+VERSION = "1.4.1"
 
 _HELPER_LOCK = threading.Lock()
 _STATE_LOCK = threading.Lock()

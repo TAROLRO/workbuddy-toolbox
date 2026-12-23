@@ -236,13 +236,13 @@
               <p class="muted mb">按显式范围交接对话到目标账号，随后在线验证目标登录态并切换重启 WorkBuddy。</p>
               <div class="mg-relay-fields">
                 <label class="mini-field"><span>交接范围</span>
-                  <select id="relayScope" class="mg-sel">
+                  <select id="relayScope" class="select">
                     <option value="picked" selected>按下方勾选的会话 + 开启接力跟随的分组</option>
                     <option value="all">全部本地对话（完整交接）</option>
                   </select>
                 </label>
                 <label class="mini-field"><span>交接模式</span>
-                  <select id="relayMode" class="mg-sel">
+                  <select id="relayMode" class="select">
                     <option value="move" selected>移动交接（源不再显示）</option>
                     <option value="copy">复制副本（源保留）</option>
                   </select>
@@ -259,7 +259,8 @@
                 <p class="hint mg-relay-scope-hint" id="relayScopeHint"></p>
               </div>
               <div class="mg-relay-grp-link">
-                <button type="button" class="link-btn" data-act="relay_go_groups">开启积分接力跟随的分组：<span id="relayFollowGrpN">…</span> 个（到分组与随迁设置）</button>
+                <span class="mg-relay-grp-note">开启积分接力跟随的分组：<b id="relayFollowGrpN">…</b> 个</span>
+                <button type="button" class="link-btn" data-act="relay_go_groups">分组与随迁设置 →</button>
               </div>
               <div class="field-row">
                 <select class="select" id="relayTo" aria-label="接力目标账号"></select>
@@ -456,7 +457,7 @@
             <div class="card mg-wb-col">
               <div class="card-head"><h2>来源与草稿篮</h2></div>
               <label class="mini-field mg-mb10"><span>来源账号（本机所有 local 账号）</span>
-                <select id="wbFrom" class="mg-sel" aria-label="迁移来源账号"></select>
+                <select id="wbFrom" class="select" aria-label="迁移来源账号"></select>
               </label>
               <div class="mg-sec-title">快捷草稿篮</div>
               <div class="mg-stack-btns">
@@ -475,7 +476,7 @@
             <div class="card mg-wb-col mg-wb-mid">
               <div class="mg-cand-toolbar">
                 <input class="input slim" id="wbSearch" placeholder="搜索标题、预览或空间" maxlength="60" aria-label="搜索候选对话">
-                <select id="wbSort" class="mg-sel mg-sort-sel" aria-label="候选排序方式">
+                <select id="wbSort" class="select slim mg-sort-sel" aria-label="候选排序方式">
                   <option value="time">按最近更新</option>
                   <option value="title">按标题</option>
                   <option value="messages">按消息数</option>
@@ -512,7 +513,7 @@
                 </button>
               </div>
               <label class="mini-field mg-mt10 mg-mb10"><span>目标账号（已绑定）</span>
-                <select id="wbTo" class="mg-sel" aria-label="迁移目标账号"></select>
+                <select id="wbTo" class="select" aria-label="迁移目标账号"></select>
               </label>
 
               <div class="mg-sec-title">实时预检摘要 <span class="muted mg-small" id="wbPreState"></span></div>
@@ -591,16 +592,16 @@
             <div class="card mg-grp-right">
               <div class="card-head"><h2>切换预演（0 写入）</h2></div>
               <label class="mini-field mg-mb10"><span>触发场景</span>
-                <select id="gpTrigger" class="mg-sel">
+                <select id="gpTrigger" class="select">
                   <option value="manual">模拟手动切号</option>
                   <option value="relay">模拟积分接力</option>
                 </select>
               </label>
               <label class="mini-field mg-mb10"><span>模拟当前源账号</span>
-                <select id="gpFrom" class="mg-sel"></select>
+                <select id="gpFrom" class="select"></select>
               </label>
               <label class="mini-field mg-mb10"><span>目标账号</span>
-                <select id="gpTarget" class="mg-sel"></select>
+                <select id="gpTarget" class="select"></select>
               </label>
               <label class="check-label mg-mb10"><input type="checkbox" class="chk" id="gpOnlySel"><span>仅预演当前选中分组</span></label>
               <button type="button" class="btn block mg-mb10" id="gpCalcBtn" data-act="mg_grp_preview">计算预演</button>

@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "workbuddy-toolbox",
-  "version": "1.4.0",
+  "version": "1.4.1",
   "description": "WorkBuddy 本地工具箱：一键签到、多账号切换与分组随切随迁、对话复制/移动工作台（血缘护照、内容指纹五态判定、哈希守卫回滚）、积分池与积分接力、派猫猫旅行、上下文洞察与全文检索",
   "author": {
     "name": "local"
