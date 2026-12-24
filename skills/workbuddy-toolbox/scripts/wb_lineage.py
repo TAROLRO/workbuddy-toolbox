@@ -1571,6 +1571,28 @@ def _resolve_logical_key(key):
                 lid = r[0]
         if not lid:
             lid = _logical_for_sid(con_l, key)
+        if not lid:
+            # 会话在 workbuddy.db 里存在但尚未建档（例如从未迁移过的新对话）：
+            # 允许按会话 ID 即席登记逻辑家族，保证「详情 / 副本与来源」深链总能打开。
+            sid_s = str(key or "").strip()
+            r2 = None
+            if sid_s:
+                con_w = _open_workbuddy_ro()
+                try:
+                    r2 = con_w.execute("SELECT title FROM sessions WHERE id=? AND " + LIVE_SQL, (sid_s,)).fetchone()
+                except Exception:
+                    r2 = None
+                finally:
+                    con_w.close()
+            if r2 is not None:
+                try:
+                    con_l.execute("BEGIN IMMEDIATE")
+                    lid = _ensure_logical_for_sid(con_l, sid_s, title=(r2[0] or ""))
+                    con_l.execute("COMMIT")
+                except Exception:
+                    with contextlib.suppress(Exception):
+                        con_l.execute("ROLLBACK")
+                    lid = None
         return lid
     finally:
         con_l.close()

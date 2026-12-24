@@ -229,7 +229,7 @@
         </div>
         <div class="pool-grid" id="poolGrid"></div>
 
-        <div class="two-col">
+        <div class="two-col" style="align-items:start">
           <article class="card">
             <div class="card-head"><h2>绑定当前登录账号</h2></div>
             <p class="muted mb">先在 WorkBuddy 登录要保存的账号，再回到这里起个名字绑定。登录态快照只保存在本机。</p>
@@ -241,8 +241,10 @@
           </article>
           <div class="stack">
             <article class="card" id="relayCard">
-              <div class="card-head"><h2>立即接力</h2></div>
-              <p class="muted mb">按显式范围交接对话到目标账号，随后在线验证目标登录态并切换重启 WorkBuddy。</p>
+              <div class="card-head"><h2>积分接力</h2><span class="chip plain" id="relayAutoChip">自动值守未开启</span></div>
+              <p class="muted mb">把当前登录账号的对话交给另一个号，再换登录重启 WorkBuddy。手动交接和后台自动值守现在走同一套安全规则。</p>
+
+              <div class="mg-sec-title">手动交接一次</div>
               <div class="mg-relay-fields">
                 <label class="mini-field"><span>交接范围</span>
                   <select id="relayScope" class="select">
@@ -269,24 +271,33 @@
               </div>
               <div class="mg-relay-grp-link">
                 <span class="mg-relay-grp-note">开启积分接力跟随的分组：<b id="relayFollowGrpN">…</b> 个</span>
-                <button type="button" class="link-btn" data-act="relay_go_groups">分组与随迁设置 →</button>
+                <button type="button" class="link-btn" data-act="relay_go_groups">分组跟随设置 →</button>
               </div>
               <div class="field-row">
                 <select class="select" id="relayTo" aria-label="接力目标账号"></select>
                 <button class="btn primary" data-act="relay">立即接力</button>
               </div>
-            </article>
-            <article class="card">
-              <div class="card-head">
-                <h2>自动接力</h2>
-                <label class="switch" title="余额过低时自动接力"><input type="checkbox" id="autoRelay"><span></span></label>
+              <p class="hint">说明：手动选目标账号时不受下面自动阈值限制；选「全部本地对话 + 移动交接」时会把定时自动化任务归属一并移交。</p>
+
+              <div class="relay-split"></div>
+
+              <div class="relay-auto-head">
+                <div>
+                  <b style="font-size:14px;font-weight:600">自动值守（余额不够时自动换号）</b>
+                  <div class="muted" style="font-size:12px;margin-top:2px">开关拨动后要点右侧「保存自动设置」才会生效</div>
+                </div>
+                <div style="display:flex;align-items:center;gap:8px">
+                  <label class="switch" title="开启或关闭自动接力"><input type="checkbox" id="autoRelay"><span></span></label>
+                </div>
               </div>
-              <p class="muted mb">守护进程定时检查余额，低于阈值时自动接力到下一个可用账号。</p>
+              <p class="muted mb">后台每隔几分钟检查一次当前账号余额：余额 ≤ 阈值时，自动把当前号全部本地对话移交给余额高于阈值的下一个绑定账号，然后换登录重启 WorkBuddy（叠加开启接力跟随的分组）。</p>
               <div class="field-row">
                 <label class="mini-field"><span>阈值（积分）</span><input class="input" id="autoThreshold" type="number" min="0" step="1"></label>
                 <label class="mini-field"><span>间隔（分钟）</span><input class="input" id="autoEvery" type="number" min="1" step="1"></label>
-                <button class="btn" data-act="relay_auto">保存设置</button>
+                <button class="btn" data-act="relay_auto">保存自动设置</button>
               </div>
+              <p class="hint">安全规则：开启后不会立刻切换，约 1 分钟后才开始第一次检查（后悔可直接关掉）；遇到分组「先暂停问我」冲突会安全跳过本次；定时自动化任务默认不随未分组对话移交。</p>
+              <p class="hint" id="relayAutoLast" style="margin-top:4px">正在读取后台守护进程状态…</p>
             </article>
           </div>
         </div>
@@ -294,7 +305,7 @@
 
       <!-- 上下文洞察 -->
       <section class="view" id="view-insights" hidden>
-        <div class="view-tools">
+<div class="view-tools">
           <span class="tools-label">账号范围</span>
           <select class="select slim" id="insScope" aria-label="洞察账号范围"></select>
           <span class="tools-label">日期范围</span>
@@ -328,12 +339,59 @@
           <button class="btn small ghost" data-act="insights_reindex" title="重新扫描本机全部会话记录">重建索引</button>
         </div>
 
-        <div class="ins-status" id="insStatus" hidden>
+        <div class="seg mg-subnav ins-subnav" role="tablist" aria-label="上下文洞察二级页签">
+          <button type="button" class="seg-btn active" role="tab" data-instab="sessions" aria-selected="true">会话与检索</button>
+          <button type="button" class="seg-btn" role="tab" data-instab="charts" aria-selected="false">用量与统计图表</button>
+        </div>
+
+<div class="ins-status" id="insStatus" hidden>
           <span class="spin"></span><span id="insStatusText">正在建立索引…</span>
           <div class="bar"><i id="insStatusBar" style="width:0%"></i></div>
         </div>
 
-        <article class="card ins-kpi-card">
+        <div class="ins-pane" id="insPane-sessions">
+<article class="card">
+          <div class="card-head">
+            <h2>会话</h2>
+            <div class="card-head-right">
+              <span class="chip plain" id="insSessCount">0 个</span>
+            </div>
+          </div>
+          <div class="sess-toolbar">
+            <div class="sess-tools">
+              <input class="input slim" id="insSearch" placeholder="搜索标题、提问或工作区" maxlength="60" aria-label="搜索会话">
+              <select class="select slim" id="insSort" aria-label="排序方式">
+                <option value="recent">按最近活动</option>
+                <option value="tokens">按计费 Token</option>
+                <option value="credits">按积分</option>
+                <option value="context">按上下文占用</option>
+              </select>
+              <label class="check-label"><input type="checkbox" id="insGroup" class="chk"><span>按工作区分组</span></label>
+              <button type="button" class="btn small ghost msg-toggle" id="insMsgToggle" aria-expanded="false" aria-controls="msgSearchPanel" title="在全部账号的对话正文里检索关键词">对话检索</button>
+            </div>
+          </div>
+          <div class="msg-search" id="msgSearchPanel" hidden>
+            <div class="msg-search-head">
+              <span class="msg-search-title">对话检索</span>
+              <span class="msg-search-hint">在全部账号的对话正文里找关键词；想按语义筛选可「复制给 AI 检索」</span>
+            </div>
+            <div class="msg-search-row">
+              <input class="input slim" id="insMsgSearch" placeholder="关键词（多个词用空格，表示同时包含）" maxlength="120" aria-label="对话检索">
+              <label class="check-label"><input type="checkbox" id="insMsgAny" class="chk"><span>任一匹配</span></label>
+              <button type="button" class="btn small primary" id="insMsgGo">检索</button>
+              <button type="button" class="btn small ghost" id="insMsgCopy" title="复制一段给 AI 的检索指令（由 AI 调 CLI 语义筛选并汇总）">复制给 AI 检索</button>
+              <button type="button" class="btn small ghost" id="insMsgClear" hidden>清空</button>
+            </div>
+            <div class="msg-results" id="insMsgResults" hidden></div>
+          </div>
+          <div class="ins-chips in-card" id="insChips" hidden></div>
+          <div class="ins-cards" id="insCards"></div>
+          <div class="empty" id="insEmpty" hidden>所选范围内没有匹配的会话。</div>
+        </article>
+        </div>
+
+        <div class="ins-pane" id="insPane-charts" hidden>
+<article class="card ins-kpi-card">
           <div class="ins-kpi" id="insKpi"></div>
         </article>
 
@@ -396,45 +454,7 @@
             <div class="tally" id="insCmds"></div>
           </article>
         </div>
-
-        <article class="card">
-          <div class="card-head">
-            <h2>会话</h2>
-            <div class="card-head-right">
-              <span class="chip plain" id="insSessCount">0 个</span>
-            </div>
-          </div>
-          <div class="sess-toolbar">
-            <div class="sess-tools">
-              <input class="input slim" id="insSearch" placeholder="搜索标题、提问或工作区" maxlength="60" aria-label="搜索会话">
-              <select class="select slim" id="insSort" aria-label="排序方式">
-                <option value="recent">按最近活动</option>
-                <option value="tokens">按计费 Token</option>
-                <option value="credits">按积分</option>
-                <option value="context">按上下文占用</option>
-              </select>
-              <label class="check-label"><input type="checkbox" id="insGroup" class="chk"><span>按工作区分组</span></label>
-              <button type="button" class="btn small ghost msg-toggle" id="insMsgToggle" aria-expanded="false" aria-controls="msgSearchPanel" title="在全部账号的对话正文里检索关键词">对话检索</button>
-            </div>
-          </div>
-          <div class="msg-search" id="msgSearchPanel" hidden>
-            <div class="msg-search-head">
-              <span class="msg-search-title">对话检索</span>
-              <span class="msg-search-hint">在全部账号的对话正文里找关键词；想按语义筛选可「复制给 AI 检索」</span>
-            </div>
-            <div class="msg-search-row">
-              <input class="input slim" id="insMsgSearch" placeholder="关键词（多个词用空格，表示同时包含）" maxlength="120" aria-label="对话检索">
-              <label class="check-label"><input type="checkbox" id="insMsgAny" class="chk"><span>任一匹配</span></label>
-              <button type="button" class="btn small primary" id="insMsgGo">检索</button>
-              <button type="button" class="btn small ghost" id="insMsgCopy" title="复制一段给 AI 的检索指令（由 AI 调 CLI 语义筛选并汇总）">复制给 AI 检索</button>
-              <button type="button" class="btn small ghost" id="insMsgClear" hidden>清空</button>
-            </div>
-            <div class="msg-results" id="insMsgResults" hidden></div>
-          </div>
-          <div class="ins-chips in-card" id="insChips" hidden></div>
-          <div class="ins-cards" id="insCards"></div>
-          <div class="empty" id="insEmpty" hidden>所选范围内没有匹配的会话。</div>
-        </article>
+        </div>
       </section>
 
       <!-- 对话迁移 -->
@@ -573,7 +593,8 @@
                 <button type="button" class="mg-chip" data-mgconf="sametitle" id="mgSameTitleChip">只看同名不同内容</button>
               </div>
               <div class="mg-ledger-tools-r">
-                <input class="input slim" id="ledgerSearch" placeholder="搜索标题、编号或账号" maxlength="60" aria-label="搜索会话家族">
+                <input class="input slim" id="ledgerSearch" placeholder="搜索标题、编号或账号" maxlength="60" aria-label="搜索会话家族" title="这里只搜标题、编号或账号；想搜聊天里说过的话请点右侧「搜聊天正文 →」">
+                <button type="button" class="link-btn small" data-act="mg_go_body_search" title="去「上下文洞察」按聊天正文里的关键词检索">搜聊天正文 →</button>
                 <button type="button" class="btn small ghost" id="mgScanBtn" data-act="mg_scan" title="重新对比本地各副本内容是否一致">重新检查版本</button>
                 <button type="button" class="icon-btn" data-act="mg_ledger_refresh" title="刷新列表" aria-label="刷新列表">
                   <svg viewBox="0 0 24 24" width="15" height="15" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round"><path d="M20 12a8 8 0 1 1-2.4-5.7"/><path d="M20 4.8V9h-4.2"/></svg>
@@ -725,8 +746,8 @@
 <div class="mg-drawer-mask" id="mgDrawerMask" hidden>
   <aside class="mg-drawer" id="mgDrawer" role="dialog" aria-modal="true" aria-labelledby="mgDrawerTitle">
     <div class="mg-drawer-head">
-      <div class="mg-drawer-title" id="mgDrawerTitle">会话护照</div>
-      <button type="button" class="icon-btn" id="mgDrawerClose" aria-label="关闭护照抽屉">
+      <div class="mg-drawer-title" id="mgDrawerTitle">对话详情</div>
+      <button type="button" class="icon-btn" id="mgDrawerClose" aria-label="关闭对话详情">
         <svg viewBox="0 0 24 24" width="16" height="16" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round"><path d="M6 6l12 12M18 6L6 18"/></svg>
       </button>
     </div>

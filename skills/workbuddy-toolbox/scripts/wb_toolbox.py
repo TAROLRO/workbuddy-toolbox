@@ -38,8 +38,8 @@ from datetime import datetime
 from string import Template
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "1.5.1"
-# 引导完成标记仍沿用 1.5.0：1.5.1 只新增「通用」设置页，不让已完成/跳过 1.5.0 引导的用户重复看引导
+VERSION = "1.5.2"
+# 引导完成标记仍沿用 1.5.0：后续小版本不重复弹已完成/已跳过的 1.5.0 引导
 GUIDE_VERSION = "1.5.0"
 
 _HELPER_LOCK = threading.Lock()
@@ -7234,18 +7234,76 @@ def _probe_target_before_switch(target_uid, target_name, allow_unverified=False,
     return probe
 
 
-def cmd_relay_now(args):
+def _relay_auto_state_path():
+    return os.path.join(data_dir(), "relay-auto.json")
+
+
+def load_relay_auto_state():
+    raw = read_json(_relay_auto_state_path(), None)
+    return raw if isinstance(raw, dict) else {}
+
+
+def _save_relay_auto_state(status, message, extra=None):
+    st = {"at": now_iso(), "ts": time.time(), "status": str(status or "unknown"), "message": str(message or "")}
+    if isinstance(extra, dict):
+        for k, v in extra.items():
+            if k not in ("at", "ts", "status", "message"):
+                st[k] = v
+    try:
+        write_json_atomic(_relay_auto_state_path(), st)
+    except OSError:
+        pass
+    return st
+
+
+def _daemon_running_simple():
+    """只读 daemon.pid 判断守护进程是否在跑（不调用 schtasks，避免外部命令与黑名单开销）。"""
+    pid = _daemon_pid()
+    return bool(pid and _pid_alive(pid))
+
+
+def _relay_auto_tick_decision(prev_on, next_check, cfg, now):
+    """守护进程自动接力节拍计算（纯函数，便于测试）：
+    - 从未开启变为开启（含守护进程刚启动 prev_on=None）时，先给 60 秒反悔宽限期，不立即触发；
+    - 到点后每 every_min 分钟检查一次；
+    - 返回 (enabled, next_check_ts, should_run_now, new_prev_on)。
+    """
+    want = bool((cfg or {}).get("relay_auto"))
+    every_min = max(1.0, float((cfg or {}).get("relay_every_min") or 5.0))
+    every_sec = every_min * 60.0
+    if want and prev_on is not True:
+        return True, float(now) + 60.0, False, True
+    if not want and prev_on is True:
+        return False, float(now) + every_sec, False, False
+    if not want:
+        return False, float(next_check), False, False
+    if float(now) >= float(next_check):
+        return True, float(now) + every_sec, True, True
+    return True, float(next_check), False, True
+
+
+def _relay_handoff_core(args, auto=False):
+    """手动「立即接力」与后台「自动接力」共用的交接与切换核心（v1.5.2 起共用一套规则）。
+
+    共用规则：
+      - 目标选择：显式指定 --to 用指定目标（手动时不拿自动阈值卡目标余额）；未指定时用积分池临期优先下一站（要求余额 > 阈值）。
+      - 切号前一律在线预检目标令牌（auto=True 时强制不允许 allow_unverified 放行未验证令牌）。
+      - 分组：尊重「积分接力时带上」分组（trigger_relay、组模式与组随附包）；遇「先暂停问我」未决冲突抛 GROUP_CONFLICT_PAUSE，0 写入、不切号。
+      - 自动化：手动仍只在「--all 且 move」时移交；自动接力全局默认不移交定时自动化（组显式单独携带的按组规则）。
+    抛 ToolError 表示已在写入前安全中止（除 RELAY_PARTIAL 外数据未动）；成功返回结果 dict（不直接 emit）。
+    """
     cfg = load_config()
     threshold = args.threshold if getattr(args, "threshold", None) is not None else float(cfg.get("relay_threshold") or 0)
     ctx = resolve_account(None)
     source_uid = ctx["uid"]
     source_name = decrypt_nickname(ctx) or "当前登录"
-    allow_unverified = bool(getattr(args, "allow_unverified", False))
+    allow_unverified = False if auto else bool(getattr(args, "allow_unverified", False))
     mode = str(getattr(args, "mode", None) or "move").lower()
     if mode not in ("move", "copy"):
         raise ToolError("BAD_MODE", "接力模式仅支持 move 或 copy")
 
-    target_name = args.to
+    extra_warnings = []
+    target_name = str(getattr(args, "to", None) or "").strip() or None
     if target_name:
         entry = _target_uid_for_account(target_name)
         target_ctx = resolve_account(target_name)
@@ -7257,7 +7315,13 @@ def cmd_relay_now(args):
         except ToolError as e:
             raise ToolError("TARGET_ERROR", "读取目标账号「%s」积分失败：%s" % (target_name, e.message))
         if float(ttotal or 0) <= threshold:
-            raise ToolError("TARGET_LOW", "目标账号「%s」余额 %s ≤ 阈值 %g，请换一个账号或降低阈值" % (target_name, _fmt_credit(ttotal), threshold))
+            if auto:
+                raise ToolError("TARGET_LOW", "目标账号「%s」余额 %s ≤ 阈值 %g" % (target_name, _fmt_credit(ttotal), threshold))
+            # 手动显式指定目标时尊重用户选择，不拿自动接力的阈值卡人，只在报告里提示一句
+            extra_warnings.append(
+                "提示：目标账号「%s」当前余额 %s 不高于自动接力阈值 %g，本次按你手动指定的目标继续"
+                % (target_name, _fmt_credit(ttotal), threshold)
+            )
     else:
         pool = _compute_pool(threshold)
         nxt = pool.get("next_entry")
@@ -7274,43 +7338,49 @@ def cmd_relay_now(args):
     if target_uid == source_uid:
         raise ToolError("SAME_ACCOUNT", "目标账号与当前账号是同一个登录身份，无需接力")
 
-    # C4 安全顺序：先做目标快照在线 refresh 预检，再动任何对话数据。
-    # 目标 refresh 被撤销（如 HTTP 401）时，在关闭客户端和迁移会话之前拦截。
-    _probe_target_before_switch(target_uid, target_name, allow_unverified=allow_unverified, purpose="积分接力")
+    _probe_target_before_switch(
+        target_uid, target_name, allow_unverified=allow_unverified,
+        purpose=("自动接力" if auto else "积分接力"),
+    )
 
     explicit_selected = None
     raw_ids = getattr(args, "ids", None)
     if raw_ids:
-        raw = [x.strip() for chunk in raw_ids for x in chunk.split(",") if x.strip()]
+        raw = [x.strip() for chunk in raw_ids for x in (chunk.split(",") if isinstance(chunk, str) else [str(chunk)]) if x.strip()]
         eligible = set(_live_local_ids(source_uid))
         bad = [x for x in raw if x not in eligible]
         if bad:
             raise ToolError("INVALID_SESSION", "以下对话不在可接力范围（需属于来源账号且为本地未删除对话）：%s" % ", ".join(short(x, 40) for x in bad[:8]))
         explicit_selected = list(dict.fromkeys(raw))
-    elif args.all:
+    elif getattr(args, "all", False):
         explicit_selected = _live_local_ids(source_uid)
-    else:
-        sid = args.session_id or os.environ.get("CODEBUDDY_SESSION_ID")
+    elif not auto:
+        sid = getattr(args, "session_id", None) or os.environ.get("CODEBUDDY_SESSION_ID")
         if sid:
             eligible = set(_live_local_ids(source_uid))
             if sid in eligible:
                 explicit_selected = [sid]
-            elif args.session_id:
+            elif getattr(args, "session_id", None):
                 raise ToolError("INVALID_SESSION", "指定的会话不在当前账号的可迁移范围内：%s" % sid)
     explicit_selected = list(explicit_selected or [])
 
-    # C2/C3：合并开启 trigger_relay 的分组规则（默认尊重分组的 trigger_relay 开关；--no-follow-groups 可整体关闭）。
     fg_flag = getattr(args, "follow_groups", None)
-    follow_groups = bool(load_config().get("mg_follow_relay", True)) if fg_flag is None else bool(fg_flag)
+    follow_groups = bool(cfg.get("mg_follow_relay", True)) if fg_flag is None else bool(fg_flag)
     plan = None
     if follow_groups:
         plan = _lineage().plan_groups(trigger="relay", target_uid=target_uid, target_name=target_name, from_uid=source_uid)
         sm = plan.get("summary") or {}
         if int(sm.get("pause_blocked") or 0) > 0:
+            if auto:
+                raise ToolError(
+                    "GROUP_CONFLICT_PAUSE",
+                    "开启接力跟随的分组中有 %d 项与目标账号副本内容不一样，且分组设为「先暂停问我」，已安全跳过本次自动接力（数据未动、未切号）。请到「对话迁移 → 分组跟随」处理差异或调整冲突策略" % sm["pause_blocked"],
+                )
             raise ToolError(
                 "GROUP_CONFLICT_PAUSE",
-                "开启接力跟随的分组中有 %d 项与目标账号已有副本冲突，且策略为「暂停询问」，已在迁移与切号前中止（数据未动）。"
-                "请到「分组与随迁」调整冲突策略或选择并存，或加 --no-follow-groups 不随组。" % sm["pause_blocked"])
+                "开启接力跟随的分组中有 %d 项与目标账号已有副本冲突，且策略为「先暂停问我」，已在迁移与切号前中止（数据未动）。"
+                "请到「对话迁移 → 分组跟随」调整冲突策略或选择并存，或加 --no-follow-groups 不随组。" % sm["pause_blocked"],
+            )
 
     ids_all = []
     for sid in explicit_selected:
@@ -7322,7 +7392,7 @@ def cmd_relay_now(args):
             if src and it.get("planned_action") in ("copy", "move") and src not in ids_all:
                 ids_all.append(src)
 
-    if not ids_all:
+    if not ids_all and not auto:
         raise ToolError(
             "NO_SESSION",
             "没有可交接的会话：未指定 --ids/--all、未识别当前对话，且开启接力跟随的分组也没有需要新增交接的会话。未执行任何迁移。",
@@ -7330,231 +7400,222 @@ def cmd_relay_now(args):
 
     import uuid as _uuid
     op_id = "rl_" + _uuid.uuid4().hex[:12]
-    item_modes, decisions, item_actions, item_group_names, item_extras = {}, {}, {}, {}, {}
-    explicit_set = set(explicit_selected)
-    for sid in explicit_selected:
-        item_modes[sid] = mode
-        item_actions[sid] = mode
-        decisions[sid] = "keep_both"
-    if plan:
-        for it in plan.get("items") or []:
-            src = it.get("src_sid")
-            if not src:
-                continue
-            item_group_names[src] = it.get("group_names") or []
-            if src in explicit_set:
-                continue  # 用户显式点名的会话优先按接力 mode 交接
-            pa = it.get("planned_action")
-            if pa in ("copy", "move"):
-                item_actions[src] = pa
-                item_modes[src] = it.get("item_mode") or pa
-                dec = it.get("decision") or "keep_both"
-                decisions[src] = dec
-            else:
-                item_actions[src] = "skip"
-            if isinstance(it.get("extras"), dict):
-                item_extras[src] = it["extras"]
+    manifest_path = None
+    if ids_all:
+        item_modes, decisions, item_actions, item_group_names, item_extras = {}, {}, {}, {}, {}
+        explicit_set = set(explicit_selected)
+        for sid in explicit_selected:
+            item_modes[sid] = mode
+            item_actions[sid] = mode
+            decisions[sid] = "keep_both"
+        if plan:
+            for it in plan.get("items") or []:
+                src = it.get("src_sid")
+                if not src:
+                    continue
+                item_group_names[src] = it.get("group_names") or []
+                if src in explicit_set:
+                    continue
+                pa = it.get("planned_action")
+                if pa in ("copy", "move"):
+                    item_actions[src] = pa
+                    item_modes[src] = it.get("item_mode") or pa
+                    decisions[src] = it.get("decision") or "keep_both"
+                else:
+                    item_actions[src] = "skip"
+                if isinstance(it.get("extras"), dict):
+                    item_extras[src] = it["extras"]
 
-    opts = {
-        "spaces": True, "memory": True, "connectors": True,
-        # 自动化归属移交只在显式 --all 且 move 模式下允许；copy 绝不搬走源自动化
-        "automations": bool(args.all and mode == "move"),
-        "cloud_mapping": mode == "move",
-    }
-    spec = {
-        "kind": "relay",
-        "mode": mode,
-        "from_uid": source_uid,
-        "to_uid": target_uid,
-        "to_name": target_name,
-        "to": target_name,
-        "ids": ids_all,
-        "decisions": decisions,
-        "item_modes": item_modes,
-        "item_actions": item_actions,
-        "item_group_names": item_group_names,
-        "item_extras": item_extras,
-        "extras": opts,
-        "confirm_mapping_move": True,
-        "strict": False,
-        "switch_op_id": op_id,
-    }
-    res = _lineage().execute_transfer(spec)
-    manifest_path = res.get("manifest") or res.get("manifest_path")
-    manifest = res.get("manifest_data") or (read_json(manifest_path, None) if manifest_path else None) or {}
+        opts = {
+            "spaces": True, "memory": True, "connectors": True,
+            "automations": (False if auto else bool(getattr(args, "all", False) and mode == "move")),
+            "cloud_mapping": (True if auto else mode == "move"),
+        }
+        spec = {
+            "kind": ("auto_relay" if auto else "relay"),
+            "mode": mode,
+            "from_uid": source_uid,
+            "to_uid": target_uid,
+            "to_name": target_name,
+            "to": target_name,
+            "ids": ids_all,
+            "decisions": decisions,
+            "item_modes": item_modes,
+            "item_actions": item_actions,
+            "item_group_names": item_group_names,
+            "item_extras": item_extras,
+            "extras": opts,
+            "confirm_mapping_move": True,
+            "strict": False,
+            "switch_op_id": op_id,
+        }
+        res = _lineage().execute_transfer(spec)
+        manifest_path = res.get("manifest") or res.get("manifest_path")
+        manifest = res.get("manifest_data") or (read_json(manifest_path, None) if manifest_path else None) or {}
+        count_done = int(res.get("written") if res.get("written") is not None else (int(res.get("moved") or manifest.get("moved") or 0) + int(res.get("copied") or 0)))
+        summary_txt = res.get("report") or _migration_report(manifest)
+        warnings = list(res.get("warnings") or manifest.get("warnings") or []) + extra_warnings
+    else:
+        # 自动接力无人值守：当前号本地对话为 0 时只切号，不搬空清单
+        count_done = 0
+        manifest = {}
+        summary_txt = "当前号没有需要交接的本地对话（0 写入）"
+        warnings = extra_warnings
 
-    delay = max(0.5, float(getattr(args, "delay", 2.5)))
-    count_done = int(res.get("written") if res.get("written") is not None else (int(res.get("moved") or manifest.get("moved") or 0) + int(res.get("copied") or 0)))
     migration = {
-        "done": True,
-        "ok": True,
-        "count": count_done,
-        "manifest": manifest_path,
-        "report": res.get("report") or _migration_report(manifest),
-        "warnings": list(res.get("warnings") or manifest.get("warnings") or []),
+        "done": True, "ok": True, "count": count_done,
+        "manifest": manifest_path, "report": summary_txt, "warnings": warnings,
     }
-    # group_transfer_done=True + _spawn_switch_worker(follow_groups=False) 双重保证 switch hook 不会二次执行。
+    delay = 2.0 if auto else max(0.5, float(getattr(args, "delay", 2.5) or 2.5))
     switch_state_begin(op_id, target_name, target_uid, True,
-                       extra={"kind": "relay", "migration": migration, "group_transfer_done": True, "relay_mode": mode})
+                       extra={"kind": "auto_relay" if auto else "relay", "migration": migration,
+                              "auto": bool(auto), "group_transfer_done": True, "relay_mode": mode})
     try:
-        _spawn_switch_worker(target_name, delay, launch=True, op_id=op_id, follow_groups=False, allow_unverified=allow_unverified)
+        _spawn_switch_worker(target_name, delay, launch=True, op_id=op_id, follow_groups=False,
+                             allow_unverified=allow_unverified)
     except Exception as e:  # noqa: BLE001
-        msg = "数据已处理（备份 %s），但启动切换进程失败：%s。请在任务与回滚里点「仅重试切换账号」或用 accounts switch %s 重试" % (
-            manifest_path, short(e), target_name)
-        switch_state_set(op_id, "failed", ok=False, code="SWITCH_SPAWN_FAILED", message=msg)
-        return emit({
-            "ok": False,
-            "result": "RELAY_PARTIAL",
+        switch_state_set(op_id, "failed", ok=False, code="SWITCH_SPAWN_FAILED",
+                         message="启动切换进程失败：%s" % short(e))
+        msg = "对话数据已处理（备份 %s），但启动切换进程失败：%s。请在「历史与恢复」里点「仅重试切换」或执行 accounts switch %s" % (
+            manifest_path or "-", short(e), target_name)
+        return {
+            "ok": False, "result": "RELAY_PARTIAL",
             "error": {"code": "SWITCH_SPAWN_FAILED", "message": msg},
-            "op_id": op_id,
-            "migration": migration,
-            "switch": {"stage": "failed", "ok": False, "code": "SWITCH_SPAWN_FAILED", "message": msg},
-        }, 1)
+            "op_id": op_id, "migration": migration,
+            "switch": {"stage": "failed", "ok": False, "code": "SWITCH_SPAWN_FAILED", "message": short(e)},
+        }
 
-    try:
-        _lineage().attach_switch(batch_op_id=manifest.get("op_id"), manifest_path=manifest_path,
-                                 switch_op_id=op_id, to_name=target_name)
-    except Exception:  # noqa: BLE001
-        pass
+    if manifest.get("op_id"):
+        try:
+            _lineage().attach_switch(batch_op_id=manifest.get("op_id"), manifest_path=manifest_path,
+                                     switch_op_id=op_id, to_name=target_name)
+        except Exception:  # noqa: BLE001
+            pass
+
     preview = [{"id": s, "title": s[:8]} for s in ids_all[:10]]
     info = {
         "at": now_iso(), "from": {"uid": source_uid, "name": source_name},
         "to": {"uid": target_uid, "name": target_name, "nickname": target_nick},
         "session_ids": ids_all, "mode": mode, "manifest": manifest_path,
+        "auto": bool(auto),
     }
     try:
         write_json_atomic(os.path.join(data_dir(), "relay-last.json"), info)
     except OSError:
         pass
+
     report = "对话已%s到「%s」：%s。WorkBuddy 将在约 %.1f 秒后自动切换到「%s」，重启后即可继续任务。备份：%s" % (
-        "复制" if mode == "copy" else "迁移", target_name, migration["report"], delay, target_name, manifest_path,
+        "复制" if mode == "copy" else "迁移", target_name, summary_txt, delay, target_name, manifest_path or "-",
     )
-    if migration.get("warnings"):
-        report += "；注意：" + "；".join(migration["warnings"])
-    return emit({
-        "ok": True,
-        "result": "RELAY_SCHEDULED",
-        "mode": mode,
-        "report": report,
-        "op_id": op_id,
-        "migration": migration,
+    if warnings:
+        report += "；注意：" + "；".join(warnings)
+    return {
+        "ok": True, "result": "RELAY_SCHEDULED", "mode": mode, "report": report,
+        "op_id": op_id, "migration": migration,
         "target": {"name": target_name, "uid": target_uid, "nickname": target_nick, "total": ttotal},
-        "carried_sessions": count_done,
-        "sessions": preview,
-        "manifest": manifest_path,
-        "db_backup": res.get("db_backup") or manifest.get("db_backup"),
-    })
+        "carried_sessions": count_done, "sessions": preview,
+        "manifest": manifest_path, "db_backup": res.get("db_backup") if ids_all else None,
+    }
+
+
+def cmd_relay_now(args):
+    out = _relay_handoff_core(args, auto=False)
+    return emit(out, 0 if out.get("ok") else 1)
 
 
 def cmd_relay_auto(args):
+    state = str(getattr(args, "state", None) or "status").lower()
     cfg = load_config()
-    state = args.state
+    last_st = load_relay_auto_state()
     if state == "status":
-        st = _autostart_state()
+        running = _daemon_running_simple()
+        st_txt = ("已开启" if cfg.get("relay_auto") else "未开启")
+        report = "自动接力：%s（余额 ≤ %s 分时触发，每 %s 分钟检查一次）；后台守护进程%s。%s" % (
+            st_txt, _fmt_credit(cfg.get("relay_threshold")), cfg.get("relay_every_min"),
+            "运行中" if running else "未运行",
+            ("最近一次记录：" + str(last_st.get("message"))) if last_st.get("message") else "",
+        )
         return emit({
-            "ok": True,
-            "relay_auto": bool(cfg.get("relay_auto")),
-            "threshold": cfg.get("relay_threshold"),
-            "every_min": cfg.get("relay_every_min"),
-            "daemon_running": bool(st.get("daemon_running")),
-            "autostart_installed": bool(st.get("installed")),
-            "report": "自动接力：%s（阈值 %s 分，每 %s 分钟检查一次）；守护进程%s" % (
-                "已开启" if cfg.get("relay_auto") else "未开启",
-                _fmt_credit(cfg.get("relay_threshold")), cfg.get("relay_every_min"),
-                "运行中" if st.get("daemon_running") else "未运行"),
+            "ok": True, "relay_auto": bool(cfg.get("relay_auto")),
+            "threshold": cfg.get("relay_threshold"), "every_min": cfg.get("relay_every_min"),
+            "daemon_running": running, "first_check_delay_sec": 60, "last_state": last_st,
+            "report": report,
         })
     if state == "off":
         cfg["relay_auto"] = False
         save_config(cfg)
-        return emit({"ok": True, "relay_auto": False, "report": "已关闭自动接力（守护进程仍在负责每日签到）"})
+        _invalidate_state_cache()
+        return emit({"ok": True, "relay_auto": False, "report": "已关闭自动接力（后台约 20 秒内自动生效，无需重启守护进程）"})
+
     # on
-    if args.threshold is not None:
+    was_on = bool(cfg.get("relay_auto"))
+    if getattr(args, "threshold", None) is not None:
         cfg["relay_threshold"] = max(0.0, float(args.threshold))
-    if args.every is not None:
+    if getattr(args, "every", None) is not None:
         cfg["relay_every_min"] = max(1.0, float(args.every))
     cfg["relay_auto"] = True
     save_config(cfg)
-    st = _autostart_state()
-    # 重启守护进程以确保加载到带自动接力能力的最新脚本
-    was_running = bool(st.get("daemon_running"))
-    if was_running:
-        _stop_daemon()
-        time.sleep(0.6)
-    started = _start_daemon_detached(0.0)
-    report = "已开启自动接力：守护进程每 %g 分钟检查当前账号积分，余额 ≤ %g 分时，自动把本地对话、记忆、连接器迁移到临期优先的下一账号并切换（WorkBuddy 会重启，任务在迁移后的对话里继续）。%s" % (
-        cfg["relay_every_min"], cfg["relay_threshold"],
-        "守护进程已按新配置重启。" if was_running and started else ("已启动守护进程。" if started else ""))
-    if not st.get("installed"):
-        report += " 注意：尚未安装开机自启，下次登录不会自动运行；建议说「安装开机自启签到」。"
+    _invalidate_state_cache()
+
+    # 守护进程每 20 秒热读 config.json，正在运行就绝不重启它（避免脱离计划任务 svchost.exe 托管）
+    was_running = _daemon_running_simple()
+    started = True
+    if not was_running:
+        started = _start_daemon_detached(15.0)
+
+    cfg_now = load_config()
+    report = (
+        "已开启自动接力（后台每 20 秒自动读取配置，无需重启守护进程）。余额 ≤ %s 分、每 %s 分钟检查一次。"
+        "开启后有 1 分钟反悔宽限期，第一次检查在约 1 分钟后进行（不会立刻切换重启）；"
+        "触发时会移交当前号全部本地对话并重启 WorkBuddy，遇到分组「先暂停问我」冲突会安全跳过本次。"
+    ) % (_fmt_credit(cfg_now.get("relay_threshold")), cfg_now.get("relay_every_min"))
+    if not was_running:
+        report += ("守护进程当前未运行，已尝试拉起新的守护进程。" if started
+                   else "注意：守护进程当前未运行且拉起失败，请先确认「WorkBuddyToolbox-Daemon」计划任务已启动，否则不会自动触发。")
+
     return emit({
-        "ok": True,
-        "relay_auto": True,
-        "threshold": cfg["relay_threshold"],
-        "every_min": cfg["relay_every_min"],
-        "daemon_started": started,
-        "daemon_restarted": was_running and started,
-        "daemon_running": bool(started or was_running),
-        "autostart_installed": bool(st.get("installed")),
-        "report": report,
+        "ok": True, "relay_auto": True,
+        "threshold": cfg_now.get("relay_threshold"), "every_min": cfg_now.get("relay_every_min"),
+        "was_already_on": was_on, "daemon_started": started, "daemon_restarted": False,
+        "daemon_running": bool(was_running or started), "first_check_delay_sec": 60,
+        "last_state": last_st, "report": report,
     })
 
 
 def _auto_relay_step(threshold):
-    """守护进程自动接力：当前账号余额 ≤ 阈值时交接本地对话并切换。切换前先在线验证目标令牌，避免迁到死号。"""
+    """守护进程自动接力：余额 ≤ 阈值时走统一 _relay_handoff_core 交接并切换；冲突/预检失败安全跳过并记录状态。"""
     ctx = resolve_account(None)
     cur_uid = ctx["uid"]
     credits = fetch_credits_snapshot(ctx)
     total = float(credits.get("total") or 0)
     if total > threshold:
         return None
-    pool = _compute_pool(threshold)
-    target = None
-    for e in pool["accounts"]:
-        if e.get("bound") and e.get("ok") and not e.get("active") and float(e.get("total") or 0) > threshold:
-            target = e
-            break
-    if not target:
-        return "自动接力待命：当前余额 %.2f ≤ 阈值 %g，但没有可接力的绑定账号（需余额 > 阈值）" % (total, threshold)
-    target_name = target["name"]
-    target_uid = target["uid"]
-    # 自动接力无人值守，更必须在迁移前在线预检目标快照；401/未验证一律不动数据、不切号。
-    try:
-        _probe_target_before_switch(target_uid, target_name, allow_unverified=False, purpose="自动接力")
-    except ToolError as e:
-        return "自动接力已安全拦截（未迁移任何对话、未切换账号）：目标「%s」登录态预检未通过（%s：%s）" % (
-            target_name, e.code, e.message)
 
-    rows = _live_local_rows(cur_uid)
-    ids = [r[0] for r in rows]
-    import uuid as _uuid
-    op_id = "rl_" + _uuid.uuid4().hex[:12]
-    manifest_path = None
-    if ids:
-        opts = {"mode": "move", "spaces": True, "memory": True, "connectors": True, "automations": True,
-                "cloud_mapping": True, "kind": "auto_relay", "switch_op_id": op_id, "confirm_mapping_move": True}
-        manifest, manifest_path = perform_migration(
-            cur_uid, decrypt_nickname(ctx) or ctx.get("name"), target_uid, target_name, ids,
-            [{"id": r[0], "title": r[2] or r[1] or "(无标题)", "updated": fmt_ms(r[3])} for r in rows], opts)
-        summary = _migration_report(manifest)
-    else:
-        manifest = {}
-        summary = "无本地对话需迁移"
-    migration = {
-        "done": True, "ok": True, "count": len(ids),
-        "manifest": manifest_path, "report": summary,
-        "warnings": list(manifest.get("warnings") or []),
-    }
-    switch_state_begin(op_id, target_name, target_uid, True,
-                       extra={"kind": "relay", "migration": migration, "auto": True, "group_transfer_done": True})
+    ns = argparse.Namespace(
+        to=None, ids=None, all=True, session_id=None, mode="move",
+        threshold=threshold, delay=2.0, follow_groups=None, allow_unverified=False,
+    )
     try:
-        _spawn_switch_worker(target_name, 2.0, launch=True, op_id=op_id, follow_groups=False)
+        out = _relay_handoff_core(ns, auto=True)
+    except ToolError as e:
+        msg = "自动接力已安全跳过：%s" % e.message
+        st_code = "paused" if e.code == "GROUP_CONFLICT_PAUSE" else "skipped"
+        _save_relay_auto_state(st_code, msg, {"code": e.code, "balance": total})
+        return msg
     except Exception as e:  # noqa: BLE001
-        switch_state_set(op_id, "failed", ok=False, code="SWITCH_SPAWN_FAILED",
-                         message="启动切换进程失败：%s" % short(e))
-        return "自动接力 → %s：%s；但启动切换进程失败（%s），manifest=%s" % (
-            target_name, summary, short(e), manifest_path or "-")
-    return "自动接力 → %s（当前余额 %.2f ≤ 阈值 %g）：%s；manifest=%s" % (
-        target_name, total, threshold, summary, manifest_path or "-")
+        msg = "自动接力已安全跳过（异常）：%s: %s" % (type(e).__name__, short(e))
+        _save_relay_auto_state("error", msg, {"balance": total})
+        return msg
+
+    tgt_name = (out.get("target") or {}).get("name") or "下一站"
+    report = out.get("report") or ""
+    _save_relay_auto_state(
+        "triggered" if out.get("ok") else "partial",
+        "已自动接力到「%s」：%s" % (tgt_name, (out.get("migration") or {}).get("report") or report),
+        {"target_name": tgt_name, "balance": total, "op_id": out.get("op_id")},
+    )
+    # 返回以「自动接力 →」开头的消息让守护进程进入长冷却（≥30 分钟），无论切换是否已重启都先等客户端稳定
+    return "自动接力 → %s（当前余额 %.2f ≤ 阈值 %g）：%s" % (tgt_name, total, threshold, report or "-")
 
 
 # ---------------------------------------------------------------------------
@@ -7942,7 +8003,7 @@ def _daemon_log(msg):
 
 
 def cmd_daemon(args):
-    """登录后常驻的轻量守护：启动时与每日固定时刻自动完成「每日签到 + 派猫猫旅行」，并按 4 小时 10 分后的定时点统一领取；另做自动接力检查。"""
+    """登录后常驻的轻量守护：按开关与设置自动完成每日签到、派猫猫与定时领取；每 20 秒热读 config.json 检查自动接力设置变化。"""
     lock = _acquire_daemon_lock()
     if lock is None:
         return 0  # 已有实例在运行
@@ -7950,15 +8011,18 @@ def cmd_daemon(args):
     delay = max(0.0, float(getattr(args, "delay", 45.0)))
     if delay:
         time.sleep(delay)
-    next_auto_check = 0.0
+    now0 = time.time()
+    next_auto_check = now0 + 60.0
+    prev_auto_on = None
     travel_login_tick = True
     while True:
         try:
             cfg = load_config()
-            if cfg.get("relay_auto") and time.time() >= next_auto_check:
+            want_auto, next_auto_check, do_auto, prev_auto_on = _relay_auto_tick_decision(
+                prev_auto_on, next_auto_check, cfg, time.time())
+            if do_auto:
                 every = max(1.0, float(cfg.get("relay_every_min") or 5.0))
                 threshold = max(0.0, float(cfg.get("relay_threshold") or 0.0))
-                next_auto_check = time.time() + every * 60
                 try:
                     msg = _auto_relay_step(threshold)
                     if msg:
@@ -7968,8 +8032,10 @@ def cmd_daemon(args):
                             next_auto_check = time.time() + max(1800.0, every * 120)
                 except ToolError as e:
                     _daemon_log("auto relay skipped: %s" % e.message)
+                    _save_relay_auto_state("skipped", e.message)
                 except Exception as e:  # noqa: BLE001
                     _daemon_log("auto relay error: %s: %s" % (type(e).__name__, e))
+                    _save_relay_auto_state("error", "%s: %s" % (type(e).__name__, e))
             try:
                 _travel_auto_tick(cfg, now=time.time(), startup=travel_login_tick)
             except ToolError as e:
@@ -8681,6 +8747,12 @@ def _build_ui_state(days=7):
         data["travel_auto"] = travel_auto_public()
     except Exception:  # noqa: BLE001
         data["travel_auto"] = None
+    try:
+        data["relay_auto_state"] = load_relay_auto_state()
+        data["relay_auto_daemon"] = _daemon_running_simple()
+    except Exception:  # noqa: BLE001
+        data["relay_auto_state"] = {}
+        data["relay_auto_daemon"] = False
     data["version"] = VERSION
     data["days"] = data.get("days") or days
     try:

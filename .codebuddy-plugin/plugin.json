@@ -1,8 +1,8 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "workbuddy-toolbox",
-  "version": "1.5.1",
-  "description": "WorkBuddy 本地工具箱：一键签到与自动签到开关、派猫猫旅行与定时领取、多账号切换与分组跟随、对话复制/移动与版本对比、批次撤销、积分接力、上下文洞察与全文检索，支持主题切换、更新检查、个性化设置与新手引导",
+  "version": "1.5.2",
+  "description": "WorkBuddy 本地工具箱：一键签到与自动签到开关、派猫猫旅行与定时领取、多账号切换与分组跟随、对话复制/移动与版本对比、批次撤销、统一规则的手动/自动积分接力、上下文洞察全文检索与副本互跳，支持主题切换、更新检查、个性化设置与新手引导",
   "author": {
     "name": "local"
   },
@@ -26,7 +26,7 @@
           "en": "WorkBuddy Toolbox"
         },
         "description": {
-          "zh": "交互式面板：一键签到与自动签到开关、派猫猫旅行与默认时间设置、账号切换与分组跟随、对话复制/移动与来源版本查看、历史撤销恢复、积分池与接力、上下文洞察与全文检索；左下角「设置」含通用（白天/黑夜/跟随系统主题、GitHub 检查更新）与个性化配置、新手引导。",
+          "zh": "交互式面板：一键签到与自动签到开关、派猫猫旅行与默认时间设置、账号切换与分组跟随、对话复制/移动与来源版本查看、历史撤销恢复、手动与自动统一规则的积分接力（自动值守带 1 分钟宽限与冲突保护）、上下文洞察会话检索与副本互跳；左下角「设置」含通用（主题、检查更新）与个性化配置、新手引导。",
           "en": "WorkBuddy local toolbox with an interactive local UI: one-click check-in, account bind/switch with group session follow, safe migration workbench (copy/move, lineage passport, content fingerprint states, guarded rollback), credit pool & relay, and usage insights."
         }
       }
