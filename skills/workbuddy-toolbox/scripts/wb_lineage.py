@@ -1601,6 +1601,184 @@ def _resolve_logical_key(key):
         con_l.close()
 
 
+def _passport_ts_ms(value):
+    """把 ISO 字符串或秒/毫秒时间戳统一成毫秒 int，无法解析返回 0。"""
+    if value is None or value == "":
+        return 0
+    if isinstance(value, (int, float)):
+        return int(value if value > 1e11 else value * 1000)
+    s = str(value).strip()
+    if not s:
+        return 0
+    try:
+        f = float(s)
+        return int(f if f > 1e11 else f * 1000)
+    except ValueError:
+        pass
+    sec = _iso_to_ts(s)
+    return int(sec * 1000) if sec else 0
+
+
+def _passport_seq_prefix_extra(con_l, clone_sid, src_sid, inst_map):
+    """只读用缓存 seq_json 比较副本是否比源会话多出内容；返回是否有新增内容（未知为 False）。"""
+    try:
+        cj = (inst_map.get(clone_sid) or {}).get("seq_json")
+        sj = (inst_map.get(src_sid) or {}).get("seq_json")
+        if not cj or not sj:
+            return False
+        ca = json.loads(cj)
+        sa = json.loads(sj)
+        if not isinstance(ca, list) or not isinstance(sa, list):
+            return False
+        cp = 0
+        for x, y in zip(ca, sa):
+            if x != y:
+                break
+            cp += 1
+        return cp < len(ca)
+    except Exception:
+        return False
+
+
+def _passport_copy_details(con_l, lid, fam, groups_map, rows_by_sid, uid_map, events):
+    """在 passport 内汇总复制记录并给每个成员补来源标签字段（只读、不改任何旧字段含义）。
+
+    返回 copy_records 列表；成员字段直接写到 fam['replicas'] 的 dict 上
+    （replica_groups 内的 replicas 与它们共享同一对象引用）。
+    """
+    inst_map = {}
+    icur = con_l.execute("SELECT * FROM instance WHERE logical_id=?", (lid,))
+    for row in icur.fetchall():
+        d = _row_dict(icur, row)
+        inst_map[d["sid"]] = d
+
+    # 每个目标副本最近一次 type='copy' 事件（events 已按时间倒序）
+    ev_by_dst = {}
+    for e in events or []:
+        if e.get("type") != "copy":
+            continue
+        dst = e.get("dst_sid") or e.get("sid")
+        if dst and dst not in ev_by_dst:
+            ev_by_dst[dst] = e
+
+    # 批次复制项兜底（无 lineage_event 时使用 op_item/op_batch 真实提交时间）
+    op_by_dst = {}
+    member_sids = [r.get("sid") for r in fam.get("replicas") or [] if r.get("sid")]
+    if member_sids:
+        try:
+            ph = ",".join("?" * len(member_sids))
+            q = (
+                "SELECT it.dst_sid, it.src_sid, it.from_uid, it.to_uid, it.status AS it_status, "
+                "b.committed_at, b.created_at, b.status AS b_status "
+                "FROM op_item it LEFT JOIN op_batch b ON COALESCE(b.op_id, b.id)=COALESCE(it.op_id, it.id) "
+                "WHERE it.action='copy' AND it.dst_sid IN (%s)" % ph
+            )
+            for r_it in con_l.execute(q, member_sids).fetchall():
+                it_d = {
+                    "dst_sid": r_it[0], "src_sid": r_it[1], "from_uid": r_it[2], "to_uid": r_it[3],
+                    "it_status": r_it[4], "committed_at": r_it[5], "created_at": r_it[6], "b_status": r_it[7],
+                }
+                dst = it_d["dst_sid"]
+                if not dst:
+                    continue
+                if str(it_d.get("b_status") or "") == "rolled_back" and not it_d.get("committed_at"):
+                    continue
+                ts_cand = _passport_ts_ms(it_d.get("committed_at") or it_d.get("created_at"))
+                old = op_by_dst.get(dst)
+                if old is None or ts_cand > old["ts"]:
+                    op_by_dst[dst] = {"src_sid": it_d.get("src_sid"), "from_uid": it_d.get("from_uid"),
+                                      "to_uid": it_d.get("to_uid"), "ts": ts_cand}
+        except Exception:
+            op_by_dst = {}
+
+    def _uid_label(uid, fallback_label=""):
+        lbl = _label_for_uid(uid, uid_map) if uid else ""
+        if not lbl or (uid and lbl == str(uid)[:8] and fallback_label):
+            lbl = fallback_label or lbl
+        return lbl or fallback_label or ""
+
+    clone_records = []
+    member_field_updates = {}
+    for r in fam.get("replicas") or []:
+        sid = r.get("sid")
+        if not sid:
+            continue
+        inst = inst_map.get(sid) or {}
+        ev = ev_by_dst.get(sid) or {}
+        opd = op_by_dst.get(sid) or {}
+        cfs = inst.get("cloned_from_sid") or r.get("cloned_from_sid") or ""
+        is_cl = bool(inst.get("is_clone") or r.get("is_clone") or cfs)
+        from_sid = str(cfs or ev.get("src_sid") or opd.get("src_sid") or "") if is_cl else ""
+        if not from_sid and not is_cl:
+            member_field_updates[sid] = {"from_label": "", "copy_note": "原始会话"}
+            continue
+
+        src_row = rows_by_sid.get(from_sid) or {}
+        src_inst = inst_map.get(from_sid) or {}
+        src_uid = (src_row.get("user_id") or src_inst.get("last_uid") or ev.get("from_uid") or opd.get("from_uid") or "")
+        from_label = ""
+        if ev.get("from_label") and (not ev.get("from_uid") or not src_uid or ev.get("from_uid") == src_uid):
+            from_label = str(ev.get("from_label"))
+        from_label = from_label or _uid_label(src_uid, "")
+        if not from_label and from_sid:
+            from_label = "原会话"
+
+        to_uid = str(r.get("uid") or inst.get("last_uid") or ev.get("to_uid") or opd.get("to_uid") or "")
+        to_label = r.get("account_label") or ev.get("to_label") or _uid_label(to_uid, "") or "当前账号"
+
+        has_new = _passport_seq_prefix_extra(con_l, sid, from_sid, inst_map) if from_sid else False
+        copy_note = "复制自 " + (from_label or "源会话")
+        if has_new:
+            copy_note += "；复制后有新对话"
+        member_field_updates[sid] = {"from_label": from_label, "copy_note": copy_note}
+
+        # 时间与说明：优先 lineage_event 时间 -> op_batch 提交时间 -> 会话创建/入库时间（如实标注推断）
+        ts = _passport_ts_ms(ev.get("at"))
+        inferred = False
+        if not ts and opd.get("ts"):
+            ts = int(opd["ts"])
+        if not ts:
+            inferred = True
+            raw_cre = (rows_by_sid.get(sid) or {}).get("created_at") or inst.get("updated_at") or 0
+            ts = _passport_ts_ms(raw_cre)
+
+        note = "从「%s」复制而来" % (from_label or "源会话")
+        if has_new:
+            note += "；复制后新增内容（已与原会话分叉）"
+        if inferred:
+            note += "（无精确复制事件时间，按会话创建/入库时间估算来源）"
+        clone_records.append({
+            "sid": sid,
+            "from_sid": from_sid or "",
+            "from_label": from_label or "源会话",
+            "to_label": to_label,
+            "to_uid": to_uid,
+            "ts": int(ts or 0),
+            "ts_text": fmt_ms(ts),
+            "note": note,
+        })
+
+    # 应用新增成员字段到 fam['replicas'] 与 replica_groups 内所有成员对象（只增不改旧键）
+    all_rep_dicts = list(fam.get("replicas") or [])
+    for g in (groups_map or {}).values():
+        all_rep_dicts.extend(g.get("replicas") or [])
+    seen_ids = set()
+    for r in all_rep_dicts:
+        if id(r) in seen_ids:
+            continue
+        seen_ids.add(id(r))
+        sid = r.get("sid")
+        upd = member_field_updates.get(sid)
+        if upd:
+            for k, v in upd.items():
+                r[k] = v
+            if "cloned_from_sid" not in r:
+                r["cloned_from_sid"] = (inst_map.get(sid) or {}).get("cloned_from_sid")
+
+    clone_records.sort(key=lambda x: (-(x.get("ts") or 0), x.get("sid") or ""))
+    return clone_records[:20]
+
+
 def passport(key):
     lid = _resolve_logical_key(key)
     if not lid:
@@ -1675,6 +1853,11 @@ def passport(key):
                 "confidence": e.get("confidence"), "confidence_label": CONFIDENCE_LABELS.get(e.get("confidence"), e.get("confidence")),
                 "ref": e.get("ref"), "op_id": e.get("op_id"), "description": e.get("description"),
             })
+        copy_records = []
+        with contextlib.suppress(Exception):
+            copy_records = _passport_copy_details(
+                con_l, lid, fam, groups_map, rows_by_sid, uid_map, events
+            )
         op_ids = [e["op_id"] for e in events if e.get("op_id")]
         batches = []
         if op_ids:
@@ -1696,7 +1879,8 @@ def passport(key):
     if fam["same_title_count"] > 1:
         notes.append("库中存在同名但不同来源（不同血缘）的会话，不会自动合并。")
     return {"ok": True, "family": fam, "replica_groups": list(groups_map.values()),
-            "pair_states": pair_states, "events": events, "batches": batches, "notes": notes}
+            "pair_states": pair_states, "events": events, "batches": batches, "notes": notes,
+            "copy_records": copy_records}
 
 
 def diff(a_sid, b_sid):

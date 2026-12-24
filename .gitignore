@@ -14,6 +14,7 @@ desktop.ini
 # 个人工作记录与设计原型（不随仓库发布）
 .workbuddy/
 prototype/
+docs/技术细节.md
 
 # 运行时产物（本机生成，不应提交）
 *.log

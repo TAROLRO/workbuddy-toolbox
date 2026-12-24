@@ -306,7 +306,7 @@
   function currentVerText() {
     var st = null, b = bridge();
     try { if (b && typeof b.getState === "function") st = b.getState(); } catch (e) {}
-    var v = (st && st.version) || (st && st.data && st.data.version) || "1.6.1";
+    var v = (st && st.version) || (st && st.data && st.data.version) || "1.6.2";
     v = String(v);
     return v.charAt(0) === "v" ? v : ("v" + v);
   }
@@ -433,10 +433,10 @@
     if (r.update_available && r.latest_version) {
       var canAuto = r.can_auto_update !== false;
       var noAutoReason = r.auto_update_reason || r.update_reason ||
-        "未检测到本机 gh 登录工具，无法直接拉取私有仓库；可点下方「复制给 AI 帮我更新」。";
+        "未检测到本机 gh 登录工具，无法直接拉取 GitHub 更新包；可点下方「复制给 AI 帮我更新」。";
       var confirmHtml = (updateState.confirmOpen && canAuto && !updateState.applying)
         ? '<div class="st-update-confirm" id="stUpdateConfirmBar">' +
-            '<p class="st-update-confirm-txt">将从你的 GitHub 私有仓库下载新版本并先备份现有文件；更新完成后只重启本地工具箱服务，不会关闭或重启你的 WorkBuddy 客户端。</p>' +
+            '<p class="st-update-confirm-txt">将从 GitHub 仓库下载新版本并先备份现有文件；更新完成后只重启本地工具箱服务，不会关闭或重启你的 WorkBuddy 客户端。</p>' +
             '<div class="st-update-confirm-ops">' +
               '<button type="button" class="btn primary small" id="stDoUpdateConfirm" data-stact="do-update-confirm">确认更新</button>' +
               '<button type="button" class="btn small" id="stDoUpdateCancel" data-stact="do-update-cancel">取消</button>' +
@@ -722,9 +722,9 @@
   function buildUpdatePrompt() {
     var r = updateState.result || {};
     var ver = r.latest_version ? ("（版本 v" + r.latest_version + "）") : "";
-    return "请帮我把本机 WorkBuddy 工具箱插件更新到 GitHub 最新版" + ver + "（私有仓库 " +
+    return "请帮我把本机 WorkBuddy 工具箱插件更新到 GitHub 最新版" + ver + "（仓库 " +
       (r.repo || "TAROLRO/workbuddy-toolbox") + " 的 " + (r.branch || "main") +
-      " 分支）。要求：1）先拉取最新提交（推送/拉取时绕过本机失效代理 127.0.0.1:56969 直连 GitHub，用 gh auth git-credential 凭据），核对仓库里的 plugin.json 版本号；" +
+      " 分支）。要求：1）先拉取最新提交（如本机代理失效可绕过代理直连 GitHub，用 gh auth git-credential 凭据），核对仓库里的 plugin.json 版本号；" +
       "2）跑官方 validate_plugin.py 与 register_plugin.py 更新本地 marketplace 注册，并同步到插件缓存目录 cache/workbuddy-plugins-local/workbuddy-toolbox/<新版本号>、更新 installed_plugins.json 的 version 与 installPath（保留旧版本目录）；" +
       "3）用 PowerShell 的 Stop-ScheduledTask / Start-ScheduledTask 平滑重启 WorkBuddyToolbox-Web 和 WorkBuddyToolbox-Daemon（不要在 Bash 里运行 schtasks.exe，不要重启 WorkBuddy 桌面客户端），确认 http://127.0.0.1:8765/api/health 返回新版本号。" +
       "注意：绝不修改我的 ~/.workbuddy/toolbox/config.json 设置、账号快照或会话数据，完成后告诉我当前版本号。";

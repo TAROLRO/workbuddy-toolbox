@@ -1455,14 +1455,17 @@
   function renderPool(d) {
     var box = $("#poolGrid");
     if (!d || (!d.pool && !d.accounts_full && !d.accounts)) {
+      box.classList.remove("pool-grid-4");
       box.innerHTML = '<div class="onboard pool-fail"><h3>账号数据读取失败</h3><p>本地服务暂时没有返回账号列表，请稍后重试。</p>' +
         '<div class="pool-actions"><button class="btn small" data-act="refresh">重试</button></div></div>';
       return;
     }
     var accts = poolAccounts(d);
+    box.classList.toggle("pool-grid-4", accts.length === 4);
     $("#poolCountChip").textContent = accts.length > 6 ? (accts.length + " 个绑定 · 可滚动") : (accts.length + " 个绑定");
     $("#navAccounts").textContent = accts.length;
     if (!accts.length) {
+      box.classList.remove("pool-grid-4");
       var cur = d.account || {};
       box.innerHTML = '<div class="onboard"><h3>还没有绑定账号</h3>' +
         "<p>当前登录：" + esc(cur.nickname || cur.name || "—") + "。绑定常用账号后，就能在这里一键切换登录态、安排积分接力。</p>" +
@@ -1487,12 +1490,14 @@
       if (hasNow) bal = fmtCredit(a.total);
       else if (hasLast) { bal = fmtCredit(lc.total); balSub = "积分 · 上次读到"; }
       else bal = "—";
-      var meta;
+      var meta, metaFull = "";
       if (st === "ok" && a.total !== null && a.total !== undefined) {
-        meta = a.earliest_expiry
-          ? "最早 " + esc(String(a.earliest_expiry).slice(0, 10)) + " 到期（剩 " + fmtCredit(a.earliest_remain) + " 分）"
+        var expDate = a.earliest_expiry ? String(a.earliest_expiry).slice(0, 10) : "";
+        var subTxt = a.subscription ? esc(a.subscription) : "";
+        metaFull = expDate
+          ? ("最早 " + esc(expDate) + " 到期（剩 " + fmtCredit(a.earliest_remain) + " 分）" + (subTxt ? " · " + subTxt : ""))
           : "无临期批次";
-        if (a.subscription) meta += " · " + esc(a.subscription);
+        meta = expDate ? ("最早 " + esc(expDate) + " 到期" + (subTxt ? " · " + subTxt : "")) : "无临期批次";
       } else if (st === "unauthorized") {
         meta = "登录已失效，需要重新登录此账号" + (a.last_ok_at ? " · 上次成功 " + esc(fmtWhen(a.last_ok_at)) : "");
       } else if (st === "failed") {
@@ -1500,14 +1505,21 @@
       } else {
         meta = hasLast ? "上次读到 " + fmtCredit(lc.total) + " 分 · " + esc(fmtWhen(a.last_ok_at || a.checked_at || "")) : "尚未读取积分，点「重试此账号」检查";
       }
+      metaFull = metaFull || meta;
       var ck = "";
-      if (a.today_checked_in === true) ck = '<span class="chip">今日已签</span>';
-      else if (a.today_checked_in === false) ck = '<span class="chip warm">今日未签</span>';
-      if (a.streak_days != null) ck += '<span class="chip plain">连续 ' + a.streak_days + " 天</span>";
+      if (a.today_checked_in === true || a.today_checked_in === false || a.streak_days != null) {
+        var ckParts = [];
+        if (a.today_checked_in === true) ckParts.push("今日已签");
+        else if (a.today_checked_in === false) ckParts.push("今日未签");
+        if (a.streak_days != null) ckParts.push("连续 " + a.streak_days + " 天");
+        ck = '<div class="pool-checkin ' + (a.today_checked_in === false ? "is-miss" : "is-ok") + '"><span class="ck-dot"></span><span class="ck-text">' + ckParts.join(" · ") + "</span></div>";
+      }
       var stateChip = st === "ok" ? "" : '<span class="chip ' + ui.cls + '">' + ui.label + "</span>";
       var acts = [];
-      if (!a.active && a.bound && st === "ok" && a.ok) {
-        acts.push('<button class="btn small" data-act="switch" data-name="' + esc(a.name) + '">切换到此账号</button>');
+      if (a.active && a.bound) {
+        acts.push('<button type="button" class="btn small pool-current-btn" disabled>当前登录中</button>');
+      } else if (a.bound && st === "ok" && a.ok) {
+        acts.push('<button type="button" class="btn small pool-switch-btn" data-act="switch" data-name="' + esc(a.name) + '">切换到此账号</button>');
       }
       if (a.bound && (st === "failed" || st === "unchecked")) {
         acts.push('<button class="btn small" data-act="probe_account" data-name="' + esc(a.name) + '">重试此账号</button>');
@@ -1528,13 +1540,13 @@
         }
         if (!inCircle) acts.push('<button type="button" class="btn small" data-act="share_inherit_for" data-uid="' + esc(a.uid) + '">同步策略到它</button>');
       }
-      if (a.bound) acts.push('<button class="btn small danger-ghost" data-act="remove" data-name="' + esc(a.name) + '">移除</button>');
+      if (a.bound) acts.push('<button type="button" class="btn small danger-ghost pool-remove-btn" data-act="remove" data-name="' + esc(a.name) + '">移除</button>');
       return '<article class="pool-card' + (a.active ? " is-active" : "") + (st === "unauthorized" ? " is-bad" : "") + '" data-state="' + esc(st) + '">' +
         '<div class="pool-top"><span class="avatar lg">' + esc(initialOf(a.nickname || a.name)) + "</span>" +
-        '<div class="pool-id"><b>' + esc(a.name) + "</b><small>" + esc(a.nickname || "—") + " · uid " + esc(shortUid(a.uid)) + "</small></div>" +
+        '<div class="pool-id"><b>' + esc(a.name) + "</b><small>" + (a.nickname ? esc(a.nickname) + " · " : "") + "uid " + esc(shortUid(a.uid)) + "</small></div>" +
         '<div class="pool-badges">' + badge + stateChip + "</div></div>" +
         '<div class="pool-balance"><b>' + bal + "</b><small>" + balSub + "</small></div>" +
-        '<div class="pool-meta">' + meta + "</div>" +
+        '<div class="pool-meta" title="' + metaFull + '">' + meta + "</div>" +
         (ck ? '<div class="pool-checkin">' + ck + "</div>" : "") +
         '<div class="pool-actions">' + acts.join("") + "</div></article>";
     }).join("");
@@ -1645,7 +1657,9 @@
       ["edge_sync_mapping", "云端同步"],
       ["msg_channel", "同步通道"],
       ["云端映射", "云端同步"],
-      ["线性先后版本", "一版比一版新"],
+      ["线性先后版本", "先后更新的版本"],
+      ["由历史迁移清单回填", "根据历史迁移记录整理"],
+      ["由历史迁移清单回溯", "根据历史迁移记录整理"],
       ["可快进（右侧领先）", "另一份内容更新"],
       ["当前领先（左侧领先）", "这一份内容更新"],
       ["快进更新", "补入新内容"],
@@ -1665,10 +1679,11 @@
   function pairStateLabel(st, fallback) {
     var map = {
       Identical: "完全相同",
-      FastForward: "一份领先另一份",
-      Ahead: "另一份领先",
-      Diverge: "两边各不一样",
-      Unknown: "暂时无法比较"
+      FastForward: "一多一少",
+      Ahead: "一多一少",
+      Behind: "一多一少",
+      Diverge: "各有新内容",
+      Unknown: "暂不确定"
     };
     return map[st] || plainify(fallback || st);
   }
@@ -1702,7 +1717,7 @@
     if (k === "copy" || (r && r.is_clone)) return "复制而来";
     if (k === "move") return "移动过去";
     if (k === "fast_forward") return "补入新内容";
-    return "原始 / 直接";
+    return "原始会话";
   }
   function pairSid(x) { return typeof x === "string" ? x : (x && (x.sid || x.id)) || ""; }
   function kindLabel(k) {
@@ -2674,6 +2689,61 @@
     return [locs[0].sid, locs[1].sid];
   }
 
+  function passportRelSummary(locs, ps, f) {
+    if (locs.length < 2) return "本地只有 1 份";
+    var locSids = {};
+    locs.forEach(function (r) { locSids[String(r.sid)] = true; });
+    var localPs = ps.filter(function (p) { return locSids[String(pairSid(p.a))] && locSids[String(pairSid(p.b))]; });
+    if (!localPs.length) {
+      return (f.version_count || 0) <= 1 ? "内容完全相同" : "内容存在多个版本";
+    }
+    var states = {};
+    localPs.forEach(function (p) { states[p.state] = (states[p.state] || 0) + 1; });
+    if (states.Identical === localPs.length) return "内容完全相同";
+    if (states.Diverge || states.Unknown) return "内容已分叉（各有新对话）";
+    // 只有先后领先/落后关系：按内容相同连通分量区分「几份更全 + 几份早期拷贝」
+    var parent = {};
+    locs.forEach(function (r) { parent[String(r.sid)] = String(r.sid); });
+    function find(x) { while (parent[x] !== x) { parent[x] = parent[parent[x]]; x = parent[x]; } return x; }
+    localPs.forEach(function (p) {
+      if (p.state === "Identical") {
+        var ra = find(String(pairSid(p.a))), rb = find(String(pairSid(p.b)));
+        if (ra !== rb) parent[rb] = ra;
+      }
+    });
+    var comps = {};
+    locs.forEach(function (r) {
+      var rt = find(String(r.sid));
+      if (!comps[rt]) comps[rt] = [];
+      comps[rt].push(r);
+    });
+    var compKeys = Object.keys(comps);
+    if (compKeys.length === 1) return "内容完全相同";
+    if (compKeys.length === 2) {
+      var singleKey = null;
+      for (var ci = 0; ci < compKeys.length; ci++) {
+        if (comps[compKeys[ci]].length === 1) singleKey = compKeys[ci];
+      }
+      if (singleKey) {
+        var otherKey = compKeys[0] === singleKey ? compKeys[1] : compKeys[0];
+        return "1 份更全，另 " + comps[otherKey].length + " 份是它的早期拷贝";
+      }
+    }
+    var hashes = {};
+    locs.forEach(function (r) { hashes[r.hash || r.hash_short || String(r.sid)] = true; });
+    var nVer = Object.keys(hashes).length || compKeys.length;
+    return "多份先后更新（有 " + nVer + " 个不同内容）";
+  }
+
+  function passportSideLabel(sid) {
+    var d = MG.passport.data || {};
+    var locs = ((d.family || {}).replicas || []).filter(function (r) { return r.transport !== "cloud"; });
+    for (var i = 0; i < locs.length; i++) {
+      if (String(locs[i].sid) === String(sid)) return locs[i].account_label || shortId(locs[i].uid || sid);
+    }
+    return shortId(sid);
+  }
+
   function renderPassport() {
     var d = MG.passport.data;
     if (!d) return;
@@ -2681,25 +2751,63 @@
     $("#mgDrawerTitle").textContent = "对话详情 · " + (f.title || (MG.showTech ? f.code : "") || "对话");
     var locs = (f.replicas || []).filter(function (r) { return r.transport !== "cloud"; });
     var ps = d.pair_states || [];
-    var rel = "只有一份";
-    if (locs.length >= 2) {
-      var states = {};
-      ps.forEach(function (p) { states[p.state] = (states[p.state] || 0) + 1; });
-      rel = states.Identical === ps.length ? "全部内容一致" : ((states.Diverge || states.Unknown) ? "内容存在差异" : "一版比一版新");
+    var rel = passportRelSummary(locs, ps, f);
+    var orderedGroups = (d.replica_groups || []).slice();
+    function groupRank(g) {
+      var reps = g.replicas || [];
+      var hasOrig = reps.some(function (r) { return !r.is_clone && !r.cloned_from_sid && !r.from_label; });
+      if (hasOrig) return 0;
+      if (g.kind === "identical" || String(g.label || "").indexOf("内容完全一致") !== -1) return 1;
+      return 2;
     }
-    var groupsHtml = (d.replica_groups || []).map(function (g) {
-      var rows = (g.replicas || []).map(function (r) {
+    orderedGroups.sort(function (a, b) { return groupRank(a) - groupRank(b); });
+    var groupsHtml = orderedGroups.map(function (g) {
+      var greps = g.replicas || [];
+      var gCount = g.count || greps.length;
+      var gLabel = plainify(g.label || "") || (g.kind === "identical" ? "内容完全一致" : "不同版本");
+      if (gLabel.indexOf("独立版本") !== -1 || gCount <= 1) {
+        var only = greps[0] || {};
+        var isOrigMember = !only.is_clone && !only.cloned_from_sid && !only.from_label;
+        if (groupRank(g) === 0 && isOrigMember) gLabel = "原始版本";
+        else if (gCount <= 1) gLabel = "单独分支（内容与其它份不同）";
+        else gLabel = gLabel.replace("独立版本 / 分支", "版本分组");
+      }
+      var rows = greps.map(function (r) {
         var subBits = [];
         if (MG.showTech && r.hash_short) subBits.push("hash " + r.hash_short);
         subBits.push(r.transport === "cloud" ? "云端记录" : (r.messages || 0) + " 条消息");
         if (r.updated_text) subBits.push(r.updated_text);
+        var originText = originKindText(r), originTitle = originText;
+        if (r.transport !== "cloud" && r.from_label) {
+          originText = "复制自 " + r.from_label;
+          originTitle = r.copy_note || originText;
+        } else if (r.transport !== "cloud" && r.copy_note && (r.is_clone || r.origin_kind === "copy")) {
+          originText = r.copy_note;
+          originTitle = r.copy_note;
+        }
         return '<div class="mg-pp-rep"><span class="chip plain">' + esc(r.account_label || shortId(r.uid)) + "</span>" +
           '<div class="mg-pp-rep-main">' + esc(r.title || "") + "<small>" + esc(subBits.join(" · ")) + "</small></div>" +
-          '<span class="chip plain">' + esc(originKindText(r)) + "</span>" +
+          '<span class="chip plain mg-pp-origin" title="' + esc(originTitle) + '">' + esc(originText) + "</span>" +
           (r.transport !== "cloud" ? '<button type="button" class="btn small ghost" data-act="mg_read_sid" data-sid="' + esc(r.sid) + '">阅读全文</button>' : "") + "</div>";
       }).join("");
-      return '<div class="mg-pp-group"><div class="mg-pp-group-h"><span>' + esc(plainify(g.label || (g.kind === "identical" ? "内容完全一致" : "不同版本"))) + '</span><span class="chip plain">' + (g.count || (g.replicas || []).length) + " 份</span></div>" + rows + "</div>";
+      return '<div class="mg-pp-group"><div class="mg-pp-group-h"><span>' + esc(gLabel) + '</span><span class="chip plain">' + gCount + " 份</span></div>" + rows + "</div>";
     }).join("");
+
+    var copyRecs = Array.isArray(d.copy_records) ? d.copy_records : [];
+    var copiesHtml = "";
+    if (copyRecs.length) {
+      var recRows = copyRecs.slice(0, 8).map(function (cr) {
+        var fromL = cr.from_label || shortId(cr.from_sid || "") || "未知账号";
+        var toL = cr.to_label || shortId(cr.to_sid || "") || "未知账号";
+        var timeTxt = cr.ts_text || (cr.ts ? fmtWhen(cr.ts) : "") || "";
+        var noteTxt = cr.note ? String(cr.note) : "";
+        return '<div class="mg-pp-copy-row"' + (noteTxt ? ' title="' + esc(noteTxt) + '"' : "") + ">" +
+          '<span class="mg-pp-copy-route"><span class="mg-pp-copy-from">' + esc(fromL) + '</span><span class="mg-pp-copy-arrow">→</span><span class="mg-pp-copy-to">' + esc(toL) + "</span></span>" +
+          '<span class="mg-pp-copy-time">' + esc(timeTxt) + "</span></div>";
+      }).join("");
+      if (copyRecs.length > 8) recRows += '<div class="mg-pp-copy-more">另有 ' + (copyRecs.length - 8) + ' 条更早的复制记录</div>';
+      copiesHtml = '<div class="mg-pp-sec mg-pp-copies-sec"><h4>复制记录</h4><div class="mg-pp-copies">' + recRows + "</div></div>";
+    }
 
     var aVal = MG.passport.a, bVal = MG.passport.b;
     var repOpts = function (selSid) {
@@ -2712,17 +2820,19 @@
     if (locs.length >= 2) {
       cmpHtml += '<div class="mg-pp-cmp-grid"><label class="mini-field"><span>副本 A</span><select id="ppCmpA" class="select" data-pp-side="a">' + repOpts(aVal) + '</select></label>' +
         '<label class="mini-field"><span>副本 B</span><select id="ppCmpB" class="select" data-pp-side="b">' + repOpts(bVal) + "</select></label></div>" +
-        '<div style="margin-top:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap"><button type="button" class="btn small primary" data-act="mg_diff">对比差异</button><span class="mg-small">对比只读取内容，不会修改任何数据</span></div>';
-      if (ps.length) {
-        cmpHtml += '<div class="mg-pp-pair-chips">' + ps.slice(0, 12).map(function (p) {
-          var lbl = pairStateLabel(p.state, p.label);
-          return '<button type="button" class="mg-chip" data-act="mg_pair_pick" data-a="' + esc(pairSid(p.a)) + '" data-b="' + esc(pairSid(p.b)) + '">' + esc(lbl) + "</button>";
-        }).join("") + "</div>";
-      }
+        '<div style="margin-top:10px;display:flex;gap:8px;align-items:center;flex-wrap:wrap"><button type="button" class="btn small primary" data-act="mg_diff">对比差异</button><span class="mg-small">对比只读取内容，不会修改任何数据</span></div>' +
+        '<p class="mg-pp-cmp-tip">想快速看其它组合，直接在上方切换副本 A / 副本 B 即可</p>' +
+        '<div class="mg-pp-cmp-result" id="ppCmpResult" hidden></div>';
     } else {
       cmpHtml += '<p class="mg-card-sub">这篇对话本地只有 ' + locs.length + " 份，暂无对比对象（至少需要 2 份本地副本）。</p>";
     }
     cmpHtml += "</div>";
+
+    var confLblMap = { observed: "实时核对确认", manifest: "根据历史迁移记录整理", inferred: "根据内容比对推测", unknown: "来源待确认" };
+    var confC = f.origin_confidence || "unknown";
+    var confLblTxt = confLblMap[confC] || "来源待确认";
+    var drawerConfChip = '<span class="chip conf-chip ' + confClass(confC) + '">' + esc(confLblTxt) + "</span>";
+    var originLineTxt = f.origin_label ? plainify(f.origin_label) : "";
 
     var evs = (d.events || []).map(function (ev) {
       return '<li class="mg-tl-item"><div class="mg-tl-meta"><span class="chip plain">' + esc(plainify(ev.type_label || ev.type || "记录")) + "</span>" +
@@ -2736,11 +2846,12 @@
       return '<button type="button" class="link-btn" data-act="mg_passport_batch" data-opid="' + esc(bid) + '" title="在「历史与恢复」中查看此批次">' + esc(plainify(b.status_label || b.op_id || "批次")) + " · " + esc(b.created_at ? fmtWhen(b.created_at) : "") + " →</button>";
     }).join("");
 
-    var html = '<div class="mg-fam-title-row"><h3 style="font-size:16px;font-weight:650">' + esc(f.title || "(无标题)") + '</h3>' + (MG.showTech && f.code ? '<span class="chip plain mg-mono">' + esc(f.code) + "</span>" : "") + confChipHtml(f) + "</div>" +
-      (f.origin_label ? '<p class="mg-card-sub mg-mt10">' + esc(plainify(f.origin_label)) + "</p>" : "") +
-      '<div class="mg-pp-metrics"><div class="mg-pp-metric"><span>本地副本数（云端另计 ' + (f.cloud_count || 0) + '）</span><b>' + (f.replica_count != null ? f.replica_count : locs.length) + '</b></div>' +
-      '<div class="mg-pp-metric"><span>不同内容版本数</span><b>' + (f.version_count || 0) + '</b></div><div class="mg-pp-metric"><span>关系结论</span><b>' + esc(rel) + "</b></div></div>" +
-      '<div class="mg-pp-sec"><h4>有哪些相同的版本（' + (d.replica_groups || []).length + ' 组）</h4>' + (groupsHtml || '<div class="mg-mini-empty">暂无副本记录</div>') + cmpHtml + "</div>" +
+    var html = '<div class="mg-fam-title-row"><h3 style="font-size:16px;font-weight:650">' + esc(f.title || "(无标题)") + '</h3>' + (MG.showTech && f.code ? '<span class="chip plain mg-mono">' + esc(f.code) + "</span>" : "") + drawerConfChip + "</div>" +
+      (originLineTxt && originLineTxt !== confLblTxt ? '<p class="mg-card-sub mg-mt10">' + esc(originLineTxt) + "</p>" : "") +
+      '<div class="mg-pp-metrics"><div class="mg-pp-metric"><span>本地副本</span><b>' + (f.replica_count != null ? f.replica_count : locs.length) + ' 份</b></div>' +
+      '<div class="mg-pp-metric"><span>不同内容版本</span><b>' + (f.version_count || 0) + ' 个</b></div><div class="mg-pp-metric mg-pp-rel"><span>关系结论</span><b>' + esc(rel) + "</b></div></div>" +
+      '<div class="mg-pp-sec"><h4>有哪些相同的版本（' + (d.replica_groups || []).length + ' 组）</h4>' + (groupsHtml || '<div class="mg-mini-empty">暂无副本记录</div>') + "</div>" +
+      copiesHtml + cmpHtml +
       (d.notes && d.notes.length ? '<div class="mg-banner warn mg-mt10">' + d.notes.map(function (n) { return "<div>" + esc(plainify(n)) + "</div>"; }).join("") + "</div>" : "") +
       '<div class="mg-pp-sec"><h4>来源与操作记录（新 → 旧）</h4><ul class="mg-tl">' + (evs || '<li class="mg-mini-empty">暂无操作记录</li>') + "</ul></div>" +
       (bch ? '<div class="mg-pp-sec"><h4>相关记录</h4><div class="mg-link-list">' + bch + "</div></div>" : "");
@@ -2752,8 +2863,9 @@
     var a = MG.passport.a, b = MG.passport.b;
     if (!a || !b) { showToast("请选择两份本地副本进行对比。", "err"); return; }
     if (a === b) { showToast("请分别选择两份不同的副本。", "err"); return; }
+    var la = passportSideLabel(a), lb = passportSideLabel(b);
     openMgModal({
-      title: "内容差异对比", wide: true,
+      title: "对比差异 · " + la + " ↔ " + lb, wide: true,
       html: '<div class="sess-loading"><span class="spin"></span>正在逐条比对消息内容…</div>',
       buttons: [{ label: "关闭", cls: "btn ghost" }]
     });
@@ -2765,9 +2877,28 @@
       }
       var st = d.state || "Unknown";
       var stLabel = pairStateLabel(st, d.state_label);
-      var html = '<div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap;margin-bottom:10px"><span class="mg-state-badge ' + esc(st) + '">' + esc(stLabel) + '</span></div>' +
-        (d.summary_text ? '<p style="color:var(--text)">' + esc(plainify(d.summary_text)) + "</p>" : "");
       var aInfo = d.a || {}, bInfo = d.b || {};
+      var mA = aInfo.messages || aInfo.entries || 0, mB = bInfo.messages || bInfo.entries || 0;
+      var plainSummary;
+      if (st === "Identical") plainSummary = "两份内容完全相同（共 " + (d.common_prefix != null ? d.common_prefix : mA) + " 条记录）";
+      else if (st === "Unknown") plainSummary = "暂时无法确认这两份的内容关系";
+      else if (st === "Diverge") plainSummary = "内容已分叉：" + la + " 与 " + lb + " 各有不同的新对话";
+      else {
+        var aheadIsAL = d.ahead_side !== "b";
+        var leadL = aheadIsAL ? la : lb, lagL = aheadIsAL ? lb : la;
+        var diffN = Math.abs(mA - mB) || (aheadIsAL ? (d.a_unique || []).length : (d.b_unique || []).length);
+        plainSummary = diffN ? ("内容相差：" + leadL + " 比 " + lagL + " 多 " + diffN + " 条记录") : (leadL + " 比 " + lagL + " 更新");
+      }
+      var rc = $("#ppCmpResult");
+      if (rc) {
+        rc.innerHTML = '<div class="mg-pp-cmp-result-h"><b>' + esc(la) + " ↔ " + esc(lb) + '</b><span class="mg-state-badge ' + esc(st) + '">' + esc(stLabel) + "</span></div>" +
+          '<div class="mg-pp-cmp-result-s">' + esc(plainSummary) + "</div>";
+        rc.setAttribute("data-a", a); rc.setAttribute("data-b", b); rc.setAttribute("data-state", st);
+        rc.hidden = false;
+      }
+      var html = '<div class="mg-pp-diff-head"><b>' + esc(la) + " ↔ " + esc(lb) + '</b><span class="mg-state-badge ' + esc(st) + '">' + esc(stLabel) + "</span></div>" +
+        '<p class="mg-pp-diff-summary">' + esc(plainSummary) + "</p>" +
+        (d.summary_text && plainify(d.summary_text) !== plainSummary ? '<p class="mg-card-sub" style="margin:4px 0 10px">' + esc(plainify(d.summary_text)) + "</p>" : "");
       var sideCell = function (info) {
         return (MG.showTech && info.hash_short ? '<span class="mg-mono">' + esc(info.hash_short) + "</span> · " : "") + (info.messages || info.entries || 0) + " 条消息";
       };
@@ -2808,7 +2939,7 @@
         var dirText = (aheadIsA ? "把 A 的新内容补到 B" : "把 B 的新内容补到 A") + "（" + (fromR.account_label || "") + " → " + (toR.account_label || "") + "）";
         var ffBtn = document.createElement("button");
         ffBtn.type = "button"; ffBtn.className = "btn primary"; ffBtn.id = "mgFfBtn";
-        ffBtn.textContent = "把领先的新内容补到另一份";
+        ffBtn.textContent = "把多出的新内容补到另一份";
         ffBtn.addEventListener("click", function () { runFastForward(fromSid, toSid, dirText); });
         foot.appendChild(ffBtn);
         var noteP = document.createElement("p");
@@ -3873,6 +4004,8 @@
     }
     if (t.hasAttribute("data-pp-side")) {
       MG.passport[t.getAttribute("data-pp-side")] = t.value;
+      var rc = $("#ppCmpResult");
+      if (rc) rc.hidden = true;
       return true;
     }
     if (t.hasAttribute("data-wbextra")) { MG.extras[t.getAttribute("data-wbextra")] = t.checked; touchDraft(); schedulePrecheck(200); return true; }
@@ -4030,7 +4163,7 @@
     var viewAt = state.view;
     var daysAt = state.days;
     setSyncing(true);
-    var url = "/api/state?days=" + encodeURIComponent(daysAt) + ((opts && opts.refresh) ? "&refresh=1" : "");
+    var url = "/api/state?days=" + encodeURIComponent(daysAt) + ((opts && opts.refresh) ? "&refresh=1" : ((opts && opts.force) ? "&local=1" : ""));
     var reqOpts = {};
     if (opts && opts.signal) reqOpts.signal = opts.signal;
     return req(url, reqOpts).then(function (d) {
@@ -4596,7 +4729,7 @@
     return '<article class="ins-card' + (c.__dupChild ? " ins-dup-child" : "") + '" data-ins-sid="' + esc(c.id) + '">' +
       '<div class="ins-card-top"><div class="ins-card-title">' + esc(c.title) + "</div>" +
       (c.account ? '<em class="acct-tag">' + esc(c.account) + "</em>" : "") + "</div>" +
-      '<div class="ins-card-meta">' + (fam && fam.dups.length ? '<span class="tag ins-owner-tag">' + (fam.isOrigin ? "原主人" : "代表会话") + "</span>" : (c.__dupChild ? '<span class="tag warn">副本</span>' : "")) +
+      '<div class="ins-card-meta">' + (fam && fam.dups.length && fam.ownerTag ? '<span class="tag ins-owner-tag">' + esc(fam.ownerTag) + "</span>" : (c.__dupChild ? '<span class="tag warn">副本</span>' : "")) +
       (c.workspace ? '<span class="tag">' + esc(c.workspace) + "</span>" : "") +
       (c.model ? "<span>" + esc(c.model) + "</span>" : "") +
       "<span>" + esc(relTime(c.last_ts)) + "</span>" +
@@ -4984,29 +5117,45 @@
     var pageSize = Number(INS.pageSize) || 12;
     if ([12, 24, 48].indexOf(pageSize) < 0) pageSize = 12;
 
-    // 合并相同对话（默认开启）：按血缘 logical_id 分组，代表卡优先取原主人，副本点击展开
+    // 合并相同对话（默认开启）：优先按 merge_key 分组（空字符串不合并），老数据无 merge_key 回退 lid；副本点击展开
     var famByRep = {}, paginateList = cards;
     if (INS.mergeDup) {
-      var groupsByLid = {}, famOrder = [];
+      var groupsByKey = {}, famOrder = [];
       cards.forEach(function (c) {
-        var lid = String(c.lid || "");
-        if (!lid) { famOrder.push({ single: c }); return; }
-        if (!groupsByLid[lid]) { groupsByLid[lid] = []; famOrder.push({ lid: lid }); }
-        groupsByLid[lid].push(c);
+        var hasMk = c.merge_key !== undefined;
+        var mk = hasMk ? String(c.merge_key || "") : "";
+        if (hasMk && mk) {
+          var mkKey = "mk:" + mk;
+          if (!groupsByKey[mkKey]) { groupsByKey[mkKey] = []; famOrder.push({ key: mkKey, lid: mk }); }
+          groupsByKey[mkKey].push(c);
+          return;
+        }
+        if (!hasMk) {
+          var lid = String(c.lid || "");
+          if (lid) {
+            var lgKey = "legacy:" + lid;
+            if (!groupsByKey[lgKey]) { groupsByKey[lgKey] = []; famOrder.push({ key: lgKey, lid: lid }); }
+            groupsByKey[lgKey].push(c);
+            return;
+          }
+        }
+        famOrder.push({ single: c });
       });
       paginateList = [];
       famOrder.forEach(function (item) {
         if (item.single) { paginateList.push(item.single); return; }
-        var members = groupsByLid[item.lid];
+        var members = groupsByKey[item.key];
         var rep = null, mi;
-        for (mi = 0; mi < members.length; mi++) { if (members[mi].origin_sid && String(members[mi].id) === String(members[mi].origin_sid)) { rep = members[mi]; break; } }
+        for (mi = 0; mi < members.length; mi++) { if (members[mi].merge_rep_sid && String(members[mi].id) === String(members[mi].merge_rep_sid)) { rep = members[mi]; break; } }
+        if (!rep) for (mi = 0; mi < members.length; mi++) { if (members[mi].origin_sid && String(members[mi].id) === String(members[mi].origin_sid)) { rep = members[mi]; break; } }
         if (!rep) for (mi = 0; mi < members.length; mi++) { if (members[mi].is_owner) { rep = members[mi]; break; } }
         if (!rep) for (mi = 0; mi < members.length; mi++) { if (!members[mi].is_clone) { rep = members[mi]; break; } }
         if (!rep) rep = members[0];
         var dups = [];
         for (mi = 0; mi < members.length; mi++) if (String(members[mi].id) !== String(rep.id)) dups.push(members[mi]);
         var isOrigin = !!(rep && ((rep.origin_sid && String(rep.id) === String(rep.origin_sid)) || !rep.is_clone));
-        famByRep[String(rep.id)] = { lid: item.lid, dups: dups, isOrigin: isOrigin };
+        var ownerTag = rep.merge_owner_label !== undefined ? String(rep.merge_owner_label || "") : (isOrigin ? "原主人" : "代表会话");
+        famByRep[String(rep.id)] = { lid: item.lid, dups: dups, isOrigin: isOrigin, ownerTag: ownerTag };
         paginateList.push(rep);
       });
       INS._famByRep = famByRep;

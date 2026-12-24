@@ -1,10 +1,10 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "workbuddy-toolbox",
-  "version": "1.6.1",
-  "description": "WorkBuddy 本地工具箱：省心共享配置引导与自动补齐、共享同步状态面板与顶栏同步胶囊、新账号一键套用策略、临时切换车道保护、一键签到与派猫定时、开机自启开关（默认开启安装自启、缺失自动注册）、GitHub 私有仓库一键更新与版本号更新徽标、默认统计时间与统计范围秒切、洞察副本合并与原主人优先、多账号切换与分组跟随、对话复制/移动与撤销、统一规则积分接力",
+  "version": "1.6.2",
+  "description": "WorkBuddy 本地工具箱：省心共享配置引导与自动补齐、共享同步状态面板与顶栏同步胶囊、新账号一键套用策略、临时切换车道保护、一键签到与派猫定时、开机自启开关（默认开启安装自启、缺失自动注册）、GitHub 一键检查更新与自动升级、版本号更新徽标、默认统计时间与统计范围秒切、洞察副本智能合并与原主人优先、多账号切换与分组跟随、对话复制/移动与撤销、统一规则积分接力",
   "author": {
-    "name": "local"
+    "name": "TAROLRO"
   },
   "keywords": [
     "workbuddy",
@@ -26,7 +26,7 @@
           "en": "WorkBuddy Toolbox"
         },
         "description": {
-          "zh": "交互式面板：共享向导一键配好规则与首次同步；顶部同步横幅、顶栏胶囊与同步中心抽屉；新账号一键套用策略；临时接管保护；开机自启开关；GitHub 私有仓库一键检查与自动更新（含备份与回滚）；积分接力、签到派猫与主题。",
+          "zh": "交互式面板：共享向导一键配好规则与首次同步；顶部同步横幅、顶栏胶囊与同步中心抽屉；新账号一键套用策略；临时接管保护；开机自启开关；GitHub 一键检查更新与自动升级（含备份与回滚）；积分接力、签到派猫与主题。",
           "en": "WorkBuddy local toolbox with an interactive local UI: one-click check-in, account bind/switch with group session follow, safe migration workbench (copy/move, lineage passport, content fingerprint states, guarded rollback), credit pool & relay, and usage insights."
         }
       }

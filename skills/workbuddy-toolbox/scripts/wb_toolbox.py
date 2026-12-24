@@ -11,9 +11,8 @@
   - autostart    Windows 开机自启（计划任务：登录后守护进程执行每日签到 + 派猫猫旅行与定时领取）
   - doctor       环境与链路自检
 
-声明：非官方工具。签到与积分接口来自客户端行为与公开开源项目（88lin/workbuddy-auto-signin，MIT）
-的研究，客户端更新后可能失效。所有操作只使用本机当前登录账号的凭据，凭据与 Token 只在本机内存
-中使用，不落盘明文、不打印。
+声明：非官方工具。签到与积分查询使用客户端已有登录态对应的接口，客户端更新后可能失效。
+所有操作只使用本机当前登录账号的凭据，凭据与 Token 只在本机内存中使用，不落盘明文、不打印。
 """
 
 import argparse
@@ -39,7 +38,7 @@ from datetime import datetime
 from string import Template
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "1.6.1"
+VERSION = "1.6.2"
 # v1.6.0 省心共享配置向导：升级自 1.5.x 的用户引导完成/跳过后写 1.6.0，本版本不再重复弹
 GUIDE_VERSION = "1.6.0"
 
@@ -461,7 +460,7 @@ def find_runtime():
 
 # ---------------------------------------------------------------------------
 # 加密凭据解密（JS 助手）
-# 说明：解密流程参考 MIT 开源项目 88lin/workbuddy-auto-signin 的公开实现，改写为通用文本/令牌解密。
+# 说明：基于 Electron safeStorage 的本地凭据辅助解密脚本，用于通用文本/令牌解密。
 # ---------------------------------------------------------------------------
 AUTH_HELPER_JS = r"""
 'use strict';
@@ -9096,7 +9095,7 @@ def _invalidate_state_cache(clear_remote=False):
             _TRANSCRIPT_CACHE.clear()
 
 
-def ui_state(days=7, force_refresh=False):
+def ui_state(days=7, force_refresh=False, skip_cache=False):
     # 页面定时刷新或多个标签页同时请求时，4 秒内复用同一份状态；
     # 构建过程不持有 _STATE_LOCK（避免一个慢请求把其它天数的请求全部卡死排队）；
     # 同一 days 并发请求通过 single-flight 合并为一次构建。
@@ -9106,6 +9105,9 @@ def ui_state(days=7, force_refresh=False):
         days = 7
     if force_refresh:
         _invalidate_state_cache(clear_remote=True)
+    elif skip_cache:
+        # 仅跳过 4 秒本地状态缓存（立即看到客户端刚写入的新会话/共享缺口），远程积分快照与文件 mtime 缓存继续复用
+        _invalidate_state_cache(clear_remote=False)
 
     def _cached_hit():
         with _STATE_LOCK:
@@ -9546,7 +9548,7 @@ def _ui_app_update_now(payload):
         if not _gh_exe():
             return {"ok": False, "error": {
                 "code": "UPDATE_NO_GH",
-                "message": "未检测到本机 GitHub CLI（gh），无法直接拉取私有仓库更新包。请安装并登录 gh，或点击「复制给 AI 更新」完成升级。",
+                "message": "未检测到本机 GitHub CLI（gh），无法直接拉取 GitHub 更新包。请安装并登录 gh，或点击「复制给 AI 更新」完成升级。",
             }}
         try:
             info = _fetch_remote_update_info()
@@ -10240,12 +10242,14 @@ def _ui_handler_class():
                     qs = parse_qs(parsed.query)
                     days = int((qs.get("days") or ["7"])[0])
                     force_r = str((qs.get("refresh") or ["0"])[0]).lower() in ("1", "true", "yes")
+                    local_q = str((qs.get("local") or ["0"])[0]).lower() in ("1", "true", "yes")
                 except (ValueError, TypeError):
                     days = 7
                     force_r = False
+                    local_q = False
                 days = max(1, min(days, 30))
                 try:
-                    return self._json(200, ui_state(days, force_refresh=force_r))
+                    return self._json(200, ui_state(days, force_refresh=force_r, skip_cache=local_q))
                 except Exception as e:  # noqa: BLE001
                     _ui_log("state error: %s: %s" % (type(e).__name__, e))
                     return self._json(200, {"ok": False, "error": {"code": "STATE_ERROR", "message": "读取状态失败：%s" % short(e)}})

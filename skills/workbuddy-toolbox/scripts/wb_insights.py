@@ -18,6 +18,7 @@
     - 「活跃时长」= 相邻记录时间差累加，单次间隔超过 5 分钟视为空闲不计。
 """
 
+import hashlib
 import json
 import os
 import re
@@ -859,17 +860,131 @@ def lineage_db_path():
     return os.environ.get("WORKBUDDY_LINEAGE_DB") or os.path.join(data_dir(), "lineage.db")
 
 
-def _attach_family_info(sessions_out, meta):
-    """为洞察会话卡附加血缘家族信息（只读 lineage.db，毫秒级、异常静默兜底）：
+_FAM_REL_CACHE = {"key": None, "time": 0.0, "data": None}
+_SEQ_PARSE_CACHE = {}
 
-    - lid: logical_id（同源副本共享同一个 logical_id；不在血缘库的普通会话为 ""，绝不按标题误合并）；
-    - is_clone: 是否为复制副本；
-    - origin_sid: 该家族「原主人」会话 sid（优先未被回收的非副本成员，按被克隆引用次数与最早创建时间选出）。
+
+def _lineage_db_sig(lpath):
+    """lineage.db 及其 WAL 文件的轻量版本签名，用于 5 秒短 TTL 缓存键。"""
+    try:
+        st = os.stat(lpath)
+        main = (st.st_mtime_ns, st.st_size)
+    except OSError:
+        main = (0, 0)
+    try:
+        wst = os.stat(lpath + "-wal")
+        wal = (wst.st_mtime_ns, wst.st_size)
+    except OSError:
+        wal = (0, 0)
+    return (lpath, main, wal)
+
+
+def _parse_seq_cached(sid, sj):
+    """缓存解析 instance.seq_json（避免 15 秒轮询重复解析大 JSON）。"""
+    if not sj or not isinstance(sj, str):
+        return None
+    key = (str(sid), sj)
+    if key in _SEQ_PARSE_CACHE:
+        return _SEQ_PARSE_CACHE[key]
+    try:
+        seq = json.loads(sj)
+        if not isinstance(seq, list):
+            seq = None
+    except Exception:
+        seq = None
+    if len(_SEQ_PARSE_CACHE) > 128:
+        _SEQ_PARSE_CACHE.clear()
+    _SEQ_PARSE_CACHE[key] = seq
+    return seq
+
+
+def _rel_clone_to_ref(s_seq, o_seq, s_hash, o_hash):
+    """复用 wb_lineage._pair_state 的前缀判重口径，返回副本 s 相对原主人 o 的关系。
+
+    与 _pair_state(o_seq, s_seq) 对齐：
+    - Identical: 两边序列完全相同（或 content_hash 相同）；
+    - Behind: s 是 o 的严格前缀（副本是原主人的早期快照，没有超出原主人的新内容）；
+    - Ahead: o 是 s 的严格前缀（副本在原主人当前末尾之后多出了新对话）；
+    - Diverge: 两边在公共前缀之后各自不同（副本后来自己聊了新内容）；
+    - Unknown: 缺少序列与哈希无法判定。
+    返回 (state, extra_lines_beyond_common_prefix)。
+    """
+    if s_seq is not None and o_seq is not None:
+        cp = 0
+        for x, y in zip(s_seq, o_seq):
+            if x != y:
+                break
+            cp += 1
+        if cp == len(o_seq) and cp == len(s_seq):
+            return "Identical", 0
+        if cp == len(s_seq) and cp < len(o_seq):
+            return "Behind", 0
+        if cp == len(o_seq) and cp < len(s_seq):
+            return "Ahead", (len(s_seq) - cp)
+        return "Diverge", (len(s_seq) - cp)
+    if s_hash and o_hash and s_hash == o_hash:
+        return "Identical", 0
+    return "Unknown", 0
+
+
+def _compute_family_relations(lpath, by_sid, lids):
+    """对给定 lid 集合计算家族内成员内容签名 csig、相对真原主人的关系 rel。
+
+    仅做内存序列比较与指纹读取（不逐文件重读 JSONL），按 5 秒 TTL 缓存结果。
+    """
+    cache_key = (_lineage_db_sig(lpath), tuple(sorted(lids)))
+    now = time.time()
+    if _FAM_REL_CACHE["key"] == cache_key and now - _FAM_REL_CACHE["time"] < 5.0:
+        return _FAM_REL_CACHE["data"]
+
+    fam_all = {}
+    for s, it in by_sid.items():
+        lid = it.get("lid") or ""
+        if lid and lid in lids and not it.get("recycled"):
+            fam_all.setdefault(lid, []).append(s)
+
+    result = {}
+    for lid, members in fam_all.items():
+        # 只解析家族未回收成员缓存的 seq/content_hash，供内存判重与分支分组使用。
+        csig_map = {}
+        seq_map = {}
+        need_sids = set(members)
+        for s in need_sids:
+            it = by_sid[s]
+            ch = it.get("ch") or ""
+            if ch:
+                csig = ch
+            else:
+                sq = _parse_seq_cached(s, it.get("sj"))
+                csig = hashlib.sha256("".join(sq).encode("utf-8")).hexdigest() if sq is not None else ""
+            csig_map[s] = csig
+            seq_map[s] = _parse_seq_cached(s, it.get("sj"))
+        result[lid] = {"csig": csig_map, "seq": seq_map}
+    if len(result) > 5000:
+        result = {}
+    _FAM_REL_CACHE.update({"key": cache_key, "time": now, "data": result})
+    return result
+
+
+def _attach_family_info(sessions_out, meta):
+    """为洞察会话卡附加血缘家族与智能合并信息（只读 lineage.db，毫秒级、异常静默兜底）：
+
+    保留字段：lid / is_clone / origin_sid / is_owner；
+    新增冻结字段：
+    - merge_key: 前端合并分组唯一依据（"" 单独显示；原主人纯拷贝组直接用 lid；分支组 mk_branch_...）；
+    - merge_rep_sid: 合并组代表卡 sid（不合并为 ""；原主人组固定 origin_sid）；
+    - merge_owner_label: 组标签（原主人组多成员折叠为 "原主人"，分支组为 "相同分支"，否则 ""）；
+    - copy_state: origin / pure_copy / diverged / normal。
     """
     for c in sessions_out or []:
         c.setdefault("lid", "")
         c.setdefault("is_clone", False)
         c.setdefault("origin_sid", "")
+        c.setdefault("is_owner", False)
+        c["merge_key"] = ""
+        c["merge_rep_sid"] = ""
+        c["merge_owner_label"] = ""
+        c["copy_state"] = "normal"
 
     lpath = lineage_db_path()
     if not os.path.isfile(lpath):
@@ -887,13 +1002,26 @@ def _attach_family_info(sessions_out, meta):
                     "is_clone": bool(is_clone) or bool(cloned_from),
                     "cloned_from": str(cloned_from or ""),
                     "recycled": bool(recycled and str(recycled).strip()),
+                    "ch": "",
+                    "sj": None,
                 }
+            try:
+                for sid, ch, sj in con.execute(
+                    "SELECT sid, content_hash, seq_json FROM instance"
+                ).fetchall():
+                    s = str(sid)
+                    if s in by_sid:
+                        by_sid[s]["ch"] = str(ch or "")
+                        by_sid[s]["sj"] = sj
+            except sqlite3.Error:
+                pass
             try:
                 for sid, lid in con.execute("SELECT sid, logical_id FROM family_alias").fetchall():
                     s = str(sid)
                     lid_s = str(lid or "")
                     if s not in by_sid:
-                        by_sid[s] = {"lid": lid_s, "is_clone": False, "cloned_from": "", "recycled": False}
+                        by_sid[s] = {"lid": lid_s, "is_clone": False, "cloned_from": "",
+                                     "recycled": False, "ch": "", "sj": None}
                     elif lid_s and not by_sid[s]["lid"]:
                         by_sid[s]["lid"] = lid_s
             except sqlite3.Error:
@@ -927,18 +1055,89 @@ def _attach_family_info(sessions_out, meta):
 
         lid_origin[lid] = sorted(pool, key=_rank)[0]
 
+    # 真正的「原主人」：未回收、非克隆的家族成员（若已删除/回收则为 ""，进入无原主人分支规则）
+    true_origin = {}
+    for lid, osid in lid_origin.items():
+        oit = by_sid.get(osid) or {}
+        if osid and not oit.get("recycled") and not oit.get("is_clone"):
+            true_origin[lid] = osid
+        else:
+            true_origin[lid] = ""
+
+    lids_vis = {
+        (by_sid.get(str(c.get("id") or "")) or {}).get("lid") or ""
+        for c in sessions_out or []
+    }
+    lids_vis.discard("")
+    try:
+        rel_data = _compute_family_relations(lpath, by_sid, lids_vis) if lids_vis else {}
+    except Exception:
+        rel_data = {}
+
+    groups = {}
     for c in sessions_out or []:
         sid = str(c.get("id") or "")
         it = by_sid.get(sid) or {}
         lid = it.get("lid") or ""
-        origin_sid = lid_origin.get(lid) or (lid_origin.get(lid, "") if lid else "")
-        # 若原主人不在 meta（极端情况），回退同源成员里最早者；都没有则不设
+        origin_sid = lid_origin.get(lid) or ""
         if lid and not origin_sid:
             origin_sid = sid if not it.get("is_clone") else ""
         c["lid"] = lid
         c["is_clone"] = bool(it.get("is_clone"))
         c["origin_sid"] = origin_sid
         c["is_owner"] = bool(origin_sid and sid == origin_sid)
+
+        if not lid or it.get("recycled"):
+            continue
+
+        osid = true_origin.get(lid) or ""
+        d_lid = rel_data.get(lid) or {}
+        csig = (d_lid.get("csig") or {}).get(sid) or ""
+        s_seq = (d_lid.get("seq") or {}).get(sid)
+        o_seq = (d_lid.get("seq") or {}).get(osid) if osid else None
+        o_hash = (by_sid.get(osid) or {}).get("ch") if osid else ""
+        if osid and sid == osid:
+            rel = "Identical"
+        elif osid:
+            rel, _ex = _rel_clone_to_ref(s_seq, o_seq, it.get("ch"), o_hash)
+        else:
+            rel = "Unknown"
+
+        is_cl = bool(it.get("is_clone"))
+        pure = bool(osid and (sid == osid or (is_cl and rel in ("Identical", "Behind"))))
+        if not is_cl:
+            c["copy_state"] = "origin"
+        elif pure:
+            c["copy_state"] = "pure_copy"
+        else:
+            c["copy_state"] = "diverged"
+
+        if pure:
+            mkey = lid
+            gkey = ("orig", lid)
+        else:
+            csig_eff = csig or ("sid_" + sid)
+            mkey = "mk_branch_%s_%s" % (lid, csig_eff)
+            gkey = ("branch", mkey)
+        groups.setdefault(gkey, []).append((c, mkey))
+
+    for gkey, items in groups.items():
+        if len(items) < 2:
+            continue
+        mkey = items[0][1]
+        if gkey[0] == "orig":
+            rep_sid = true_origin.get(gkey[1]) or ""
+            label = "原主人"
+        else:
+            def _cre_key(pair):
+                m = (meta or {}).get(pair[0]["id"]) or {}
+                return (int(m.get("created_at") or 0) or (10 ** 15), str(pair[0]["id"]))
+            rep_sid = sorted(items, key=_cre_key)[0][0]["id"]
+            label = "相同分支"
+        for card, _mk in items:
+            card["merge_key"] = mkey
+            card["merge_rep_sid"] = rep_sid
+            card["merge_owner_label"] = label
     return sessions_out
 
 
