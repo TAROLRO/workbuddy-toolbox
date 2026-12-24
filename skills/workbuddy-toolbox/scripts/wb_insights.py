@@ -1006,7 +1006,7 @@ def _attach_family_info(sessions_out, meta):
     新增冻结字段：
     - merge_key: 前端合并分组唯一依据（"" 单独显示；原主人纯拷贝组直接用 lid；分支组 mk_branch_...）；
     - merge_rep_sid: 合并组代表卡 sid（不合并为 ""；原主人组固定 origin_sid）；
-    - merge_owner_label: 组标签（原主人组多成员折叠为 "原主人"，分支组为 "相同分支"，否则 ""）；
+    - merge_owner_label: 组标签（源本组多成员折叠为 "源本"，分支组为 "相同分支"，否则 ""）；
     - copy_state: origin / pure_copy / diverged / normal。
     """
     for c in sessions_out or []:
@@ -1160,7 +1160,7 @@ def _attach_family_info(sessions_out, meta):
         mkey = items[0][1]
         if gkey[0] == "orig":
             rep_sid = true_origin.get(gkey[1]) or ""
-            label = "原主人"
+            label = "源本"
         else:
             def _cre_key(pair):
                 m = (meta or {}).get(pair[0]["id"]) or {}

@@ -300,7 +300,9 @@
         var partial = !!(d && d.result === "RELAY_PARTIAL");
         var kind = ok ? "ok" : (partial ? "info" : "err");
         if (ok && d.state && d.state !== "ok") kind = "err";
-        updateToast(toast, msgOf(d), kind);
+        // 切号预检/启动失败时常伴随解释与处理建议，保持提示条不自动消失，避免用户漏看
+        var keepVisible = (kind === "err" && (payload.action === "switch" || payload.action === "relay"));
+        updateToast(toast, msgOf(d), kind, keepVisible);
         if (d && ok && payload.action === "launch_client") {
           setTimeout(loadState, 2500);
           setTimeout(loadState, 9000);
@@ -3788,41 +3790,26 @@
       var laneProtectEl = document.getElementById("switchLaneProtect");
       laneProtectVal = laneProtectEl ? !!laneProtectEl.checked : undefined;
     } : null;
+    // v1.6.4：先让用户确认同意切换，再执行预检；预检通过后自动进入切换，不再先预检分组才弹确认。
     var qs = running
-      ? "确认切换到「" + name + "」？\n\nWorkBuddy 将关闭并自动重启，当前对话会中断。"
-      : "确认切换到「" + name + "」？\n\nWorkBuddy 当前未运行：会直接改用该账号的登录态。";
+      ? "确认切换到「" + name + "」？\n\n点击确认后，会先自动预检目标账号登录态，预检通过后自动关闭并重启 WorkBuddy，当前对话会中断。\n若登录态或分组冲突预检未通过，会在关闭客户端前自动中止，不改动登录态与对话数据。"
+      : "确认切换到「" + name + "」？\n\n点击确认后，会先自动预检目标账号登录态，通过后直接改用该账号登录态（WorkBuddy 当前未运行，无需重启）。";
+    var defaultFollow = !d0.config || d0.config.mg_follow_switch !== false;
     var launchSwitch = function (follow) {
       var payload = { action: "switch", name: name, launch: running, follow_groups: !!follow };
       if (laneProtectVal !== undefined) payload.lane_protect = laneProtectVal;
-      doAction(payload, running ? "正在安排切换到「" + name + "」…" : "正在切换登录态…", function (d) {
+      var pending = running
+        ? "已确认切换：正在预检目标登录态" + (follow ? "与随切分组" : "") + "…"
+        : "已确认切换：正在预检并写入登录态…";
+      doAction(payload, pending, function (d) {
         if (d && (d.result === "ALREADY_ACTIVE" || d.result === "SWITCHED")) return;
         var target = poolAccounts(state.data || {}).filter(function (a) { return a.name === name; })[0] ||
           accountItems(state.data || {}).filter(function (a) { return a.name === name; })[0];
         watchSwitch(name, target && target.uid, d && d.op_id);
       });
     };
-    var t = showToast("正在预检随切分组…", "info", true);
-    postAction({ action: "groups_switch_preview", target_name: name, from_uid: activeLocalUid() }).then(function (d) {
-      removeToast(t);
-      var s = (d && d.summary) || {};
-      if (d && d.ok && s.groups_matched > 0) {
-        var pauseN = s.pause_blocked || 0;
-        var canExec = d.can_execute !== false && pauseN === 0;
-        var gText = qs + "\n\n将按分组规则随迁：X 个复制、Y 个移动、Z 个内容相同跳过（具体计数见下方括号）".replace("X 个复制、Y 个移动、Z 个内容相同跳过（具体计数见下方括号）",
-          (s.copy || 0) + " 个复制、" + (s.move || 0) + " 个移动、" + (s.skip || s.skip_identical || 0) + " 个内容相同跳过") +
-          "。\n命中分组 " + s.groups_matched + " 个。";
-        if (!canExec || pauseN > 0) gText += "\n\n注意：有 " + pauseN + " 项分组冲突设为暂停询问，直接带组切换会在关客户端前被拦截；已默认不勾选本次随迁。可先去分组页调整，或取消勾选本次不随组。";
-        uiConfirmCheck(gText, "切换", "本次同时按规则随迁分组会话", canExec, true, { extraHtml: laneExtraHtml, beforeClose: beforeCloseLane }).then(function (r) {
-          if (r.ok) launchSwitch(r.checked);
-        });
-      } else {
-        uiConfirm(qs + "\n（本次无跟随切号的分组，仅切换登录态）", "切换", { danger: true, extraHtml: laneExtraHtml, beforeClose: beforeCloseLane }).then(function (ok) {
-          if (ok) launchSwitch(false);
-        });
-      }
-    }).catch(function () {
-      removeToast(t);
-      uiConfirm(qs, "切换", { danger: true, extraHtml: laneExtraHtml, beforeClose: beforeCloseLane }).then(function (ok) { if (ok) launchSwitch(false); });
+    uiConfirmCheck(qs, "确认切换", "按分组规则随迁会话（有暂停冲突时会安全拦截）", defaultFollow, true, { extraHtml: laneExtraHtml, beforeClose: beforeCloseLane }).then(function (r) {
+      if (r.ok) launchSwitch(r.checked);
     });
   }
 
@@ -5169,7 +5156,7 @@
         var dups = [];
         for (mi = 0; mi < members.length; mi++) if (String(members[mi].id) !== String(rep.id)) dups.push(members[mi]);
         var isOrigin = !!(rep && ((rep.origin_sid && String(rep.id) === String(rep.origin_sid)) || !rep.is_clone));
-        var ownerTag = rep.merge_owner_label !== undefined ? String(rep.merge_owner_label || "") : (isOrigin ? "原主人" : "代表会话");
+        var ownerTag = rep.merge_owner_label !== undefined ? String(rep.merge_owner_label || "") : (isOrigin ? "源本" : "代表会话");
         famByRep[String(rep.id)] = { lid: item.lid, dups: dups, isOrigin: isOrigin, ownerTag: ownerTag };
         paginateList.push(rep);
       });

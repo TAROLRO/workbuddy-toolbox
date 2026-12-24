@@ -39,7 +39,7 @@ from datetime import datetime
 from string import Template
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "1.6.3"
+VERSION = "1.6.4"
 # v1.6.0 省心共享配置向导：升级自 1.5.x 的用户引导完成/跳过后写 1.6.0，本版本不再重复弹
 GUIDE_VERSION = "1.6.0"
 
@@ -194,6 +194,8 @@ def _share():
 
 
 DEFAULT_ENDPOINT = "https://copilot.tencent.com"
+CN_WORKBUDDY_ENDPOINT = "https://www.workbuddy.cn"
+CN_WORKBUDDY_DOMAIN = "www.workbuddy.cn"
 AI_ENDPOINT = "https://www.workbuddy.ai"
 AI_DOMAIN = "www.workbuddy.ai"
 TASK_NAME = "WorkBuddyToolbox-AutoCheckin"
@@ -613,6 +615,23 @@ process.stdin.on('end', () => {
     } else if (request.operation === 'encrypt') {
       if (typeof request.value !== 'string') failure('INVALID_FORMAT');
       reply({ok: true, value: encrypt(request.value)});
+    } else if (request.operation === 'batch') {
+      if (!Array.isArray(request.items) || !request.items.length || request.items.length > 16) failure('INVALID_FORMAT');
+      const results = request.items.map(it => {
+        if (!object(it)) failure('INVALID_FORMAT');
+        if (it.operation === 'encrypt') {
+          if (typeof it.value !== 'string') failure('INVALID_FORMAT');
+          return {value: encrypt(it.value)};
+        }
+        if (it.operation === 'decrypt' || it.operation === 'decrypt_text') {
+          const text = decrypt(decode(it.value));
+          if (!text.length || text.length > 32768) failure('INVALID_FORMAT');
+          if (it.operation === 'decrypt' && !/^[A-Za-z0-9._~+\/-]+=*$/.test(text)) failure('INVALID_FORMAT');
+          return {text};
+        }
+        failure('HELPER_PROTOCOL');
+      });
+      reply({ok: true, results});
     } else failure('HELPER_PROTOCOL');
   } catch (e) {
     const reasons = ['INVALID_FORMAT','UNSUPPORTED_ENVELOPE','RUNTIME_UNAVAILABLE',
@@ -3472,10 +3491,10 @@ OAUTH_TIMEOUT_SECONDS = 600
 OAUTH_LOGIN_KEEP = 12
 OAUTH_LOCK = threading.Lock()
 OAUTH_SPECS = {
-    "cn": {"endpoint": "https://www.codebuddy.cn", "prefix": "/v2/plugin", "platform": "workbuddy",
-           "label": "国内版", "default_domain": ""},
-    "ai": {"endpoint": "https://www.workbuddy.ai", "prefix": "/v2/plugin", "platform": "workbuddy-ai",
-           "label": "国际版", "default_domain": "www.workbuddy.ai"},
+    "cn": {"endpoint": CN_WORKBUDDY_ENDPOINT, "prefix": "/v2/plugin", "platform": "workbuddy",
+           "label": "国内版", "default_domain": CN_WORKBUDDY_DOMAIN, "domain_header": CN_WORKBUDDY_DOMAIN},
+    "ai": {"endpoint": AI_ENDPOINT, "prefix": "/v2/plugin", "platform": "workbuddy-ai",
+           "label": "国际版", "default_domain": AI_DOMAIN, "domain_header": AI_DOMAIN},
 }
 
 
@@ -3611,15 +3630,27 @@ def _oauth_snapshot_bytes(tokens, profile, variant, base_raw=None, encrypt_fn=No
             obj = {}
     domain = str(tokens.get("domain") or profile.get("domain") or spec["default_domain"] or "")
     old_auth = obj.get("auth") if isinstance(obj.get("auth"), dict) else {}
-    endpoint = str(old_auth.get("endpoint") or (AI_ENDPOINT if variant == "ai" else DEFAULT_ENDPOINT))
+    endpoint = str(tokens.get("endpoint") or spec.get("endpoint") or (AI_ENDPOINT if variant == "ai" else CN_WORKBUDDY_ENDPOINT))
+    if variant != "ai" and endpoint.rstrip("/") == CN_WORKBUDDY_ENDPOINT and (not domain or domain.endswith("codebuddy.cn")):
+        domain = CN_WORKBUDDY_DOMAIN
+    if encrypt_fn is None:
+        enc_at, enc_rt = _encrypt_pair(at, rt)
+    else:
+        enc_at, enc_rt = encrypt_fn(at), encrypt_fn(rt)
     auth = {
-        "accessToken": encrypt_fn(at),
-        "refreshToken": encrypt_fn(rt),
+        "accessToken": enc_at,
+        "refreshToken": enc_rt,
         "tokenType": tokens.get("tokenType") or "Bearer",
         "domain": domain,
         "endpoint": endpoint,
         "lastRefreshTime": now_ms,
     }
+    scope = tokens.get("scope") or old_auth.get("scope")
+    session_state = tokens.get("sessionState") or old_auth.get("sessionState")
+    if isinstance(scope, str) and scope:
+        auth["scope"] = scope
+    if isinstance(session_state, str) and session_state:
+        auth["sessionState"] = session_state
     exp = tokens.get("expiresAt")
     if isinstance(exp, (int, float)) and exp > 0:
         auth["expiresAt"] = int(exp if exp > 1e11 else exp * 1000)
@@ -3801,7 +3832,8 @@ def oauth_start(variant="cn", account_name=None, bind_name=None, target_uid=None
     import uuid as _uuid
     variant = _oauth_variant(variant)
     spec = OAUTH_SPECS[variant]
-    code, body = http_fn(oauth_state_url(spec), method="POST", payload={})
+    code, body = http_fn(oauth_state_url(spec), method="POST", payload={},
+                         headers={"X-Domain": spec.get("domain_header") or ""})
     if code != 200 or not isinstance(body, dict):
         raise ToolError("OAUTH_START_FAILED", "向官方申请登录 state 失败（HTTP %s）：%s" % (code, body_detail(body) if isinstance(body, dict) else ""))
     data = unwrap_data(body)
@@ -3870,8 +3902,10 @@ def oauth_poll(login_id, http_fn=None):
             return _oauth_fail(login_id, "登录超时，请重新发起", "OAUTH_TIMEOUT")
         spec = {"endpoint": rec.get("endpoint"), "prefix": rec.get("prefix"), "platform": rec.get("platform")}
         variant = rec.get("variant") or "cn"
+        vspec = OAUTH_SPECS.get(variant) or OAUTH_SPECS["cn"]
+        domain_header = vspec.get("domain_header") or CN_WORKBUDDY_DOMAIN
         state = rec.get("state") or ""
-        code, body = http_fn(oauth_token_url(spec, state), method="GET")
+        code, body = http_fn(oauth_token_url(spec, state), method="GET", headers={"X-Domain": domain_header})
         if code == -1 or code >= 500:
             return {"loginId": login_id, "completed": False, "ok": None, "pending": True,
                     "error": "网络异常，继续等待授权（HTTP %s）" % code}
@@ -3884,7 +3918,7 @@ def oauth_poll(login_id, http_fn=None):
         if not access:
             return {"loginId": login_id, "completed": False, "ok": None, "pending": True}
         refresh = str(data.get("refreshToken") or data.get("refresh_token") or "")
-        domain = str(data.get("domain") or "")
+        domain = str(data.get("domain") or "").strip() or str(vspec.get("default_domain") or "")
         if not _oauth_domain_matches(variant, domain):
             return _oauth_fail(login_id, "登录响应的 domain（%s）与%s档位不符，已拒绝入库" % (domain, OAUTH_SPECS[variant]["label"]), "OAUTH_DOMAIN_MISMATCH")
         headers = {"Authorization": "Bearer " + access}
@@ -3910,6 +3944,9 @@ def oauth_poll(login_id, http_fn=None):
             "expiresIn": data.get("expiresIn") if isinstance(data.get("expiresIn"), (int, float)) else None,
             "refreshExpiresAt": data.get("refreshExpiresAt") or data.get("refresh_expires_at"),
             "refreshExpiresIn": data.get("refreshExpiresIn") if isinstance(data.get("refreshExpiresIn"), (int, float)) else None,
+            "scope": data.get("scope"),
+            "sessionState": data.get("sessionState") or data.get("session_state"),
+            "endpoint": spec.get("endpoint") or vspec.get("endpoint"),
         }
         if not refresh:
             return _oauth_fail(login_id, "登录响应缺少 refreshToken，无法保存可轮换的登录态", "OAUTH_BAD_RESPONSE")
@@ -4165,7 +4202,7 @@ def _backend_command(argv):
     return [sys.executable, os.path.abspath(__file__)] + argv
 
 
-def _spawn_switch_worker(name, delay, launch=True, op_id=None, allow_unverified=False, follow_groups=False, follow_group_ids=None, lane_plan=None):
+def _spawn_switch_worker(name, delay, launch=True, op_id=None, allow_unverified=False, follow_groups=False, follow_group_ids=None, lane_plan=None, precheck_sha=None):
     """拉起独立的切换 worker 进程。
 
     在 DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP 之外优先追加
@@ -4188,6 +4225,8 @@ def _spawn_switch_worker(name, delay, launch=True, op_id=None, allow_unverified=
             argv += ["--follow-group-ids", ",".join(str(x) for x in follow_group_ids if str(x))]
     if isinstance(lane_plan, dict) and lane_plan:
         argv += ["--lane-plan", json.dumps(lane_plan, ensure_ascii=False)]
+    if precheck_sha:
+        argv += ["--precheck-sha", str(precheck_sha)]
     kwargs = {
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.DEVNULL,
@@ -4759,6 +4798,28 @@ def _persist_rotated_snapshot(snap_path, payload):
         return False, "新令牌写回快照失败（%s），且无法保留副本（%s）" % (err, err2)
 
 
+def _encrypt_pair(at, rt):
+    """在单次客户端助手进程内批量封装 accessToken 与 refreshToken（避免多次拉起 Electron 助手）。"""
+    try:
+        res = run_helper({
+            "operation": "batch",
+            "items": [
+                {"operation": "encrypt", "value": str(at)},
+                {"operation": "encrypt", "value": str(rt)},
+            ],
+        }).get("results") or []
+        if len(res) == 2 and res[0].get("value") and res[1].get("value"):
+            return res[0]["value"], res[1]["value"]
+    except ToolError as e:
+        if e.code != "HELPER_PROTOCOL":
+            raise
+    # 兜底：逐个封装（兼容旧测试替身或异常环境）
+    return (
+        run_helper({"operation": "encrypt", "value": str(at)}).get("value"),
+        run_helper({"operation": "encrypt", "value": str(rt)}).get("value"),
+    )
+
+
 def _probe_snapshot_refresh(raw_snapshot_bytes, name=None, uid=None, snap_path=None, allow_unverified=False):
     """切换前向服务端验证目标快照的 refreshToken，并写回轮换后的新令牌。
 
@@ -4822,13 +4883,21 @@ def _probe_snapshot_refresh(raw_snapshot_bytes, name=None, uid=None, snap_path=N
             return _unverified("快照里没有可用的 refreshToken")
 
         domain = auth.get("domain") if isinstance(auth.get("domain"), str) else ""
-        endpoint = (auth.get("endpoint") or (AI_ENDPOINT if domain.casefold() == AI_DOMAIN else DEFAULT_ENDPOINT)).rstrip("/")
-        url = endpoint + "/v2/plugin/auth/token/refresh"
+        # 与 WorkBuddy 5.13.x 客户端 refreshSession 完全对齐：
+        # 国内版走 https://www.workbuddy.cn 并带 X-Domain: www.workbuddy.cn（而不是旧 copilot.tencent.com 且不带 X-Domain），
+        # 否则预检在旧网关轮换出的令牌 domain/sessionState 与客户端业务网关不一致，会导致客户端业务 401 → 刷新 401 → 登出。
+        is_ai = (domain.casefold() == AI_DOMAIN or domain.casefold().endswith(".workbuddy.ai")
+                 or str(auth.get("endpoint") or "").lower().startswith(AI_ENDPOINT.lower()))
+        base_url = (AI_ENDPOINT if is_ai else CN_WORKBUDDY_ENDPOINT).rstrip("/")
+        req_domain = (domain or AI_DOMAIN) if is_ai else CN_WORKBUDDY_DOMAIN
+        url = base_url + "/v2/plugin/auth/token/refresh"
         headers = {
             "Accept": "application/json",
             "Content-Type": "application/json",
+            "User-Agent": "WorkBuddy",
             "X-Refresh-Token": rt_plain,
             "X-Auth-Refresh-Source": "plugin",
+            "X-Domain": req_domain,
         }
         code, body = http_json(url, headers, {}, method="POST", timeout=20)
         if code in (401, 403):
@@ -4846,17 +4915,25 @@ def _probe_snapshot_refresh(raw_snapshot_bytes, name=None, uid=None, snap_path=N
         # 轮换后的新令牌必须重新封装成客户端可识别的 $wbEncrypted 信封并写回，
         # 否则下次切换又会用到已被撤销的旧 refreshToken。
         try:
-            auth["accessToken"] = run_helper({"operation": "encrypt", "value": str(new_at)}).get("value")
-            auth["refreshToken"] = run_helper({"operation": "encrypt", "value": str(new_rt)}).get("value")
+            enc_at, enc_rt = _encrypt_pair(new_at, new_rt)
+            auth["accessToken"] = enc_at
+            auth["refreshToken"] = enc_rt
         except Exception as e:  # noqa: BLE001
             # 刷新已成功但无法封装：服务端旧令牌已作废，继续写入会让客户端必然失败。
             _switch_log("precheck FAILED for %s: token rotated but re-seal unavailable (%s)" % (
                 name or "target", type(e).__name__))
             return {"status": "WRITE_FAILED", "payload": None,
                     "reason": "令牌已轮换但无法重新封装（%s），请重新登录该账号" % type(e).__name__}
-        for k in ("expiresIn", "refreshExpiresIn", "tokenType"):
-            if k in data:
-                auth[k] = data[k]
+        # 与客户端 refreshSession（r = data）一致：把服务端返回的 domain/sessionState/scope 等字段同步进快照，
+        # 避免只更新 expiresIn 导致快照残留旧的 domain 或丢失 sessionState。
+        for k, v in data.items():
+            if k in ("accessToken", "refreshToken", "lastRefreshTime", "expiresAt", "refreshExpiresAt"):
+                continue
+            if isinstance(v, (str, int, float, bool)):
+                auth[k] = v
+        if not is_ai:
+            auth["domain"] = CN_WORKBUDDY_DOMAIN
+            auth.pop("endpoint", None)
         now_ms = int(time.time() * 1000)
         auth["lastRefreshTime"] = now_ms
         if isinstance(data.get("expiresIn"), (int, float)):
@@ -4872,13 +4949,15 @@ def _probe_snapshot_refresh(raw_snapshot_bytes, name=None, uid=None, snap_path=N
             ok, why = _persist_rotated_snapshot(snap_path, payload)
             if not ok:
                 return {"status": "WRITE_FAILED", "payload": None, "reason": why}
-        _switch_log("precheck ok for %s: tokens rotated, re-sealed and persisted" % (name or "target"))
+        _switch_log("precheck ok for %s: tokens rotated via %s, re-sealed and persisted" % (name or "target", base_url))
         return {"status": "OK", "payload": payload, "reason": ""}
 
 
-def _apply_switch(raw_snapshot_bytes, target_uid, name=None, allow_unverified=False):
+def _apply_switch(raw_snapshot_bytes, target_uid, name=None, allow_unverified=False, skip_precheck=False):
     """备份 → 切换前同步当前凭据 → 清理登出标记等旁路文件 → 写入新位置 + 镜像旧位置 → 写后校验。
 
+    skip_precheck=True 仅用于「本次切换已在关闭客户端前完成在线预检且快照未再变动」的场景，
+    避免对刚轮换过的 refreshToken 再轮换第二次（既拖慢切换又增加竞态风险）。
     返回 (ok, code, detail)；code 为 None 表示成功。detail 是给前台看的失败原因。
     """
     primary, mirrors = _auth_write_targets()
@@ -4889,26 +4968,25 @@ def _apply_switch(raw_snapshot_bytes, target_uid, name=None, allow_unverified=Fa
                 current_bytes = f.read()
     except OSError:
         current_bytes = None
-    # 关键前置：向服务端验证目标快照的 refreshToken 是否仍有效。
-    # 快照里的 refreshToken 可能早已被客户端的轮换撤销（accessToken 却仍然有效，
-    # 本地校验查不出来）。不预检就写入，客户端启动后会 refresh 401 → 主动登出 →
-    # 调用服务端 logout，连带撤销原本可用的会话。
-    # 预检、换令牌、重新封装、落盘都在同一账号的刷新锁内完成（见 _probe_snapshot_refresh）。
-    probe = _probe_snapshot_refresh(
-        raw_snapshot_bytes, name=name, uid=target_uid,
-        snap_path=snapshot_path(target_uid), allow_unverified=allow_unverified)
-    status = probe.get("status")
-    if status == "EXPIRED":
-        return False, "SNAPSHOT_EXPIRED", probe.get("reason") or ""
-    if status == "WRITE_FAILED":
-        return False, "SNAPSHOT_WRITE_FAILED", probe.get("reason") or ""
-    if status == "UNVERIFIED" and not allow_unverified:
-        # 网络不可达不等于令牌有效：默认停在这里，不消费旧令牌的切换路径。
-        return False, "PRECHECK_UNVERIFIED", probe.get("reason") or ""
-    if status == "UNVERIFIED":
-        _switch_log("precheck unverified but allowed for %s: %s" % (name or "target", probe.get("reason")))
-    if probe.get("payload"):
-        raw_snapshot_bytes = probe["payload"]
+    # 关键前置：向服务端验证目标快照的 refreshToken 是否仍有效（未预检或预检后快照被改动时才执行）。
+    if not skip_precheck:
+        probe = _probe_snapshot_refresh(
+            raw_snapshot_bytes, name=name, uid=target_uid,
+            snap_path=snapshot_path(target_uid), allow_unverified=allow_unverified)
+        status = probe.get("status")
+        if status == "EXPIRED":
+            return False, "SNAPSHOT_EXPIRED", probe.get("reason") or ""
+        if status == "WRITE_FAILED":
+            return False, "SNAPSHOT_WRITE_FAILED", probe.get("reason") or ""
+        if status == "UNVERIFIED" and not allow_unverified:
+            # 网络不可达不等于令牌有效：默认停在这里，不消费旧令牌的切换路径。
+            return False, "PRECHECK_UNVERIFIED", probe.get("reason") or ""
+        if status == "UNVERIFIED":
+            _switch_log("precheck unverified but allowed for %s: %s" % (name or "target", probe.get("reason")))
+        if probe.get("payload"):
+            raw_snapshot_bytes = probe["payload"]
+    else:
+        _switch_log("precheck skipped in write step (already verified, snapshot unchanged) for %s" % (name or target_uid))
     try:
         payload, info = _build_switch_payload(raw_snapshot_bytes, target_uid, current_bytes)
     except ToolError as e:
@@ -5087,12 +5165,13 @@ def _apply_lane_plan_in_worker(lane_plan, target_uid, op_id=None):
     return note
 
 
-def _switch_worker(name, delay, launch=True, op_id=None, allow_unverified=False, follow_groups=False, follow_group_ids=None, lane_plan=None):
+def _switch_worker(name, delay, launch=True, op_id=None, allow_unverified=False, follow_groups=False, follow_group_ids=None, lane_plan=None, precheck_sha=None):
     """独立进程执行切换：关闭客户端 →（可选）分组会话原子随迁 → 写入目标账号登录态 → 重新拉起客户端。
 
     C4 原子闸门：分组随迁严格放在「在线令牌预检通过、确认客户端退出、拿到迁移写锁之后」，
     且在写目标凭据之前；随迁失败则中止切号、不改动原登录态。接力链路已完成迁移时通过
     follow_groups=False / group_transfer_done 保证不重复执行。
+    precheck_sha：调用方在关闭客户端前已完成在线预检并写回快照时的 SHA-256；一致则写入阶段不再重复刷新令牌。
     """
     log = _switch_log
     if lane_plan is None and op_id:
@@ -5136,6 +5215,14 @@ def _switch_worker(name, delay, launch=True, op_id=None, allow_unverified=False,
         log("step: group follow done: %s" % summary["report"])
         return True
 
+    def should_skip_precheck(raw_bytes):
+        if not precheck_sha or not isinstance(raw_bytes, (bytes, bytearray)):
+            return False
+        ok = hashlib.sha256(raw_bytes).hexdigest() == str(precheck_sha)
+        if not ok:
+            log("snapshot changed since precheck; running safety precheck before write")
+        return ok
+
     try:
         log("worker spawned pid=%d name=%s launch=%s op=%s follow_groups=%s" % (os.getpid(), name, launch, op_id or "-", follow_groups))
     except Exception:  # noqa: BLE001
@@ -5167,7 +5254,8 @@ def _switch_worker(name, delay, launch=True, op_id=None, allow_unverified=False,
             log("step: before write credentials (no client kill)")
             if op_id:
                 switch_state_set(op_id, "writing")
-            ok, code, detail = _apply_switch(raw, entry["uid"], name=name, allow_unverified=allow_unverified)
+            ok, code, detail = _apply_switch(raw, entry["uid"], name=name, allow_unverified=allow_unverified,
+                                             skip_precheck=should_skip_precheck(raw))
             if not ok:
                 fail(code or "SWITCH_FAILED", detail or "")
                 return 1
@@ -5205,7 +5293,8 @@ def _switch_worker(name, delay, launch=True, op_id=None, allow_unverified=False,
         log("step: before write credentials")
         if op_id:
             switch_state_set(op_id, "writing")
-        ok, code, detail = _apply_switch(raw, entry["uid"], name=name, allow_unverified=allow_unverified)
+        ok, code, detail = _apply_switch(raw, entry["uid"], name=name, allow_unverified=allow_unverified,
+                                         skip_precheck=should_skip_precheck(raw))
         if not ok:
             fail(code or "SWITCH_FAILED", detail or "")
             return 1
@@ -5360,6 +5449,7 @@ def cmd_accounts_switch(args):
         raise ToolError(code, _switch_error(code, probe.get("reason") or "", entry["name"]))
     if status == "UNVERIFIED" and not allow_unverified:
         raise ToolError("PRECHECK_UNVERIFIED", _switch_error("PRECHECK_UNVERIFIED", probe.get("reason") or "", entry["name"]))
+    precheck_sha = hashlib.sha256(probe["payload"]).hexdigest() if isinstance(probe.get("payload"), (bytes, bytearray)) else None
 
     fg_flag = getattr(args, "follow_groups", None)
     follow_groups = bool(load_config().get("mg_follow_switch", True)) if fg_flag is None else bool(fg_flag)
@@ -5371,8 +5461,8 @@ def cmd_accounts_switch(args):
         if int(sm.get("pause_blocked") or 0) > 0:
             raise ToolError(
                 "GROUP_CONFLICT_PAUSE",
-                "随切分组中有 %d 项与目标账号已有副本分叉，且分组冲突策略为「暂停询问」。已在关闭客户端前拦截，登录态与数据均未改动。"
-                "请到「对话迁移 → 分组与随迁」调整冲突策略（或在预演中逐条选择并存/跳过），或加 --no-follow-groups 仅切换登录态。" % sm["pause_blocked"])
+                "预检未通过：随切分组中有 %d 项与目标账号已有副本内容冲突，且分组设为「先暂停问我」。已在关闭客户端前安全中止，登录态与数据均未改动。"
+                "可重新发起切换并在确认框中取消勾选「按分组规则随迁会话」，或到「对话迁移 → 分组跟随」调整冲突策略。" % sm["pause_blocked"])
         follow_group_ids = _fg_group_ids(fg_plan)
         if not _plan_summary_has_transfer(fg_plan):
             follow_groups = False
@@ -5416,7 +5506,8 @@ def cmd_accounts_switch(args):
                 raise ToolError(e.code or "GROUP_FOLLOW_FAILED", "分组会话随迁未完成，已中止切换（登录态未改动）：%s" % e.message)
         with open(snap, "rb") as f:
             raw = f.read()
-        ok, code, detail = _apply_switch(raw, entry["uid"], name=entry["name"], allow_unverified=allow_unverified)
+        ok, code, detail = _apply_switch(raw, entry["uid"], name=entry["name"], allow_unverified=allow_unverified,
+                                         skip_precheck=bool(precheck_sha and hashlib.sha256(raw).hexdigest() == precheck_sha))
         if not ok:
             raise ToolError(code or "SWITCH_FAILED", _switch_error(code, detail, entry["name"]))
         lane_note = _apply_lane_plan(lane_plan)
@@ -5443,7 +5534,7 @@ def cmd_accounts_switch(args):
         _spawn_switch_worker(entry["name"], delay, launch=launch, op_id=op_id,
                              allow_unverified=allow_unverified,
                              follow_groups=follow_groups, follow_group_ids=follow_group_ids,
-                             lane_plan=lane_plan)
+                             lane_plan=lane_plan, precheck_sha=precheck_sha)
     except Exception as e:  # noqa: BLE001
         _switch_log("switch failed: worker spawn failed: %s: %s" % (type(e).__name__, short(e)))
         switch_state_set(op_id, "failed", ok=False, code="SWITCH_SPAWN_FAILED",
@@ -7849,10 +7940,12 @@ def _relay_handoff_core(args, auto=False):
     if target_uid == source_uid:
         raise ToolError("SAME_ACCOUNT", "目标账号与当前账号是同一个登录身份，无需接力")
 
-    _probe_target_before_switch(
+    relay_probe = _probe_target_before_switch(
         target_uid, target_name, allow_unverified=allow_unverified,
         purpose=("自动接力" if auto else "积分接力"),
     )
+    relay_precheck_sha = (hashlib.sha256(relay_probe["payload"]).hexdigest()
+                          if isinstance(relay_probe.get("payload"), (bytes, bytearray)) else None)
 
     explicit_selected = None
     raw_ids = getattr(args, "ids", None)
@@ -7983,7 +8076,7 @@ def _relay_handoff_core(args, auto=False):
                               "auto": bool(auto), "group_transfer_done": True, "relay_mode": mode})
     try:
         _spawn_switch_worker(target_name, delay, launch=True, op_id=op_id, follow_groups=False,
-                             allow_unverified=allow_unverified)
+                             allow_unverified=allow_unverified, precheck_sha=relay_precheck_sha)
     except Exception as e:  # noqa: BLE001
         switch_state_set(op_id, "failed", ok=False, code="SWITCH_SPAWN_FAILED",
                          message="启动切换进程失败：%s" % short(e))
@@ -9847,7 +9940,7 @@ def ui_action(payload):
         return _run_cli_json(["accounts", "bind", name])
     if action == "switch":
         name = str(payload.get("name") or "").strip()
-        argv = ["accounts", "switch", name, "--delay", "2.5"]
+        argv = ["accounts", "switch", name, "--delay", "1.2"]
         if payload.get("launch") is False:
             argv.append("--no-launch")
         if payload.get("allow_unverified") is True:
@@ -11050,9 +11143,11 @@ def _ui_batch_retry_switch(payload):
     target_uid = str(entry["uid"])
     allow_unverified = bool(payload.get("allow_unverified"))
     try:
-        _probe_target_before_switch(target_uid, entry["name"], allow_unverified=allow_unverified, purpose="重试切换")
+        retry_probe = _probe_target_before_switch(target_uid, entry["name"], allow_unverified=allow_unverified, purpose="重试切换")
     except ToolError as e:
         return e.to_dict()
+    retry_precheck_sha = (hashlib.sha256(retry_probe["payload"]).hexdigest()
+                          if isinstance(retry_probe.get("payload"), (bytes, bytearray)) else None)
     new_op_id = "sw_" + _uuid.uuid4().hex[:12]
     switch_state_begin(new_op_id, entry["name"], target_uid, True, extra={
         "kind": "retry_switch",
@@ -11061,7 +11156,8 @@ def _ui_batch_retry_switch(payload):
         "group_transfer_done": True,
     })
     try:
-        _spawn_switch_worker(entry["name"], 2.0, launch=True, op_id=new_op_id, follow_groups=False, allow_unverified=allow_unverified)
+        _spawn_switch_worker(entry["name"], 2.0, launch=True, op_id=new_op_id, follow_groups=False,
+                             allow_unverified=allow_unverified, precheck_sha=retry_precheck_sha)
     except Exception as e:  # noqa: BLE001
         msg = "启动切换进程失败：%s" % short(e)
         switch_state_set(new_op_id, "failed", ok=False, code="SWITCH_SPAWN_FAILED", message=msg)
@@ -11325,6 +11421,7 @@ def build_parser():
     w.add_argument("--follow-groups", action="store_true")
     w.add_argument("--follow-group-ids", default="")
     w.add_argument("--lane-plan", dest="lane_plan_json", default="")
+    w.add_argument("--precheck-sha", default="")
     _dw = sub.add_parser("_decrypt-worker", help=argparse.SUPPRESS)
     _dw.add_argument("out", nargs="?")
     return parser
@@ -11377,7 +11474,8 @@ def main(argv=None):
                               allow_unverified=bool(getattr(args, "allow_unverified", False)),
                               follow_groups=bool(getattr(args, "follow_groups", False)),
                               follow_group_ids=([x for x in (getattr(args, "follow_group_ids", "") or "").split(",") if x] or None),
-                              lane_plan=lane_plan)
+                              lane_plan=lane_plan,
+                              precheck_sha=getattr(args, "precheck_sha", "") or None)
     try:
         if args.command == "doctor":
             return cmd_doctor(args)

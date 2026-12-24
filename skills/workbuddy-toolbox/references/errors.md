@@ -15,7 +15,7 @@
 ## 切换与预检
 
 - `SIDECAR_CLEAR_FAILED`：无法清除登出标记等旁路文件（通常被客户端占用），关闭 WorkBuddy 后重试。
-- `SNAPSHOT_EXPIRED`：目标账号的 refreshToken 已被服务端撤销（`session revoked`），快照无法再用于切换。**客户端未被关闭、任何文件都未被改动**。优先让用户 `accounts login start --account <账号名>` 重新登录（或先在客户端登录再 `accounts bind <名字> --force`）；旧快照无法靠代码救活。
+- `SNAPSHOT_EXPIRED`：目标账号的 refreshToken 已被服务端撤销（`session revoked`）或属于旧网关（`www.codebuddy.cn`/`copilot.tencent.com`）会话不被 `www.workbuddy.cn` 接受，快照无法再用于切换。**客户端未被关闭、任何文件都未被改动**。优先让用户 `accounts login start --account <账号名>`（v1.6.4 起国内版走 `www.workbuddy.cn` 并带 `X-Domain`）重新登录（或先在客户端登录再 `accounts bind <名字> --force`）；旧快照无法靠代码救活。
 - `PRECHECK_UNVERIFIED`：预检结果不明（网络不可达 / 5xx / 无法解密 / 拿不到刷新锁），切换已暂停、未改任何文件。先确认网络恢复或重新登录后再切换；不要默认建议 `--allow-unverified`。
 - `SNAPSHOT_WRITE_FAILED`：新令牌已轮换但没能写回主快照（可能已有 `<uid>.info.rotated-<时间>` 副本）。阻止了继续切换；告知用户副本路径并建议重新登录该账号，不要重复切换。
 - `SWITCH_VERIFY_FAILED` / `CLIENT_REJECTED`：写入后客户端没保持登录（可能判定会话失效），按提示重新登录该账号。
