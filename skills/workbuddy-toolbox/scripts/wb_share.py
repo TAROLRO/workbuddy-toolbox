@@ -477,7 +477,7 @@ def apply_share_setup(settings, toolbox_dir, lg, current_config, mark_guide_done
     saved_group = _saved_group_result(save_res, group_dict)
     saved_gid = saved_group.get("group_id") or reuse_gid or ""
 
-    fill = {"copied": 0, "skipped": 0, "errors": [], "batch_ids": []}
+    fill = {"copied": 0, "skipped": 0, "errors": [], "batch_ids": [], "client_restart_hint": ""}
     last_fill_text = ""
     state = _load_state(toolbox_dir)
     if bool_vals["initial_fill"]:
@@ -501,6 +501,8 @@ def apply_share_setup(settings, toolbox_dir, lg, current_config, mark_guide_done
                 }) or {}
                 fill["copied"] += int(r.get("copied") or 0)
                 fill["skipped"] += int(r.get("skipped") or 0)
+                if r.get("client_restart_hint"):
+                    fill["client_restart_hint"] = r["client_restart_hint"]
                 if r.get("op_id"):
                     fill["batch_ids"].append(r["op_id"])
             except Exception as e:
@@ -663,6 +665,7 @@ def compute_share_status(current_config, toolbox_dir, lg, active_uid=""):
 
 
 def share_fill_now(current_config, toolbox_dir, lg, active_uid="", to_uids=None, pair_from_uid=None, pair_to_uid=None, reason_kind="share_fill"):
+    client_restart_hint = ""
     cfg = current_config or {}
     circle = normalize_circle_config(cfg.get("share_circle_config"), strict=False)
     if circle is None:
@@ -710,6 +713,8 @@ def share_fill_now(current_config, toolbox_dir, lg, active_uid="", to_uids=None,
             }) or {}
             copied += int(r.get("copied") or 0)
             skipped += int(r.get("skipped") or 0)
+            if r.get("client_restart_hint"):
+                client_restart_hint = r["client_restart_hint"]
         except Exception as e:
             errors.append({"to_uid": t, "message": str(e)})
 
@@ -732,6 +737,7 @@ def share_fill_now(current_config, toolbox_dir, lg, active_uid="", to_uids=None,
         "skipped": skipped,
         "errors": errors,
         "report": report,
+        "client_restart_hint": client_restart_hint,
         "status": status,
     }
 

@@ -368,6 +368,7 @@
                 <option value="credits">按积分</option>
                 <option value="context">按上下文占用</option>
               </select>
+              <label class="check-label" title="默认合并同源复制的副本并优先显示原主人版本；想看副本时点卡片上的展开副本按钮"><input type="checkbox" id="insMergeDup" class="chk" checked><span>合并相同对话</span></label>
               <label class="check-label"><input type="checkbox" id="insGroup" class="chk"><span>按工作区分组</span></label>
               <button type="button" class="btn small ghost msg-toggle" id="insMsgToggle" aria-expanded="false" aria-controls="msgSearchPanel" title="在全部账号的对话正文里检索关键词">对话检索</button>
             </div>
@@ -478,7 +479,7 @@
             </div>
             <div class="mg-route-bar-side">
               <span class="chip plain" id="wbDraftChip">已选 0 项</span>
-              <button type="button" class="link-btn" data-act="mg_go_history">历史与恢复 →</button>
+              <button type="button" class="pill-btn" data-act="mg_go_history">历史与恢复 →</button>
             </div>
           </div>
           <p class="mg-quiet-note" id="wbClientNote" hidden>WorkBuddy 正在运行：完成后需重启客户端或重新打开对话列表才能看到变化。</p>

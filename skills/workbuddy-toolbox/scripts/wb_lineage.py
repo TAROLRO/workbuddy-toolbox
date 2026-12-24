@@ -2067,8 +2067,82 @@ def _space_row_for(con_w, space_id):
     return _row_dict(cur, cur.fetchone())
 
 
-def _find_target_space_by_name(con_w, to_uid, name):
-    if not name or "spaces" not in _tables(con_w):
+def _norm_space_path(p):
+    """规范化 Space 工作区路径用于比对：统一 \\ -> /、去尾部 /、casefold 小写。"""
+    if not p or not isinstance(p, str):
+        return ""
+    s = p.strip().replace("\\", "/")
+    while len(s) > 1 and s.endswith("/"):
+        s = s[:-1]
+    return s.casefold()
+
+
+def _space_id_live_for_user(con_w, space_id, uid):
+    """校验 space_id 在 spaces 表存在、归属 uid 且未删除（防跨账号孤儿 space_id）。"""
+    if not space_id or not uid or "spaces" not in _tables(con_w):
+        return False
+    r = con_w.execute("SELECT user_id, deleted_at FROM spaces WHERE id=?", (space_id,)).fetchone()
+    if not r or r[0] != uid:
+        return False
+    return r[1] in (None, -1, "-1", "")
+
+
+def _find_target_space_by_name(con_w, to_uid, name=None, src_space_row=None, src_paths=None):
+    """查找目标账号下的有效 Space：优先按规范化工作区路径匹配，找不到再回退同名匹配。
+
+    保持原 (con_w, to_uid, name) 位置参数调用兼容。
+    """
+    if not to_uid or "spaces" not in _tables(con_w):
+        return None
+    src_norms = set()
+    raw_paths = []
+    if src_paths:
+        raw_paths.extend([src_paths] if isinstance(src_paths, str) else list(src_paths))
+    if src_space_row:
+        raw_paths.extend([src_space_row.get("primary_folder_path"), src_space_row.get("create_folder_path")])
+        sf_id = src_space_row.get("id")
+        if sf_id and "space_folders" in _tables(con_w):
+            try:
+                raw_paths.extend(
+                    r[0] for r in con_w.execute("SELECT path FROM space_folders WHERE space_id=?", (sf_id,)).fetchall()
+                )
+            except sqlite3.Error:
+                pass
+    for p in raw_paths:
+        np = _norm_space_path(p)
+        if np:
+            src_norms.add(np)
+
+    if src_norms:
+        cur = con_w.execute(
+            "SELECT id, primary_folder_path, create_folder_path FROM spaces WHERE user_id=? AND " + SPACE_LIVE_SQL
+            + " ORDER BY updated_at DESC",
+            (to_uid,),
+        )
+        cand = cur.fetchall()
+        # 第一轮：优先 primary_folder_path 精确规范化相等，其次 create_folder_path。
+        for col_idx in (1, 2):
+            for row in cand:
+                if _norm_space_path(row[col_idx]) in src_norms and _norm_space_path(row[col_idx]):
+                    return row[0]
+        # 第二轮：目标 Space 的 space_folders.path 规范化相等。
+        if cand and "space_folders" in _tables(con_w):
+            cand_ids = [r[0] for r in cand]
+            ph = ",".join("?" * len(cand_ids))
+            folder_hit = set()
+            try:
+                for sid_f, pth in con_w.execute(
+                    "SELECT space_id, path FROM space_folders WHERE space_id IN (%s)" % ph, cand_ids
+                ).fetchall():
+                    if _norm_space_path(pth) in src_norms:
+                        folder_hit.add(sid_f)
+            except sqlite3.Error:
+                folder_hit = set()
+            for row in cand:
+                if row[0] in folder_hit:
+                    return row[0]
+
+    if not name:
         return None
     r = con_w.execute(
         "SELECT id FROM spaces WHERE user_id=? AND name=? AND " + SPACE_LIVE_SQL + " ORDER BY updated_at DESC LIMIT 1",
@@ -2077,15 +2151,31 @@ def _find_target_space_by_name(con_w, to_uid, name):
     return r[0] if r else None
 
 
-def _map_space_id(con_w, to_uid, src_space_id):
+def _map_space_id(con_w, to_uid, src_space_id, src_space_row=None):
     if not src_space_id or "spaces" not in _tables(con_w):
         return None
-    srow = _space_row_for(con_w, src_space_id)
-    if srow and srow.get("user_id") == to_uid and (srow.get("deleted_at") in (None, -1, "-1", "")):
+    srow = src_space_row if src_space_row is not None else _space_row_for(con_w, src_space_id)
+    if _space_id_live_for_user(con_w, src_space_id, to_uid):
         return src_space_id
     name = srow.get("name") if srow else None
-    if name:
-        return _find_target_space_by_name(con_w, to_uid, name)
+    mapped = _find_target_space_by_name(con_w, to_uid, name, src_space_row=srow)
+    if mapped and _space_id_live_for_user(con_w, mapped, to_uid):
+        return mapped
+    return None
+
+
+def _ensure_valid_space_for_target(con_w, to_uid, mapped_sp, src_space_row=None):
+    """写库前兜底：确保 space_id 属于目标 user_id 且有效；否则重映射，仍失败置 NULL。"""
+    if not mapped_sp:
+        return None
+    if _space_id_live_for_user(con_w, mapped_sp, to_uid):
+        return mapped_sp
+    if src_space_row:
+        remapped = _find_target_space_by_name(
+            con_w, to_uid, src_space_row.get("name"), src_space_row=src_space_row
+        )
+        if remapped and _space_id_live_for_user(con_w, remapped, to_uid):
+            return remapped
     return None
 
 
@@ -2110,6 +2200,9 @@ def _create_space_for_copy(con_w, to_uid, src_space_row, now_ms_val):
         vals["updated_at"] = now_ms_val
     if "last_activity_at" in vals:
         vals["last_activity_at"] = now_ms_val
+    if "source_kind" in vals and vals.get("source_kind") in (None, "", "seed"):
+        # seed 或空 source_kind 统一写 'user'：避免客户端 isSeedEmptyShell 规则把新 Space 当空 seed 壳隐藏。
+        vals["source_kind"] = "user"
     con_w.execute(
         "INSERT INTO spaces(%s) VALUES (%s)" % (",".join(cols), ",".join("?" * len(cols))),
         [vals[c] for c in cols],
@@ -2126,6 +2219,16 @@ def _create_space_for_copy(con_w, to_uid, src_space_row, now_ms_val):
                 [fd.get(c) for c in fcols],
             )
             copied_folders += 1
+        # 源 space_folders 为空但主目录/创建目录非空时补写一行关联，防止新 Space 缺少工作目录被判空壳。
+        have_cnt = con_w.execute("SELECT COUNT(*) FROM space_folders WHERE space_id=?", (new_id,)).fetchone()[0]
+        if not have_cnt:
+            folder_p = src_space_row.get("primary_folder_path") or src_space_row.get("create_folder_path")
+            if folder_p:
+                con_w.execute(
+                    "INSERT OR IGNORE INTO space_folders (space_id, path, sort_order, type) VALUES (?, ?, 0, 'local')",
+                    (new_id, folder_p),
+                )
+                copied_folders = 1
     return new_id, {"id": new_id, "space_id": new_id, "name": src_space_row.get("name"),
                     "source_space": src_space_row.get("id"), "folders": copied_folders}
 
@@ -2818,7 +2921,9 @@ def _result_from_manifest(m, mpath, replay=False):
         "summary": summary_data or summary, "items": items_out,
         "warnings": m.get("warnings") or [], "manifest": mpath, "manifest_path": mpath,
         "manifest_data": m, "db_backup": m.get("db_backup"),
-        "from": m.get("from"), "to": m.get("to"), "options": m.get("options") or {},
+        "from": m.get("from"), "to": m.get("to"),         "options": m.get("options") or {},
+        "spaces_changed": bool(m.get("spaces_changed", False)),
+        "client_restart_hint": m.get("client_restart_hint") or "",
     }
     if replay:
         out["idempotent_replay"] = True
@@ -2865,6 +2970,7 @@ def execute_transfer(spec):
                 "ok": True, "result": "TRANSFER_DONE", "op_id": None, "moved": 0, "copied": 0,
                 "skipped": len(skipped_plan_items), "items": [], "warnings": ["没有需要写入的会话（已全部跳过）"],
                 "report": "没有需要写入的新内容，0 写入", "summary": plan.get("summary"),
+                "spaces_changed": False, "client_restart_hint": "",
             }
 
         kind = spec.get("kind") or ("group_follow" if spec.get("group_ids") else "transfer")
@@ -3091,7 +3197,9 @@ def execute_transfer(spec):
                 extras_i = e["extras"] or {}
                 if action == "move":
                     base_sp = e.get("space_after_space_plan", e["pre_row_json"].get("space_id"))
-                    mapped_sp = _map_space_id(con_w, e["to_uid"], base_sp)
+                    src_sp_mv = _space_row_for(con_w, base_sp)
+                    mapped_sp = _map_space_id(con_w, e["to_uid"], base_sp, src_space_row=src_sp_mv)
+                    mapped_sp = _ensure_valid_space_for_target(con_w, e["to_uid"], mapped_sp, src_space_row=src_sp_mv)
                     cur = con_w.execute(
                         "UPDATE sessions SET user_id=?, space_id=?, unread=0, title=?, custom_title=? WHERE id=? AND user_id=?",
                         (e["to_uid"], mapped_sp, e["pre_row_json"].get("title"),
@@ -3117,12 +3225,13 @@ def execute_transfer(spec):
                     e["post_hash"] = _compute_for_sids(e["src_sid"], extra_sids=(e["src_sid"],))[0] or e["pre_hash"]
                 elif action == "copy":
                     src_sp = _space_row_for(con_w, e["pre_row_json"].get("space_id"))
-                    mapped_sp = _map_space_id(con_w, e["to_uid"], e["pre_row_json"].get("space_id"))
+                    mapped_sp = _map_space_id(con_w, e["to_uid"], e["pre_row_json"].get("space_id"), src_space_row=src_sp)
                     copied_sp_rec = None
                     if not mapped_sp and src_sp and extras_i.get("spaces"):
                         new_sp, rec = _create_space_for_copy(con_w, e["to_uid"], src_sp, t_ms)
                         mapped_sp = new_sp
                         copied_sp_rec = rec
+                    mapped_sp = _ensure_valid_space_for_target(con_w, e["to_uid"], mapped_sp, src_space_row=src_sp)
                     e["copied_space_rec"] = copied_sp_rec
 
                     # 检查幂等恢复：同 new_sid 行已存在且存活则不重复 INSERT、不覆盖文件。
@@ -3141,10 +3250,21 @@ def execute_transfer(spec):
                         cur_s = con_w.execute("SELECT * FROM sessions WHERE id=?", (e["src_sid"],))
                         src_dict = _row_dict(cur_s, cur_s.fetchone())
                         new_dict = dict(src_dict)
+                        # 保留源 created_at / last_activity_at，避免批量补齐旧会话在客户端「最近」里刷屏成刚刚。
+                        # updated_at 维持 t_ms：供 lineage instance.updated_at 及外部同步判重使用；用量截断由 JSONL 内
+                        # toolbox-origin 标记位置决定，与 last_activity_at 无关，且副本不写 session_usage。
+                        src_c_at = src_dict.get("created_at")
+                        src_la_at = src_dict.get("last_activity_at")
+                        if src_la_at is None:
+                            src_la_at = src_dict.get("updated_at")
+                        if src_la_at is None:
+                            src_la_at = src_c_at
                         new_dict.update({
-                            "id": e["dst_sid"], "user_id": e["to_uid"], "created_at": t_ms,
-                            "updated_at": t_ms, "last_activity_at": t_ms, "unread": 0,
-                            "space_id": mapped_sp,
+                            "id": e["dst_sid"], "user_id": e["to_uid"],
+                            "created_at": src_c_at if src_c_at is not None else t_ms,
+                            "updated_at": t_ms,
+                            "last_activity_at": src_la_at if src_la_at is not None else t_ms,
+                            "unread": 0, "space_id": mapped_sp,
                         })
                         if src_dict.get("status") in BUSY_STATUSES:
                             new_dict["status"] = "completed"
@@ -3284,6 +3404,18 @@ def execute_transfer(spec):
                     warnings.append("云端映射重置失败（会话归属已提交）：%s" % e)
 
         copied_spaces_all = [e["copied_space_rec"] for e in committed_entries if e.get("copied_space_rec")]
+        spaces_changed = bool(
+            copied_spaces_all or moved_spaces_all or merged_spaces_all
+            or any(
+                ((e.get("post_row_json") or {}).get("space_id") or None)
+                != ((e.get("pre_row_json") or {}).get("space_id") or None)
+                for e in committed_entries
+            )
+        )
+        client_restart_hint = (
+            "分组归属已写入；若客户端正在运行，侧边栏新分组需重启 WorkBuddy 客户端后完整显示"
+            if spaces_changed else ""
+        )
         copied_n = sum(1 for e in committed_entries if e["action"] in ("copy", "overwrite_clone"))
         moved_n = sum(1 for e in committed_entries if e["action"] == "move")
         written_n = copied_n + moved_n
@@ -3326,6 +3458,7 @@ def execute_transfer(spec):
             ],
             "files_created": [p for p in placed_files],
             "db_backup": backup_path, "warnings": warnings, "rolled_back_at": None,
+            "spaces_changed": spaces_changed, "client_restart_hint": client_restart_hint,
             "report": ("复制 %d 个（源保留）、移动 %d 个到「%s」、跳过 %d 个；已备份数据库 %s%s" % (
                 copied_n, moved_n, to_name_final, len(skipped_plan_items), os.path.basename(backup_path),
                 ("；" + "；".join(warnings[:3])) if warnings else ""
@@ -3442,6 +3575,7 @@ def execute_transfer(spec):
             "manifest": mpath, "manifest_path": mpath, "manifest_data": manifest,
             "db_backup": backup_path, "from": manifest["from"], "to": manifest["to"],
             "options": manifest["options"],
+            "spaces_changed": spaces_changed, "client_restart_hint": client_restart_hint,
         }
 
 

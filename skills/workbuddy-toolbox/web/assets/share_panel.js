@@ -331,13 +331,17 @@
   function memberRowHtml(r) {
     var pct = Math.max(0, Math.min(100, num(r.pct, r.target ? Math.round(num(r.have, 0) * 100 / num(r.target, 1)) : 100)));
     var miss = num(r.missing, 0);
+    var tagHtml = r.is_current ? '<span class="sp-tag-cur">当前</span>' : "";
+    var fillInner = miss > 0
+      ? '<button type="button" class="sp-mfill-btn" data-sp-fill-uid="' + esc(r.uid) + '" title="为该账号补齐缺失的 ' + miss + ' 篇对话">补齐 ' + miss + "</button>"
+      : '<span class="sp-mok">已齐</span>';
     return '<div class="sp-mrow">' +
       avatarHtml(memberLabel(r)) +
       '<span class="sp-mname" title="' + esc(memberLabel(r)) + '">' + esc(memberLabel(r)) + "</span>" +
-      (r.is_current ? '<span class="sp-tag-cur">当前</span>' : "") +
+      '<span class="sp-tag-slot">' + tagHtml + "</span>" +
       '<span class="sp-bar"><i style="width:' + pct + '%"></i></span>' +
       '<span class="sp-mnum">' + num(r.have, 0) + "/" + num(r.target, 0) + " 篇</span>" +
-      '<span class="sp-mfill">' + (miss > 0 ? '<button type="button" class="link-btn small" data-sp-fill-uid="' + esc(r.uid) + '">补齐' + (miss > 0 ? " " + miss : "") + "</button>" : "") + "</span>" +
+      '<span class="sp-mfill">' + fillInner + "</span>" +
       "</div>";
   }
 
@@ -414,14 +418,14 @@
             '<span class="sp-scope-line" title="共享范围：' + esc(ss.scope_desc || "") + " · 最近补齐：" + esc(lastTxt) + '">共享范围：' + esc(ss.scope_desc || "全部本地对话") + " · 复制副本 · 最近补齐：" + esc(lastTxt) + "</span>" +
             '<span class="sp-foot-ops">' +
               (mt > 0 ? '<button type="button" class="btn small primary" id="spBtnFillAll" data-sp-act="fill-all">一键补齐差异</button>' : "") +
-              '<button type="button" class="link-btn" data-sp-act="go-groups">规则明细 →</button>' +
+              '<button type="button" class="sp-pill-link" data-sp-act="go-groups">规则明细 →</button>' +
             "</span>" +
           "</div>" +
         "</div>" +
         '<div class="sp-col-r">' +
           '<div class="sp-sec-h"><span>积分接力</span><span class="sp-sec-sub">只读状态</span></div>' +
           relayBriefRows(d, false) +
-          '<div class="sp-r-foot"><button type="button" class="link-btn" data-sp-act="go-relay">去接力设置 →</button></div>' +
+          '<div class="sp-r-foot"><button type="button" class="sp-pill-link" data-sp-act="go-relay">去接力设置 →</button></div>' +
         "</div>" +
       "</div>" +
     "</div>";
@@ -532,15 +536,15 @@
         "</div>";
       });
       html += '<div class="sp-dlink-row">' +
-        '<button type="button" class="link-btn" data-sp-act="open-guide">调整共享范围 →</button>' +
-        '<button type="button" class="link-btn" data-sp-act="go-groups">查看自动生成的规则 →</button>' +
+        '<button type="button" class="sp-pill-link" data-sp-act="open-guide">调整共享范围 →</button>' +
+        '<button type="button" class="sp-pill-link primary" data-sp-act="go-groups">查看自动生成的规则 →</button>' +
       "</div>";
     }
 
     html += '<div class="sp-dcard">' +
       '<div class="sp-dc-h"><h4>积分接力摘要</h4><span class="sp-sec-sub">只读</span></div>' +
       relayBriefRows(d, true) +
-      '<div class="sp-dlink-row"><button type="button" class="link-btn" data-sp-act="go-relay">去接力设置 →</button></div>' +
+      '<div class="sp-dlink-row"><button type="button" class="sp-pill-link" data-sp-act="go-relay">去接力设置 →</button></div>' +
     "</div>";
     return html;
   }
@@ -800,6 +804,8 @@
         return r;
       }
       if (!opts.silentToast) toast(r.report || opts.okText || "已完成", "ok");
+      var crHint = r.client_restart_hint || (r.setup && r.setup.fill && r.setup.fill.client_restart_hint) || "";
+      if (crHint) setTimeout(function () { toast(crHint, "warn"); }, 450);
       return loadAndRefresh().then(function () { return r; });
     }).catch(function (e) {
       toast((e && e.message) ? e.message : "操作请求失败，请重试", "error");

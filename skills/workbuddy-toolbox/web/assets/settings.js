@@ -1,11 +1,11 @@
-/* WorkBuddy 工具箱 v1.6.0 设置面板与新手引导 */
+/* WorkBuddy 工具箱 v1.6.1 设置面板与新手引导 */
 (function () {
   "use strict";
 
   var GUIDE_VERSION = "1.6.0";
   var TABS = [
-    { key: "general", label: "通用", sub: "界面主题外观与版本更新检查" },
-    { key: "overview", label: "总览", sub: "自动签到、派猫猫等后台任务的开关与时间" },
+    { key: "general", label: "通用", sub: "界面主题、开机自启、默认统计时间与版本更新" },
+    { key: "overview", label: "签到与派猫", sub: "自动签到、派猫猫旅行开关与默认派出时间" },
     { key: "accounts", label: "账号与接力", sub: "账号绑定、切换与积分接力入口" },
     { key: "insights", label: "上下文洞察", sub: "全文搜索、工作区统计与用量入口" },
     { key: "migration", label: "对话迁移", sub: "默认搬运方式、默认带过去的数据与界面显示偏好" }
@@ -24,7 +24,8 @@
     mg_show_tech: false,
     ui_hide_client_card: false,
     share_new_account_policy: "ask",
-    lane_protect_minutes: 30
+    lane_protect_minutes: 30,
+    default_stats_days: 30
   };
   var EXTRAS_META = [
     { key: "spaces", title: "所在空间", desc: "目标没有同名空间时自动新建" },
@@ -47,7 +48,13 @@
   var autoCheckStarted = false;
   var guideClosedLocally = false;
   var themeSubscribed = false;
-  var updateState = { loading: false, result: null, error: "" };
+  var updateState = {
+    loading: false, result: null, error: "",
+    applying: false, phase: "", progressText: "", applyError: "",
+    confirmOpen: false, targetVersion: ""
+  };
+  var updatePollTimer = null;
+  var autostartState = { data: null, seq: 0, busy: false };
 
   /* 引导会话缓存（仅本次打开期间有效，避免重复勾选反复拉接口） */
   var sessionCache = {};
@@ -77,6 +84,11 @@
     return (isFinite(n) && n >= 5 && n <= 240) ? Math.round(n) : 30;
   }
 
+  function validDays(v) {
+    var n = Number(v);
+    return (n === 7 || n === 14 || n === 30) ? n : 30;
+  }
+
   function normalizeCfg(raw) {
     var src = raw || {};
     var out = clone(DEFAULTS);
@@ -97,6 +109,7 @@
     });
     out.share_new_account_policy = validPolicy(src.share_new_account_policy);
     out.lane_protect_minutes = validLaneMin(src.lane_protect_minutes);
+    out.default_stats_days = validDays(src.default_stats_days);
     return out;
   }
 
@@ -119,6 +132,7 @@
     if (out.travel_time !== undefined) out.travel_time = validTime(out.travel_time);
     if (out.share_new_account_policy !== undefined) out.share_new_account_policy = validPolicy(out.share_new_account_policy);
     if (out.lane_protect_minutes !== undefined) out.lane_protect_minutes = validLaneMin(out.lane_protect_minutes);
+    if (out.default_stats_days !== undefined) out.default_stats_days = validDays(out.default_stats_days);
     return out;
   }
 
@@ -292,9 +306,91 @@
   function currentVerText() {
     var st = null, b = bridge();
     try { if (b && typeof b.getState === "function") st = b.getState(); } catch (e) {}
-    var v = (st && st.version) || (st && st.data && st.data.version) || "1.6.0";
+    var v = (st && st.version) || (st && st.data && st.data.version) || "1.6.1";
     v = String(v);
     return v.charAt(0) === "v" ? v : ("v" + v);
+  }
+
+  /* 左下角版本号徽标：有新版本时变色 + 更新图标，点击直达「通用 → 检查更新」 */
+  var manualUpdateResult = null;
+  var badgeTimerStarted = false;
+
+  function effectiveUpdateInfo() {
+    if (manualUpdateResult && manualUpdateResult.ok) return manualUpdateResult;
+    var ub = null;
+    try { ub = (getData() || {}).update_badge || null; } catch (e) {}
+    if (ub && typeof ub === "object") return ub;
+    return {};
+  }
+
+  function renderVerBadge() {
+    var el = document.getElementById("verLbl");
+    if (!el) return;
+    var info = effectiveUpdateInfo() || {};
+    var curRaw = info.current_version || currentVerText().replace(/^v/, "");
+    var cur = String(curRaw).charAt(0) === "v" ? String(curRaw) : ("v" + curRaw);
+    var hasUp = !!info.update_available && !!info.latest_version;
+    el.classList.toggle("has-update", hasUp);
+    if (hasUp) el.setAttribute("data-update-available", "1");
+    else el.removeAttribute("data-update-available");
+    var iconSvg = '<svg class="ver-up-ic" viewBox="0 0 24 24" width="12" height="12" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M12 4v11"/><path d="M7.5 10.5L12 15l4.5-4.5"/><path d="M5 19h14"/></svg>';
+    if (hasUp) {
+      var lv = String(info.latest_version);
+      el.innerHTML = iconSvg + '<span class="ver-num">' + esc(cur) + '</span><span class="ver-up-tag">更新</span>';
+      el.title = "发现新版本 v" + lv + "（当前 " + cur + "），点击查看更新";
+      el.setAttribute("aria-label", "发现新版本 v" + lv + "，点击查看更新");
+    } else {
+      el.innerHTML = '<span class="ver-num">' + esc(cur) + "</span>";
+      el.title = "当前版本 " + cur + "（点击查看检查更新）";
+      el.setAttribute("aria-label", "当前版本 " + cur + "，点击查看检查更新");
+    }
+  }
+
+  function jumpToUpdateSettings() {
+    openSettings("general");
+    setTimeout(function () {
+      var card = document.querySelector("#stMask .st-update-card");
+      var btn = document.getElementById("stCheckUpdateBtn");
+      var target = card || btn;
+      if (target) {
+        try { target.scrollIntoView({ behavior: "smooth", block: "center" }); } catch (e) { try { target.scrollIntoView(); } catch (e2) {} }
+      }
+      if (card) {
+        card.classList.add("st-update-flash");
+        setTimeout(function () { if (document.contains(card)) card.classList.remove("st-update-flash"); }, 2000);
+      }
+      if (!updateState.loading && !updateState.applying) runCheckUpdate();
+    }, 120);
+  }
+
+  function bindVerBadgeEntry() {
+    renderVerBadge();
+    var el = document.getElementById("verLbl");
+    if (el && !el.__verBound) {
+      el.__verBound = true;
+      el.setAttribute("role", "button");
+      el.setAttribute("tabindex", "0");
+      el.addEventListener("click", function () { jumpToUpdateSettings(); });
+      el.addEventListener("keydown", function (ev) {
+        if (ev && (ev.key === "Enter" || ev.key === " " || ev.keyCode === 13 || ev.keyCode === 32)) {
+          if (ev.preventDefault) ev.preventDefault();
+          jumpToUpdateSettings();
+        }
+      });
+    }
+    if (!badgeTimerStarted) {
+      badgeTimerStarted = true;
+      setInterval(function () { renderVerBadge(); }, 5000);
+      // 后台首次检查约在启动后 2.5 秒完成；页面加载 4.5 秒后补拉一次状态让徽标 ~5 秒内亮起，无需等满 30 秒轮询
+      setTimeout(function () {
+        try {
+          var b = bridge();
+          if (b && typeof b.loadState === "function" && (!document || document.visibilityState !== "hidden")) {
+            Promise.resolve(b.loadState({ force: true })).then(function () { renderVerBadge(); }, function () {});
+          }
+        } catch (e) {}
+      }, 4500);
+    }
   }
 
   function fmtCheckTime(iso) {
@@ -308,8 +404,21 @@
     if (updateState.loading) {
       return '<div class="st-update-box st-update-loading"><span class="st-spin" aria-hidden="true"></span><span>正在连接 GitHub 检查最新版本，请稍候…</span></div>';
     }
+    var applyBannerHtml = "";
+    if (updateState.applying) {
+      var timeoutBtn = updateState.phase === "timeout"
+        ? '<div class="st-update-reload-row"><span id="stReloadAfterUpdate"><button type="button" class="btn small primary" id="stReloadNowBtn" data-stact="reload-now">立即刷新页面</button></span></div>'
+        : "";
+      applyBannerHtml = '<div class="st-update-box st-update-new st-update-applying" id="stUpdateProgressBox" data-state="' + esc(updateState.phase || "applying") + '" style="margin-bottom:10px">' +
+        '<div class="st-update-loading-txt"><span class="st-spin" aria-hidden="true"></span><span>' + esc(updateState.progressText || "正在更新…") + "</span></div>" +
+        timeoutBtn +
+      "</div>";
+    }
+    var applyErrHtml = updateState.applyError
+      ? '<div class="st-update-box st-update-err st-apply-err" id="stUpdateApplyError"><b>一键更新未完成</b><p>' + esc(updateState.applyError) + "</p></div>"
+      : "";
     if (updateState.error) {
-      return '<div class="st-update-box st-update-err"><b>本次检查没有完成</b><p>' + esc(updateState.error) + "</p></div>";
+      return '<div class="st-update-box st-update-err"><b>本次检查没有完成</b><p>' + esc(updateState.error) + "</p></div>" + applyErrHtml;
     }
     var r = updateState.result;
     if (!r) {
@@ -321,17 +430,37 @@
       commitLine = '<div class="st-update-meta">最新提交：' + (r.commit_sha ? "<span class=\"st-mono\">" + esc(r.commit_sha) + "</span>" : "") +
         (r.commit_message ? (r.commit_sha ? " · " : "") + esc(r.commit_message) : "") + "</div>";
     }
-    if (r.update_available) {
-      return '<div class="st-update-box st-update-new" id="stUpdateResultBox" data-state="update">' +
+    if (r.update_available && r.latest_version) {
+      var canAuto = r.can_auto_update !== false;
+      var noAutoReason = r.auto_update_reason || r.update_reason ||
+        "未检测到本机 gh 登录工具，无法直接拉取私有仓库；可点下方「复制给 AI 帮我更新」。";
+      var confirmHtml = (updateState.confirmOpen && canAuto && !updateState.applying)
+        ? '<div class="st-update-confirm" id="stUpdateConfirmBar">' +
+            '<p class="st-update-confirm-txt">将从你的 GitHub 私有仓库下载新版本并先备份现有文件；更新完成后只重启本地工具箱服务，不会关闭或重启你的 WorkBuddy 客户端。</p>' +
+            '<div class="st-update-confirm-ops">' +
+              '<button type="button" class="btn primary small" id="stDoUpdateConfirm" data-stact="do-update-confirm">确认更新</button>' +
+              '<button type="button" class="btn small" id="stDoUpdateCancel" data-stact="do-update-cancel">取消</button>' +
+            "</div>" +
+          "</div>"
+        : "";
+      var reasonHtml = !canAuto
+        ? '<div class="st-update-noauto" id="stAutoUpdateReason">' + esc(noAutoReason) + "</div>"
+        : "";
+      return applyBannerHtml + '<div class="st-update-box st-update-new" id="stUpdateResultBox" data-state="update">' +
         '<div class="st-update-title">发现新版本 <span class="st-ver-pill">v' + esc(r.latest_version) + '</span><span class="st-ver-old">当前 v' + esc(r.current_version || r.latest_version) + "</span></div>" +
         commitLine +
-        '<div class="st-update-ops">' +
-          '<button type="button" class="btn small primary" id="stCopyUpdBtn" data-stact="copy-update-prompt">复制给 AI 帮我更新</button>' +
+        '<div class="st-update-ops st-update-primary-ops">' +
+          '<button type="button" class="btn primary" id="stDoUpdateBtn" data-stact="do-update"' + ((canAuto && !updateState.applying) ? "" : " disabled") + '>立即更新到 v' + esc(r.latest_version) + "</button>" +
+        "</div>" +
+        reasonHtml +
+        confirmHtml +
+        '<div class="st-update-ops st-update-secondary-ops">' +
+          '<button type="button" class="btn small" id="stCopyUpdBtn" data-stact="copy-update-prompt"' + (updateState.applying ? " disabled" : "") + '>复制给 AI 帮我更新</button>' +
           '<a class="link-btn" href="' + esc(r.repo_url || "https://github.com/TAROLRO/workbuddy-toolbox") + '" target="_blank" rel="noopener noreferrer">去 GitHub 看看 →</a>' +
         "</div>" +
-        '<div class="st-update-tip">点左边按钮复制一段更新说明，粘贴到 WorkBuddy 对话里发送，AI 会帮你下载并装好（不会动你的账号与配置）。</div>' +
+        '<div class="st-update-tip">一键更新会自动备份并只重启本地工具箱服务；也可以复制更新说明发给 AI 帮你更新（不会动你的账号与配置）。</div>' +
       "</div>" +
-      '<div class="st-update-time">' + esc(checkedLbl) + "</div>";
+      '<div class="st-update-time">' + esc(checkedLbl) + "</div>" + applyErrHtml;
     }
     var okTitle = r.local_ahead
       ? ("本机已是最新（当前 v" + esc(r.current_version) + "，比 GitHub 上的 v" + esc(r.latest_version) + " 更新）")
@@ -340,7 +469,7 @@
       '<div class="st-update-title">' + okTitle + "</div>" +
       commitLine +
     "</div>" +
-    '<div class="st-update-time">' + esc(checkedLbl) + "</div>";
+    '<div class="st-update-time">' + esc(checkedLbl) + "</div>" + applyErrHtml;
   }
 
   function refreshUpdateBoxOnly() {
@@ -348,15 +477,15 @@
     if (box) box.innerHTML = renderUpdateResultHtml();
     var btn = document.getElementById("stCheckUpdateBtn");
     if (btn) {
-      btn.disabled = !!updateState.loading;
-      btn.textContent = updateState.loading ? "正在检查…" : (updateState.result || updateState.error ? "重新检查" : "检查更新");
+      btn.disabled = !!(updateState.loading || updateState.applying);
+      btn.textContent = updateState.loading ? "正在检查…" : (updateState.applying ? "更新中…" : (updateState.result || updateState.error ? "重新检查" : "检查更新"));
     }
     var cv = document.getElementById("stCurVer");
     if (cv && updateState.result && updateState.result.current_version) cv.textContent = "v" + updateState.result.current_version;
   }
 
   function runCheckUpdate() {
-    if (updateState.loading) return;
+    if (updateState.loading || updateState.applying) return;
     var b = bridge();
     if (!b || typeof b.postAction !== "function") {
       toast("本地服务连接未就绪，请稍后重试", "err");
@@ -364,11 +493,14 @@
     }
     updateState.loading = true;
     updateState.error = "";
+    updateState.applyError = "";
+    updateState.confirmOpen = false;
     refreshUpdateBoxOnly();
     Promise.resolve(b.postAction({ action: "settings_check_update" })).then(function (d) {
       updateState.loading = false;
       if (d && d.ok) {
         updateState.result = d;
+        manualUpdateResult = d;
         updateState.error = "";
         toast(d.report || "更新检查完成", d.update_available ? "warn" : "ok");
       } else {
@@ -377,12 +509,213 @@
         toast(updateState.error, "err");
       }
       refreshUpdateBoxOnly();
+      renderVerBadge();
     }, function (err) {
       updateState.loading = false;
       updateState.result = null;
       updateState.error = "连接本地服务失败：" + String(err && err.message || err || "");
       toast(updateState.error, "err");
       refreshUpdateBoxOnly();
+    });
+  }
+
+  function clearUpdatePollTimer() {
+    if (updatePollTimer) {
+      clearInterval(updatePollTimer);
+      clearTimeout(updatePollTimer);
+      updatePollTimer = null;
+    }
+  }
+
+  function startHealthPoll(targetVer) {
+    clearUpdatePollTimer();
+    var startedAt = Date.now();
+    var polling = false;
+    function tick() {
+      if (!updateState.applying || updateState.phase !== "restarting") { clearUpdatePollTimer(); return; }
+      if (polling) return;
+      polling = true;
+      fetch("/api/health", { cache: "no-store" }).then(function (resp) {
+        if (!resp || (typeof resp.ok === "boolean" && !resp.ok)) return null;
+        return resp.json().catch(function () { return null; });
+      }).then(function (j) {
+        polling = false;
+        if (!updateState.applying || updateState.phase !== "restarting") return;
+        if (j && j.ok && String(j.version) === String(targetVer)) {
+          clearUpdatePollTimer();
+          updateState.phase = "done";
+          updateState.progressText = "更新完成，正在刷新页面…";
+          refreshUpdateBoxOnly();
+          setTimeout(function () { window.location.reload(); }, 500);
+          return;
+        }
+        if (Date.now() - startedAt >= 45000) onUpdatePollTimeout();
+      }, function () {
+        polling = false;
+        if (Date.now() - startedAt >= 45000) onUpdatePollTimeout();
+      });
+    }
+    tick();
+    updatePollTimer = setInterval(tick, 1000);
+  }
+
+  function onUpdatePollTimeout() {
+    clearUpdatePollTimer();
+    if (updateState.phase !== "restarting") return;
+    updateState.phase = "timeout";
+    updateState.progressText = "服务还在重启中，若已完成更新可直接刷新页面";
+    refreshUpdateBoxOnly();
+  }
+
+  function startAppUpdate() {
+    if (updateState.applying) return;
+    var r0 = updateState.result || {};
+    var targetVer = updateState.targetVersion || r0.latest_version || "";
+    if (!targetVer) {
+      updateState.applyError = "缺少目标版本号，请重新检查更新后再试";
+      refreshUpdateBoxOnly();
+      return;
+    }
+    var b = bridge();
+    if (!b || typeof b.postAction !== "function") {
+      updateState.applying = false;
+      updateState.applyError = "本地服务连接未就绪，请稍后重试";
+      refreshUpdateBoxOnly();
+      toast(updateState.applyError, "err");
+      return;
+    }
+    updateState.applying = true;
+    updateState.confirmOpen = false;
+    updateState.applyError = "";
+    updateState.phase = "downloading";
+    updateState.progressText = "正在从 GitHub 下载并校验更新包…";
+    updateState.targetVersion = targetVer;
+    refreshUpdateBoxOnly();
+    Promise.resolve(b.postAction({ action: "app_update_now", target_version: targetVer })).then(function (r) {
+      if (r && r.ok && r.restarting) {
+        updateState.applying = true;
+        updateState.phase = "restarting";
+        updateState.progressText = "已更新到 v" + targetVer + "，正在重启本地服务（页面将自动刷新）…";
+        refreshUpdateBoxOnly();
+        startHealthPoll(targetVer);
+        return;
+      }
+      updateState.applying = false;
+      updateState.phase = "";
+      updateState.progressText = "";
+      updateState.confirmOpen = false;
+      updateState.applyError = (r && r.error && r.error.message) || "更新失败，请稍后重试";
+      refreshUpdateBoxOnly();
+      toast(updateState.applyError, "err");
+    }, function (err) {
+      updateState.applying = false;
+      updateState.phase = "";
+      updateState.progressText = "";
+      updateState.confirmOpen = false;
+      updateState.applyError = "更新请求失败：" + String(err && err.message || err || "网络异常");
+      refreshUpdateBoxOnly();
+      toast(updateState.applyError, "err");
+    });
+  }
+
+  /* ---------------- 通用页：开机自启 ---------------- */
+
+  function applyAutostartToDom(a) {
+    if (!a) return;
+    var cb = document.getElementById("stAutostartToggle");
+    var desc = document.getElementById("stAutostartDesc");
+    if (!cb || !document.contains(cb) || currentTab !== "general") return;
+    cb.checked = !!a.enabled;
+    cb.disabled = autostartState.busy || a.available === false;
+    if (desc) desc.textContent = a.summary || (a.enabled ? "已开启：登录 Windows 后自动启动工具箱" : "已关闭：下次开机不会自动启动");
+  }
+
+  function autostartInitHtml() {
+    var a = autostartState.data;
+    if (!a) {
+      var d = getData();
+      if (d && d.autostart && typeof d.autostart === "object") a = d.autostart;
+    }
+    return a
+      ? { checked: !!a.enabled, disabled: a.available === false, text: a.summary || "" }
+      : { checked: false, disabled: false, text: "正在读取开机自启状态…" };
+  }
+
+  function syncAutostartCard() {
+    var b = bridge();
+    var localA = getData().autostart;
+    if (!autostartState.data && localA && typeof localA === "object") {
+      autostartState.data = localA;
+      applyAutostartToDom(localA);
+    }
+    if (!b || typeof b.postAction !== "function") {
+      var d0 = document.getElementById("stAutostartDesc");
+      if (d0 && !autostartState.data) d0.textContent = "暂时读取不到开机自启状态，可稍后重试";
+      return;
+    }
+    var reqId = ++autostartState.seq;
+    Promise.resolve(b.postAction({ action: "autostart_status" })).then(function (r) {
+      if (r && r.ok && r.autostart) {
+        autostartState.data = r.autostart;
+        if (!autostartState.busy && reqId === autostartState.seq && isSettingsOpen()) applyAutostartToDom(r.autostart);
+      } else if (!autostartState.busy && reqId === autostartState.seq) {
+        var d1 = document.getElementById("stAutostartDesc");
+        if (d1 && !autostartState.data && isSettingsOpen()) d1.textContent = "暂时读取不到开机自启状态，可稍后重试";
+      }
+    }, function () {
+      if (!autostartState.busy && reqId === autostartState.seq && !autostartState.data) {
+        var d2 = document.getElementById("stAutostartDesc");
+        if (d2 && isSettingsOpen()) d2.textContent = "暂时读取不到开机自启状态，可稍后重试";
+      }
+    });
+  }
+
+  function restoreAutostartUi() {
+    var cb = document.getElementById("stAutostartToggle");
+    var desc = document.getElementById("stAutostartDesc");
+    var a = autostartState.data;
+    if (cb) {
+      if (a) cb.checked = !!a.enabled;
+      cb.disabled = !!(a && a.available === false);
+    }
+    if (desc && a) desc.textContent = a.summary || (a.enabled ? "已开启" : "已关闭");
+  }
+
+  function handleAutostartToggle(cb) {
+    if (!cb) return;
+    if (autostartState.busy) { cb.checked = autostartState.data ? !!autostartState.data.enabled : !cb.checked; return; }
+    var want = !!cb.checked;
+    var b = bridge();
+    if (!b || typeof b.postAction !== "function") {
+      cb.checked = autostartState.data ? !!autostartState.data.enabled : !want;
+      toast("本地服务连接未就绪，请稍后重试", "err");
+      return;
+    }
+    autostartState.busy = true;
+    cb.disabled = true;
+    var desc = document.getElementById("stAutostartDesc");
+    if (desc) desc.textContent = "正在保存开机自启设置…";
+    Promise.resolve(b.postAction({ action: "autostart_set", enable: want })).then(function (r) {
+      autostartState.busy = false;
+      if (r && r.ok) {
+        var a = r.autostart || { enabled: want, available: true, summary: want ? "已开启开机自启" : "已关闭开机自启" };
+        autostartState.data = a;
+        var curCb = document.getElementById("stAutostartToggle");
+        if (curCb && document.contains(curCb)) {
+          curCb.checked = a.enabled !== undefined ? !!a.enabled : want;
+          curCb.disabled = a.available === false;
+        }
+        var curDesc = document.getElementById("stAutostartDesc");
+        if (curDesc && document.contains(curDesc)) curDesc.textContent = a.summary || (want ? "已开启开机自启" : "已关闭开机自启");
+        toast(r.report || "开机自启设置已保存", "ok");
+      } else {
+        restoreAutostartUi();
+        toast((r && r.error && r.error.message) || "设置失败", "err");
+      }
+    }, function (err) {
+      autostartState.busy = false;
+      restoreAutostartUi();
+      toast("设置失败：" + String(err && err.message || err || "网络异常"), "err");
     });
   }
 
@@ -469,7 +802,6 @@
           "</div>" +
           '<div class="st-content" id="stContent"></div>' +
           '<div class="st-foot">' +
-            '<button type="button" class="link-btn st-guide-link" id="stReGuideBtn">重新打开新手引导</button>' +
             '<button type="button" class="btn st-close-bottom" id="stDoneBtn">关闭</button>' +
           "</div>" +
         "</div>" +
@@ -479,10 +811,6 @@
     mask.addEventListener("click", function (e) { if (e.target === mask) closeSettings(); });
     document.getElementById("stCloseX").addEventListener("click", closeSettings);
     document.getElementById("stDoneBtn").addEventListener("click", closeSettings);
-    document.getElementById("stReGuideBtn").addEventListener("click", function () {
-      closeSettings();
-      openGuide(true);
-    });
     mask.querySelector(".st-tabs").addEventListener("click", function (e) {
       var btn = e.target.closest ? e.target.closest("[data-sttab]") : null;
       if (btn) switchTab(btn.getAttribute("data-sttab"));
@@ -515,7 +843,28 @@
       var act = actBtn.getAttribute("data-stact");
       if (act === "save") handleSave(actBtn);
       else if (act === "check-update") runCheckUpdate();
+      else if (act === "pick-dsd") {
+        if (!draft) draft = clone(getConfig());
+        readDomIntoDraft(draft, document.getElementById("stContent"));
+        draft.default_stats_days = validDays(actBtn.getAttribute("data-dsd"));
+        renderTabContent();
+        saveSettings({ default_stats_days: draft.default_stats_days });
+      }
       else if (act === "copy-update-prompt") copyUpdatePrompt(actBtn);
+      else if (act === "do-update") {
+        if (updateState.applying) return;
+        updateState.targetVersion = (updateState.result && updateState.result.latest_version) || "";
+        updateState.applyError = "";
+        updateState.confirmOpen = true;
+        refreshUpdateBoxOnly();
+      }
+      else if (act === "do-update-confirm") startAppUpdate();
+      else if (act === "do-update-cancel") {
+        if (updateState.applying) return;
+        updateState.confirmOpen = false;
+        refreshUpdateBoxOnly();
+      }
+      else if (act === "reload-now") window.location.reload();
       else if (act === "open-overview") { closeSettings(); goView("overview"); }
       else if (act === "open-accounts") { closeSettings(); goView("accounts"); }
       else if (act === "open-insights") { closeSettings(); goView("insights"); }
@@ -531,6 +880,14 @@
         renderTabContent();
         var hint = document.getElementById("stResetHint");
         if (hint) hint.textContent = "已填入默认值，点「保存设置」生效";
+      }
+    });
+
+    document.getElementById("stContent").addEventListener("change", function (e) {
+      var t = e.target;
+      if (t && t.id === "stAutostartToggle") {
+        handleAutostartToggle(t);
+        return;
       }
     });
   }
@@ -555,10 +912,9 @@
     if (ss && ss.enabled) {
       var name = ss.circle_name ? "「" + ss.circle_name + "」" : "";
       var rows = Array.isArray(ss.rows) ? ss.rows.length : 0;
-      var pool = Number(ss.pool_total) || 0;
-      return "已开启共享圈" + name + "：覆盖 " + rows + " 个账号，共享范围内约 " + pool + " 篇对话。";
+      return "已开启共享圈" + name + " · " + rows + " 个账号";
     }
-    return "当前还没开启自动共享。点「重新按意图配置共享」，选好范围后系统自动配规则并补齐。";
+    return "未开启自动共享";
   }
 
   function renderTabContent() {
@@ -577,19 +933,41 @@
     var box = document.getElementById("stContent");
     var html = "";
     if (currentTab === "general") {
+      var asInit = autostartInitHtml();
       html =
         '<div class="st-sec"><h4 class="st-sec-title">主题</h4>' +
           '<p class="st-sec-desc">选一下马上换肤，并自动记在这台电脑上。选「跟随系统」时，电脑切换深浅色后这里也会自动跟着变。</p>' +
           themeGroupHtml() +
           '<div class="st-theme-hint" id="stThemeHint">' + esc(themeHintText()) + "</div></div>" +
+        '<div class="st-sec"><h4 class="st-sec-title">启动与登录</h4>' +
+          '<div class="st-card st-autostart-card">' +
+            '<div class="st-row">' +
+              '<div class="st-row-txt"><div class="st-row-title">开机自启（登录 Windows 后自动运行工具箱）</div>' +
+                '<div class="st-row-desc" id="stAutostartDesc">' + esc(asInit.text) + "</div></div>" +
+              '<label class="switch st-switch"><input type="checkbox" id="stAutostartToggle"' +
+                (asInit.checked ? " checked" : "") + (asInit.disabled ? " disabled" : "") +
+                ' aria-label="开机自启（登录 Windows 后自动运行工具箱）"><span></span></label>' +
+            "</div>" +
+          "</div></div>" +
+        '<div class="st-sec"><h4 class="st-sec-title">默认统计时间</h4>' +
+          '<div class="st-card st-dsd-card"><div class="st-row">' +
+            '<div class="st-row-txt"><div class="st-row-title">总览「统计范围」默认天数</div>' +
+              '<div class="st-row-desc">点选后立即保存并生效；总览顶部 7 / 14 / 30 天按钮仍可随时临时切换</div></div>' +
+            '<div class="seg st-dsd-seg" id="stDefaultDaysSeg" role="group" aria-label="默认统计时间">' +
+              [7, 14, 30].map(function (n) {
+                var on = validDays(draft && draft.default_stats_days) === n;
+                return '<button type="button" class="seg-btn' + (on ? " active" : "") + '" data-stact="pick-dsd" data-dsd="' + n + '" aria-pressed="' + (on ? "true" : "false") + '">' + n + " 天</button>";
+              }).join("") +
+            "</div>" +
+          "</div></div></div>" +
         '<div class="st-sec"><h4 class="st-sec-title">检查更新</h4>' +
           '<div class="st-card st-update-card">' +
             '<div class="st-update-head">' +
               '<div class="st-update-ver">当前版本 <b id="stCurVer">' + esc(updateState.result && updateState.result.current_version ? ("v" + updateState.result.current_version) : currentVerText()) + '</b></div>' +
               '<div class="st-update-actions">' +
                 '<a class="link-btn" href="https://github.com/TAROLRO/workbuddy-toolbox" target="_blank" rel="noopener noreferrer">GitHub 仓库 →</a>' +
-                '<button type="button" class="btn primary" id="stCheckUpdateBtn" data-stact="check-update"' + (updateState.loading ? " disabled" : "") + '>' +
-                  (updateState.loading ? "正在检查…" : (updateState.result || updateState.error ? "重新检查" : "检查更新")) + "</button>" +
+                '<button type="button" class="btn primary" id="stCheckUpdateBtn" data-stact="check-update"' + ((updateState.loading || updateState.applying) ? " disabled" : "") + '>' +
+                  (updateState.loading ? "正在检查…" : (updateState.applying ? "更新中…" : (updateState.result || updateState.error ? "重新检查" : "检查更新"))) + "</button>" +
               "</div>" +
             "</div>" +
             '<div id="stUpdateResult" class="st-update-wrap">' + renderUpdateResultHtml() + "</div>" +
@@ -626,22 +1004,21 @@
       html =
         '<div class="st-sec">' +
           '<div class="st-card st-share-card">' +
-            '<div class="st-share-head"><h4 class="st-sec-title">共享圈与临时切换</h4>' +
-              '<button type="button" class="btn small primary" data-stact="share-wizard" id="stBtnShareWizard">重新按意图配置共享</button></div>' +
+            '<div class="st-share-head"><h4 class="st-sec-title">会话共享与临时保护</h4>' +
+              '<button type="button" class="btn small primary" data-stact="share-wizard" id="stBtnShareWizard">配置共享方案</button></div>' +
             '<p class="st-share-status">' + esc(shareCircleStatusLine()) + "</p>" +
             '<div class="st-share-grid">' +
-              '<div class="st-field"><label class="st-field-label" for="stShareNewAcctPolicy">之后新绑定的账号怎么处理</label>' +
+              '<div class="st-field"><label class="st-field-label" for="stShareNewAcctPolicy" title="之后新绑定账号的默认共享方式">新绑定账号</label>' +
                 '<div class="st-sel-wrap"><select class="select" data-st="share_new_account_policy" data-stkey="share_new_account_policy" id="stShareNewAcctPolicy">' +
-                  '<option value="ask"' + (policyVal === "ask" ? " selected" : "") + '>每次提醒我，一键同步策略（推荐）</option>' +
-                  '<option value="auto"' + (policyVal === "auto" ? " selected" : "") + '>新号自动加入共享圈并补齐</option>' +
-                  '<option value="none"' + (policyVal === "none" ? " selected" : "") + '>新号保持独立</option>' +
+                  '<option value="ask"' + (policyVal === "ask" ? " selected" : "") + '>每次提醒我（推荐）</option>' +
+                  '<option value="auto"' + (policyVal === "auto" ? " selected" : "") + '>自动加入共享圈</option>' +
+                  '<option value="none"' + (policyVal === "none" ? " selected" : "") + '>保持独立</option>' +
                 "</select></div></div>" +
-              '<div class="st-field"><label class="st-field-label" for="stLaneProtectMin">手动切到非默认号时的保护时长</label>' +
-                '<div class="st-sel-wrap"><select class="select" data-st="lane_protect_minutes" data-stkey="lane_protect_minutes" id="stLaneProtectMin">' +
+              '<div class="st-field"><label class="st-field-label" for="stLaneProtectMin" title="保护期内自动值守只提醒不切号、积分接力优先顺延">临时切号保护</label>' +
+                '<div class="st-sel-wrap" title="保护期内自动值守只提醒不切号、积分接力优先顺延"><select class="select" data-st="lane_protect_minutes" data-stkey="lane_protect_minutes" id="stLaneProtectMin">' +
                   laneHtml +
                 "</select></div></div>" +
             "</div>" +
-            '<p class="st-field-note">保护期内自动值守只提醒不切号、积分接力优先顺延到别的号，可随时在同步面板一键回到全局顺位。</p>' +
           "</div>" +
         "</div>" +
         '<div class="st-sec"><h4 class="st-sec-title">默认怎么搬</h4>' +
@@ -670,6 +1047,7 @@
     box.innerHTML = html;
     box.scrollTop = 0;
     enhanceSelectsIn(box);
+    if (currentTab === "general") syncAutostartCard();
   }
 
   function setPath(obj, key, val) {
@@ -739,6 +1117,7 @@
         if (d.config && typeof b.applyMigrationPrefs === "function") {
           try { b.applyMigrationPrefs(d.config, true); } catch (e) {}
         }
+        try { window.dispatchEvent(new CustomEvent("wbt-settings-saved", { detail: { config: d.config || {} } })); } catch (e0) {}
         var p = (typeof b.loadState === "function") ? b.loadState({ force: true }) : Promise.resolve();
         return Promise.resolve(p).catch(function () {}).then(function () {
           toast("设置已保存", "ok");
@@ -1719,6 +2098,7 @@
       btn.__stBound = true;
       btn.addEventListener("click", function () { openSettings(); });
     }
+    bindVerBadgeEntry();
   }
 
   window.WBTSettings = {
@@ -1726,7 +2106,9 @@
     closeSettings: closeSettings,
     openGuide: openGuide,
     isGuideOpen: isGuideOpen,
-    isSettingsOpen: isSettingsOpen
+    isSettingsOpen: isSettingsOpen,
+    renderVerBadge: renderVerBadge,
+    jumpToUpdate: jumpToUpdateSettings
   };
 
   bindEntry();

@@ -54,8 +54,8 @@ python "<本技能目录的绝对路径>/scripts/wb_toolbox.py" <子命令> [参
     * **分组跟随**（`groups`）：勾选会话 + 空间/关键词条件（手动排除优先），「手动切号时带上」与「积分接力时带上」独立开关；冲突策略（`pause` / `skip` / `keep_both` / `overwrite_clone`）与每组一起带过去的数据；支持圈内目标白名单 `allowed_target_uids`（非空时切到白名单外目标整组跳过、0 项、不触发暂停冲突，便于「部分账号圈」严格隔离；编辑器里显示「圈内隔离」提示并可点「解除圈内限制」立即保存清空）；右侧「看看会带哪些」0 写入预览，并可「现在就同步过去（不切账号）」。
     * **历史与恢复**（`history`）：列出全部 v3 批次与历史 v2 清单（含已撤销记录），支持指定任意批次先 `dry_run` 预览再撤销（界面显示「撤销」，文件移入 `recycle/` 可找回）；对「数据已迁但切号失败」的批次可点「仅重试切换」。
   - **左下角「设置」与初始引导（v1.5.0 引入，v1.5.1 增「通用」）**：侧栏底部齿轮按钮 `#openSettingsBtn` 打开设置弹窗，含 5 个页签（`data-sttab`）：
-    * 「通用」（`general`，默认首个页签）：主题三选一（白天 `light` / 黑夜 `dark` / 跟随系统 `system`，点选立即生效并存本机浏览器 `localStorage["wbt-theme"]`，跟随系统监听 `matchMedia('(prefers-color-scheme: dark)')` 实时联动；统一控制器在 `app.js` 的 `window.WBTTheme` 与 `WBTBridge.getThemeState/setThemeMode`，顶栏 `#themeToggle` 与之双向同步，`?theme=light|dark` 仍可预览首屏且用户手选后优先生效；`<head>` 内联脚本防刷新闪白）和「检查更新」（调 `settings_check_update` 只读查询 GitHub `TAROLRO/workbuddy-toolbox` `main` 的 `plugin.json` 版本与最新提交，语义化比较版本号；发现新版本可「复制给 AI 帮我更新」）。CLI 对应 `... wb_toolbox.py check-update`（只读，返回 `current_version`/`latest_version`/`update_available`/`local_ahead`/`commit_sha`/`commit_message`）。注意：检查更新**只查询不改文件**，私有仓库读取依赖本机 `gh` 已登录（`gh` 通过 `APPDATA\GitHub CLI\hosts.yml` 读凭据，调用时需保留真实 `APPDATA`）。
-    * 「总览」（`overview`）：`auto_checkin`、`travel_auto_enabled`、`travel_time`。
+    * 「通用」（`general`，默认首个页签）：主题三选一（白天 `light` / 黑夜 `dark` / 跟随系统 `system`，点选立即生效并存本机浏览器 `localStorage["wbt-theme"]`，跟随系统监听 `matchMedia('(prefers-color-scheme: dark)')` 实时联动；统一控制器在 `app.js` 的 `window.WBTTheme` 与 `WBTBridge.getThemeState/setThemeMode`，顶栏 `#themeToggle` 与之双向同步，`?theme=light|dark` 仍可预览首屏且用户手选后优先生效；`<head>` 内联脚本防刷新闪白）、开机自启卡（`#stAutostartToggle`，读 `autostart_status` / 点切调 `autostart_set` 带 `enable` 布尔值；对已有常驻计划任务 `WorkBuddyToolbox-Web`/`WorkBuddyToolbox-Daemon` 执行 `/Change /ENABLE` 或 `/DISABLE`，不删任务、不结束当前运行实例、不写启动文件夹 VBS；结果不写 `config.json`）和「检查更新与一键更新」（`settings_check_update` 返回原字段加 `can_auto_update`/`commit_sha`；有新版且 `can_auto_update` 时显示 `#stDoUpdateBtn`「立即更新到 vX」→ 确认条 `#stDoUpdateConfirm` → `ui_action({action:'app_update_now', target_version})`；私有仓库能查能下是因为走本机 `gh` 登录授权）。CLI 只读对应 `... wb_toolbox.py check-update`CLI 对应 `... wb_toolbox.py check-update`（只读，返回 `current_version`/`latest_version`/`update_available`/`local_ahead`/`commit_sha`/`commit_message`）。注意：检查更新**只查询不改文件**，私有仓库读取依赖本机 `gh` 已登录（`gh` 通过 `APPDATA\GitHub CLI\hosts.yml` 读凭据，调用时需保留真实 `APPDATA`）。
+    * 「签到与派猫」（`overview`）：`auto_checkin`、`travel_auto_enabled`、`travel_time`。
     * 「账号与接力」（`accounts`）、「上下文洞察」（`insights`）：占位说明 + 跳转链接，无开关。
     * 「对话迁移」（`migration`）：顶部「共享圈与临时切换」卡（一键重开共享向导、`share_new_account_policy` 新号默认策略、`lane_protect_minutes` 临时保护分钟数），下方为原 `mg_default_mode`、`mg_filter_local`、`mg_extras` 5 项、`mg_follow_switch`、`mg_follow_relay`、`mg_show_tech`、`ui_hide_client_card`、恢复默认值、重开新手引导。
     * v1.6.0 引导标记 `GUIDE_VERSION="1.6.0"`：首次使用或从 1.5.x 升级到 1.6.0 且未完成/未跳过 1.6.0 引导时自动弹新版 3 步「共享配置引导」（第 1 步选全部/部分账号×全部/空间/手挑对话或暂不共享；第 2 步确认自动规则开关、冲突处理、新号默认策略与首次补齐预览；第 3 步日常签到/派猫/时间、显示技术细节与临时保护时长）。完成调 `share_setup_apply`（`mark_guide_done:true`）写 `guide_done_version="1.6.0"`，「稍后再说」/Esc 写 `guide_snoozed_version="1.6.0"`；URL `?guide=1` 强弹、`?guide=0`/`?noguide=1` 禁弹。
@@ -85,6 +85,21 @@ python "<本技能目录的绝对路径>/scripts/wb_toolbox.py" <子命令> [参
     2. 手动 `relay now` / `_relay_handoff_core` 未显式指定 `--to` 时下一跳以当前 `anchor_uid` 向后顺延并跳过 `skipped_uids`（剩余候选均已跳过则返回 `LANE_STAY` 驻守当前号，绝不回弹到 #1）；接力成功后 `anchor_uid` 更新为新目标、截止时间不变。显式指定 `--to` 时完全尊重用户指定。
     3. `lane_return_global` 一键回到全局顺位；已复制的对话副本保留不撤回。若用户希望长期改变接力习惯，引导其在「设置」里显式修改，不自动把临时跳过写进全局配置。
 - 程序化操作走 `ui_action`（需用户明确确认后执行写操作）：`share_setup_apply`（`settings:{scope_mode,account_uids,content_mode,spaces,session_ids,follow_switch,follow_relay,keep_both,initial_fill,new_account_policy}`、`habits:{auto_checkin,travel_auto_enabled,travel_time,mg_show_tech,lane_protect_minutes}`、`mark_guide_done`）、`share_fill_now`（可选 `to_uids` 或 `pair_from_uid`+`pair_to_uid`）、`share_inherit_apply`（`target_uids`、`contribute_own`、`fill_now`）、`share_dismiss_hint`（`uids`）、`lane_return_global`、`lane_set_protect`（`minutes`）、只读 `share_status`。`ui_state` 在 `data.share_status` 与 `data.share_lane` 下发最新快照。设置项 `share_new_account_policy` 与 `lane_protect_minutes` 也可通过 `settings set --json` 修改。
+
+
+## 0.2 v1.6.1 开机自启开关、真正一键更新与界面收敛（补充契约）
+
+- 版本 `VERSION="1.6.1"`，但 `GUIDE_VERSION` **保持 `"1.6.0"`**（1.6.0 配过/跳过引导的用户升级 1.6.1 不会再弹引导）。
+- 后端新 action（`ui_action` / `/api/action`）：
+  - `autostart_status`（只读）→ `{ok:true, autostart:{enabled,available,summary,tasks}}`。
+  - `autostart_set`（写）→ 参数 `{enable: true|false}`（必须布尔），返回 `{ok:true, autostart:{...}, report}`。对已存在的 `WorkBuddyToolbox-Web` / `WorkBuddyToolbox-Daemon`（及存在的 `WorkBuddyToolbox-AutoCheckin`）计划任务执行 `/Change /ENABLE` 或 `/DISABLE`；关闭不会中断当前正在运行的 Web/Daemon；`enable=true` 时若核心任务（Web/Daemon）不存在，会自动用 `/Create ... /SC ONLOGON /F` 注册（Web 跑 `serve --port 8765 --quiet`，Daemon 跑 `daemon --silent --delay 45`）；绝不执行 `/Delete` `/Run` `/End`（UI 开关层）。`ui_state` 也下发 `data.autostart`（带 15 秒缓存）。
+  - `app_update_now`（写）→ 参数 `{target_version: "x.y.z"}`。只允许升级到**严格高于当前 `VERSION`** 的版本（拒绝降级与同版本覆盖）；服务端在线复核 GitHub 私有仓库远端版本后，调 `scripts/wb_update.py` 通过 `gh api`（带用户 gh 登录态，私有仓库无需公开）下载 Git tree 白名单文件并逐个校验 Git blob SHA-1、路径防穿越、`py_compile` 与 `plugin.json` 版本核对；全部通过后先备份旧文件到 `~/.workbuddy/toolbox/update_backups/`（保留最近 5 份）再单文件原子覆盖（不动 `docs/`、`.git` 与清单外本地文件），同步 `cache/<新版本>`、`installed_plugins.json`、`marketplace.json`，随后由独立子进程延迟平滑重启 `WorkBuddyToolbox-Daemon` 与 `WorkBuddyToolbox-Web`（**绝不重启 WorkBuddy 桌面客户端**），返回 `{ok:true, restarting:true, version, files_written, backup_dir}`。前端收到后轮询 `/api/health` 到新版本号再 `location.reload()`。
+  - 若 AI 接到「手动帮用户升级工具箱」的任务，也可按安全更新流程手动执行（拉代码 → validate → 缓存/清单同步 → 用计划任务重启两个本地服务）；界面一键更新失败时会自动回滚已写文件或保留备份目录供回滚。
+- 总览「用量趋势」为单张全宽图 + `#usageModeSeg` 胶囊切换（积分/Token），带网格刻度与合计/日均/峰值摘要；总览 `.conv-row` 点击经 `openInInsights` 显式 `setInsTab('sessions')` 并强制 `loadInsights()`（修复 localStorage 记住 charts 或 `!changed` 时不刷新导致跳错页的问题）；洞察 Token 构成带 Y 轴网格与占比图例、上下文构成图例列对齐。
+- 新增设置键 `default_stats_days`（`7/14/30`，默认 `30`）：`settings_save` / `settings set --json` 白名单支持，非法值报 `BAD_REQUEST`；设置「通用」页 `#stDefaultDaysSeg` 点选即自动调用 `settings_save({default_stats_days})` 保存，保存后派发 `wbt-settings-saved` 事件让总览立即应用。总览 `loadState` 在未手动切过范围且未带 `?days=` 时采用 `config.default_stats_days`（旧的永久 `localStorage["wbt-days"]` 已弃用清除），点击 `#daysSeg` 立即调 `renderDaysUi` 更新高亮与 `#dataSrcNote` 并用 `AbortController` 取消上次未完成请求；手动点刷新按钮走 `loadState({force:true, refresh:true})`（`/api/state?days=N&refresh=1` 强制刷新远程积分与本地文件缓存）。性能实现：`wb_toolbox` 的 `_transcript_token_records` 按 `(mtime_ns,size)` 缓存每个 JSONL 的 `rawUsage` 元组（热态 4 账号统计 <0.05s），`_REMOTE_FULL_CACHE` 远程积分/签到快照 45s TTL 与 `days` 解耦，`ui_state` 不在 `_STATE_LOCK` 内做慢构建。
+- 左下角版本徽标：`ui_state.update_badge` 由后台守护线程每 30 分钟只读跑一次 `check_update_payload`（`ui_state` 只读内存快照零阻塞；`settings_check_update` 手动检查成功也同步刷新它）。`settings.js` 的 `renderVerBadge` 在 `#verLbl` 上切换 `.has-update` 渲染「↓ vX.Y.Z 更新」品牌徽标；点击版本号走 `jumpToUpdateSettings()`（打开 `WBTSettings.openSettings('general')`、滚动高亮 `.st-update-card` 并自动 `runCheckUpdate()`）。
+- 「合并相同对话」（默认勾选）：`wb_insights.query` 通过 `_attach_family_info` 只读 `lineage.db`（`instance` + `family_alias`）给 `d.sessions` 每项附加 `lid`（logical_id，不在血缘库则为空）、`is_clone`、`origin_sid`、`is_owner`；前端 `#insMergeDup`（`INS.mergeDup` 默认 true，`?ins_merge=0` 可关）据此纯前端按 `lid` 折叠，代表卡优先取 `origin_sid`（原主人）再取非 clone，带「原主人」标签与「展开 N 个副本」按钮（`[data-ins-toggle-family]`），展开状态存 `INS.expandedLids`；`INS.focus`/`INS.sid` 命中副本时自动展开该组保证定位；`#insSessCount` 仍显示未合并总数。
+- 界面收敛：洞察「会话」为 `#insCards` 内滚动 + 底部固定分页栏 `#insPager`（`INS.page`/`INS.pageSize` 前端切片分页，`INS.sid` 聚焦自动定位页）；`#insSkills/#insTools/#insCmds` 设 `max-height` 内滚动；`#poolGrid` 最多展示 6 卡（2 行）超出的内滚动；横幅成员行固定网格列对齐；跳转入口统一胶囊样式。
 
 ## 1. 每日签到
 
@@ -201,6 +216,10 @@ python "<本技能目录的绝对路径>/scripts/wb_toolbox.py" <子命令> [参
 
 分组保存在独立 `lineage.db`（`tool_group` 等表），**绝不占用原生 `group_id`**（原生 `group_id` 已被云端定时任务占用）。
 
+> **重要区分（用户反馈「分组没带工作区」时先查这里）**：WorkBuddy 客户端侧边栏的「分组」= `workbuddy.db` 的 `spaces` 表 + `sessions.space_id`（按 `user_id` 隔离的空间，客户端还有内存缓存，只在收到 `spacesChanged` IPC 事件时刷新），与本节工具箱内部的「分组跟随 `tool_group`」**完全不是一回事**。
+> - 复制副本（`execute_transfer` mode=copy）自 v1.6.1 起**保留源会话 `created_at` 与 `last_activity_at`**（不再刷成当前时间导致旧副本以「xx分钟前」霸占「最近」），`cwd` 保留不变；副本 `space_id` 经路径优先匹配（`_norm_space_path` 规范化比较 `primary_folder_path` / `create_folder_path` / `space_folders.path`）与 `_ensure_valid_space_for_target` 兜底，确保属于目标 `user_id` 且未删，否则置 `NULL`；新建副本空间时 `source_kind='seed'` 改写为 `'user'` 并在 `space_folders` 缺失时自动补写。返回 JSON 含 `spaces_changed` 与 `client_restart_hint`（共享补齐和迁移完成弹窗已透传提示）。
+> - 若用户反馈侧边栏只显示部分分组：先用只读方式（`mode=ro`）查 `spaces` 与 `sessions.space_id` 归属，解释客户端缓存机制，建议用户**自己手动完全退出并重开 WorkBuddy 客户端**（AI 绝不擅自杀客户端进程打断当前对话）；涉及整理真实 `spaces`/`space_id` 归属的写库操作必须先向用户说明并备份、取得明确同意。
+
 - 列表：`... groups list`（含每个分组解析出的成员数与明细）。
 - 新建/更新：`... groups save --json '<JSON对象>'`。字段：
   - `name`（必填 1–40 字）、`group_id`（不传为新建，传了为更新并 `rule_rev+1`）
@@ -259,27 +278,27 @@ python "<本技能目录的绝对路径>/scripts/wb_toolbox.py" <子命令> [参
 - 本 SKILL.md 所在目录向上两级就是仓库根（`skills/workbuddy-toolbox` → `skills` → 仓库）；里面有 `install.ps1` 就就地用它。
 - 没有（比如在客户端插件缓存里运行）就先克隆：`git clone https://github.com/TAROLRO/workbuddy-toolbox.git <临时目录或用户指定目录>`。
 
-**再选参数执行**（PowerShell；脚本自己会提权无关，普通用户权限即可）
+**再选参数执行**（用 powershell 运行；脚本本身普通用户权限即可。**自 v1.6.1 起，运行 install.ps1 默认就会注册并立即启动开机自启计划任务**）
 
 | 用户想要 | 命令 |
 |---|---|
-| 只要面板和命令行 | `powershell -ExecutionPolicy Bypass -File <仓库>\install.ps1` |
-| 装完顺手打开面板 | 加 `-StartUI` |
-| 登录后自动签到 | 加 `-Autostart`（注册 `WorkBuddyToolbox-Web`、`WorkBuddyToolbox-Daemon` 两个登录自启任务并立即启动） |
-| 在 WorkBuddy 对话里用 | 加 `-Mode plugin`（复制到 `%USERPROFILE%\.workbuddy\plugins\marketplaces\workbuddy-plugins-local\workbuddy-toolbox`） |
-| 全都要 | `-Mode both -Autostart -StartUI` |
+| 标准安装（独立工具 + 默认开机自启） | `powershell -ExecutionPolicy Bypass -File <仓库>\install.ps1`（默认开启自启） |
+| 标准安装并自动打开浏览器面板 | 加 `-StartUI`（若自启已把面板服务拉起，只会打开网页不会重复起进程） |
+| 连插件一起装 | `-Mode both -StartUI`（或 `-Mode plugin`；默认同样开启自启，任务指向插件目录脚本） |
+| 显式不要开机自启 | 加 `-NoAutostart`（只有用户明确说不要自启时才加） |
+| 兼容旧命令 `-Autostart` | 仍可正常执行（等价于默认行为，不会报错） |
 | 换目录 / 换端口 | `-TargetDir <路径>` / `-Port <端口>` |
-| 卸载 | `-Uninstall`（只删安装目录和上面两个计划任务；`~/.workbuddy/toolbox/` 里的账号数据、备份、日志保留，不要替用户删） |
-| 重复执行 | 即覆盖更新；独立工具默认 `-Port 8765`、`%LOCALAPPDATA%\WorkBuddyToolbox` |
+| 卸载 | `-Uninstall`（删除安装目录、停止并注销 `WorkBuddyToolbox-Web`/`WorkBuddyToolbox-Daemon` 两个计划任务；`~/.workbuddy/toolbox/` 里的账号数据、备份、日志保留，不要替用户删） |
+| 重复执行 / 覆盖更新 | 重跑同样命令即可，计划任务会指向同一安装目录并保持启用 |
 
 **装完后**
-
+- 主动告知用户：「已默认开启开机自启（`WorkBuddyToolbox-Web` 与 `WorkBuddyToolbox-Daemon`），以后登录 Windows 会自动运行；如需关闭可在面板 设置 → 通用 → 开机自启 关闭。」
 - `-Mode plugin` / `-Mode both`：提醒用户重启 WorkBuddy，在插件页安装 / 启用「WorkBuddy 工具箱」；插件页看不到时，把本地插件目录 `%USERPROFILE%\.workbuddy\plugins\marketplaces\workbuddy-plugins-local` 加进插件页再重开。
-- `-StartUI` 会打开 `http://127.0.0.1:8765/`；没开就告诉用户 `python "<安装目录>/scripts/wb_toolbox.py" ui start --open`（插件方式换成插件目录里的脚本路径）。
+- 面板服务已由自启任务启动时，直接告诉用户访问 `http://127.0.0.1:8765/` 即可，不要再手动 `ui start` 另起游离进程。
 
 **边界**
 
-- 安装 / 更新 / 卸载属于写操作：动计划任务（`-Autostart` 或 `-Uninstall`）前先向用户确认。
-- 脚本报错、找不到 Python、PowerShell 执行策略拦截时，把 `install.ps1` 的原始输出转述给用户；执行策略问题建议改用 `powershell -ExecutionPolicy Bypass -File <仓库>\install.ps1 ...`。
+- 安装属于写操作：用户明确要求「安装工具箱」即视为同意默认安装项（含开启开机自启），执行后如实告知已开启；若只是重跑脚本升级但用户曾表达不要自启，加 `-NoAutostart`。单独在面板/CLI 改自启开关或执行 `-Uninstall` 前先向用户确认。
+- 脚本报错、找不到 Python、执行策略拦截时，把 `install.ps1` 的原始输出转述给用户；执行策略问题建议改用 `powershell -ExecutionPolicy Bypass -File <仓库>\install.ps1 ...`。
 - 不要修改 `~/.workbuddy/toolbox/` 下的账号数据、不要改系统代理或环境变量、不要安装第三方 Python 包。
 

@@ -596,36 +596,91 @@
     return set;
   }
 
-  // box: 容器实测像素尺寸；缺省时退回旧版固定画布
+  // 纵轴 4 等分步长：取 1 / 2 / 2.5 / 5 / 10 倍数量级，保证 4 条网格线刻度干净且覆盖峰值
+  function axisStep(maxv) {
+    var raw = (Number(maxv) || 0) / 4;
+    if (raw <= 0) return 1;
+    var pow = Math.pow(10, Math.floor(Math.log(raw) / Math.LN10));
+    var f = raw / pow;
+    var mult = f <= 1 ? 1 : (f <= 2 ? 2 : (f <= 2.5 ? 2.5 : (f <= 5 ? 5 : 10)));
+    return mult * pow;
+  }
+  function fmtAxisVal(v) {
+    var n = Number(v) || 0;
+    function trim1(x, dec) { return String(Number(x.toFixed(dec))); }
+    if (n >= 1e8) return trim1(n / 1e8, 2) + "亿";
+    if (n >= 1e4) return trim1(n / 1e4, 1) + "万";
+    var r = Math.round(n * 10) / 10;
+    return Math.abs(r - Math.round(r)) < 1e-6 ? Math.round(r).toLocaleString("en-US") : String(r);
+  }
+  function exactValText(v, kind) {
+    return kind === "credits" ? fmtCredit(v) : Math.round(Number(v) || 0).toLocaleString("en-US");
+  }
+  // 首尾锚定的均匀抽稀索引集合：保证日期标签均匀分布且不重叠，最后一天的「今天」一定有标签
+  function pickTickIndices(n, maxCount) {
+    var out = {}, m = Math.max(1, maxCount - 1), k, idx;
+    if (n <= 0) return out;
+    if (n <= maxCount) { for (k = 0; k < n; k++) out[k] = true; return out; }
+    for (k = 0; k <= m; k++) { idx = Math.round(k * (n - 1) / m); out[idx] = true; }
+    return out;
+  }
+  // 值标签索引：≤16 根全标；更多时只标最高峰（及间距足够远的第二峰）
+  function pickValueIndices(vals) {
+    var out = {}, maxv = 0, i, peak1 = -1, peak2 = -1;
+    if (vals.length <= 16) {
+      for (i = 0; i < vals.length; i++) if (vals[i] > 0) out[i] = true;
+      return out;
+    }
+    for (i = 0; i < vals.length; i++) {
+      if (vals[i] > maxv) { maxv = vals[i]; peak1 = i; }
+    }
+    if (peak1 >= 0) out[peak1] = true;
+    for (i = 0; i < vals.length; i++) {
+      if (Math.abs(i - peak1) >= 4 && vals[i] > 0 && (peak2 < 0 || vals[i] > vals[peak2])) peak2 = i;
+    }
+    if (peak2 >= 0 && vals[peak2] >= vals[peak1] * 0.8) out[peak2] = true;
+    return out;
+  }
+
+  // box: 容器实测像素尺寸；用真实宽高 viewBox + meet 绘制，文字绝不拉伸变形
   function chartSvg(days, byDay, kind, box) {
-    var W = Math.max(180, Math.round((box && box.w) || 380));
-    var H = Math.max(130, Math.round((box && box.h) || 168));
-    var pl = 2, pr = 2, pt = 22, pb = 24, base = H - pb, plot = Math.max(40, base - pt);
+    var W = Math.max(300, Math.round((box && box.w) || 560));
+    var H = Math.max(196, Math.min(380, Math.round((box && box.h) || 224)));
+    var pl = 52, pr = 12, pt = 22, pb = 28, base = H - pb, plot = Math.max(60, base - pt);
     var dates = lastDays(days), key = kind === "credits" ? "credits_used" : "tokens_total";
     var vals = dates.map(function (d) { return Number((byDay[dayKey(d)] || {})[key] || 0); });
-    var maxv = Math.max.apply(null, vals.concat([0])) || 1;
+    var maxv = Math.max.apply(null, vals.concat([0]));
+    var step = axisStep(maxv), ymax = step * 4;
     var span = W - pl - pr;
-    var slot = span / dates.length, bw = Math.max(2, Math.min(26, slot * 0.46));
-    var showVals = slot >= 34;                       // 柱位够宽才标数值，否则靠悬停标题
-    var thin = dates.length > 16 || bw < 7;
-    var ticks = chartTicks(dates.length, span, 36);
+    var slot = span / dates.length, bw = Math.max(3, Math.min(38, slot * 0.62));
+    var ticks = pickTickIndices(dates.length, span >= 470 ? 6 : 5);
+    var valMarks = pickValueIndices(vals);
     var gid = "wbtBarGrad" + (++chartSeq);
-    var s = '<svg class="chart-svg" viewBox="0 0 ' + W + ' ' + H + '" preserveAspectRatio="none" role="img" aria-label="' + (kind === "credits" ? "积分消耗" : "Token 用量") + '">';
+    var s = '<svg class="chart-svg usage-bar-svg" viewBox="0 0 ' + W + ' ' + H + '" preserveAspectRatio="xMidYMid meet" role="img" aria-label="' + (kind === "credits" ? "积分消耗" : "Token 用量") + '">';
     s += '<defs><linearGradient id="' + gid + '" x1="0" y1="0" x2="0" y2="1"><stop offset="0" stop-color="var(--chart-from)"/><stop offset="1" stop-color="var(--chart-to)"/></linearGradient></defs>';
-    s += '<line x1="' + pl + '" y1="' + base + '" x2="' + (W - pr) + '" y2="' + base + '" stroke="var(--line)" stroke-width="1"/>';
+    for (var g = 1; g <= 4; g++) {
+      var gy = base - (step * g / ymax) * plot, gv = step * g;
+      s += '<line x1="' + pl + '" y1="' + gy.toFixed(1) + '" x2="' + (W - pr) + '" y2="' + gy.toFixed(1) + '" stroke="var(--line-strong)" stroke-dasharray="4 4" stroke-width="1"/>';
+      s += '<text x="' + (pl - 8) + '" y="' + (gy + 3.5).toFixed(1) + '" text-anchor="end" class="c-y">' + esc(fmtAxisVal(gv)) + "</text>";
+    }
+    s += '<line x1="' + pl + '" y1="' + base + '" x2="' + (W - pr) + '" y2="' + base + '" stroke="var(--line-strong)" stroke-width="1"/>';
     vals.forEach(function (v, i) {
       var x = pl + slot * i + (slot - bw) / 2;
       var date = dates[i];
       var label = pad2(date.getMonth() + 1) + "-" + pad2(date.getDate());
       if (v > 0) {
-        var h = Math.max(3, (v / maxv) * plot);
+        var h = Math.max(3, (v / ymax) * plot);
         var y = base - h;
-        s += '<rect x="' + x.toFixed(1) + '" y="' + y.toFixed(1) + '" width="' + bw.toFixed(1) + '" height="' + (base - y).toFixed(1) + '" rx="' + (thin ? 2 : 5) + '" fill="url(#' + gid + ')"><title>' + label + "：" + compact(v) + "</title></rect>";
-        if (showVals) s += '<text x="' + (x + bw / 2).toFixed(1) + '" y="' + (y - 7).toFixed(1) + '" text-anchor="middle" class="c-val">' + esc(compact(v)) + "</text>";
+        s += '<rect class="c-bar" x="' + x.toFixed(1) + '" y="' + y.toFixed(1) + '" width="' + bw.toFixed(1) + '" height="' + (base - y).toFixed(1) + '" rx="3" fill="url(#' + gid + ')"><title>' +
+          label + "\n" + (kind === "credits" ? "积分消耗：" : "Token 用量：") + esc(exactValText(v, kind)) + "</title></rect>";
+        if (valMarks[i]) {
+          var tx = Math.max(pl + 16, Math.min(W - pr - 16, x + bw / 2));
+          s += '<text x="' + tx.toFixed(1) + '" y="' + (y - 7).toFixed(1) + '" text-anchor="middle" class="c-val">' + esc(compact(v)) + "</text>";
+        }
       } else {
-        s += '<rect x="' + x.toFixed(1) + '" y="' + (base - 2) + '" width="' + bw.toFixed(1) + '" height="2" rx="1" fill="var(--bar-zero)"><title>' + label + "：0</title></rect>";
+        s += '<rect class="c-bar-zero" x="' + x.toFixed(1) + '" y="' + (base - 2) + '" width="' + bw.toFixed(1) + '" height="2" rx="1" fill="var(--bar-zero)"><title>' + label + "：0</title></rect>";
       }
-      if (ticks[i]) s += '<text x="' + (pl + slot * i + slot / 2).toFixed(1) + '" y="' + (base + 17) + '" text-anchor="middle" class="c-x">' + label + "</text>";
+      if (ticks[i]) s += '<text x="' + (pl + slot * i + slot / 2).toFixed(1) + '" y="' + (base + 18) + '" text-anchor="middle" class="c-x">' + label + "</text>";
     });
     return s + "</svg>";
   }
@@ -1061,16 +1116,90 @@
     return { cSum: cSum, tSum: tSum };
   }
 
+  /* 用量趋势单图模式：胶囊分段切换积分 / Token，底部摘要胶囊 */
+  var USAGE_MODE_KEY = "wbt-usage-mode";
+  var usageMode = "credits";
+  try { if (localStorage.getItem(USAGE_MODE_KEY) === "tokens") usageMode = "tokens"; } catch (e) {}
+
+  function applyUsageModeDom() {
+    var cWrap = $("#chartCredits"), tWrap = $("#chartTokens");
+    var cItem = cWrap && cWrap.closest(".chart-box"), tItem = tWrap && tWrap.closest(".chart-box");
+    if (cItem) cItem.style.display = usageMode === "credits" ? "" : "none";
+    if (tItem) tItem.style.display = usageMode === "tokens" ? "" : "none";
+    $$("#usageModeSeg .seg-btn").forEach(function (b) {
+      var on = b.getAttribute("data-umode") === usageMode;
+      b.classList.toggle("active", on);
+      b.setAttribute("aria-pressed", on ? "true" : "false");
+    });
+  }
+
+  function ensureUsageUi() {
+    var cWrap = $("#chartCredits"), tWrap = $("#chartTokens");
+    if (!cWrap || !tWrap) return;
+    var wrapItem = cWrap.closest(".chart-box");
+    var chartsEl = wrapItem && wrapItem.parentNode;
+    if (chartsEl && chartsEl.classList && chartsEl.classList.contains("charts")) {
+      chartsEl.classList.add("usage-single-mode");
+      if (!$("#usageChartSummary")) {
+        var sum = document.createElement("div");
+        sum.className = "usage-chart-summary";
+        sum.id = "usageChartSummary";
+        chartsEl.appendChild(sum);
+      }
+    }
+    if (!$("#usageModeSeg")) {
+      var card = cWrap.closest(".chart-card"), head = card && card.querySelector(".card-head");
+      if (head) {
+        var seg = document.createElement("div");
+        seg.className = "seg usage-mode-seg";
+        seg.id = "usageModeSeg";
+        seg.setAttribute("role", "group");
+        seg.setAttribute("aria-label", "用量趋势指标切换");
+        seg.innerHTML = '<button type="button" class="seg-btn" data-umode="credits">积分消耗</button>' +
+          '<button type="button" class="seg-btn" data-umode="tokens">Token 用量</button>';
+        var chip = head.querySelector(".chip");
+        if (chip) head.insertBefore(seg, chip); else head.appendChild(seg);
+        seg.addEventListener("click", function (ev) {
+          var b = ev.target && ev.target.closest ? ev.target.closest("[data-umode]") : null;
+          if (!b || !seg.contains(b)) return;
+          applyUsageMode(b.getAttribute("data-umode"), true);
+        });
+      }
+    }
+    applyUsageModeDom();
+  }
+
+  function applyUsageMode(mode, redraw) {
+    usageMode = mode === "tokens" ? "tokens" : "credits";
+    try { localStorage.setItem(USAGE_MODE_KEY, usageMode); } catch (e) {}
+    applyUsageModeDom();
+    if (redraw && state.data) renderCharts(state.data, viewModel(state.data));
+  }
+
+  function usageSummaryHtml(vals, dates, kind) {
+    var n = vals.length, sum = 0, peak = 0, peakIdx = 0;
+    vals.forEach(function (v, i) { sum += v; if (v > peak) { peak = v; peakIdx = i; } });
+    var avg = n ? sum / n : 0;
+    var pd = dates[peakIdx] || new Date();
+    var pLabel = pad2(pd.getMonth() + 1) + "-" + pad2(pd.getDate());
+    return '<span class="usage-sum-pill">合计 <b>' + esc(kind === "credits" ? fmtCredit(sum) : compact(sum)) + "</b></span>" +
+      '<span class="usage-sum-pill">日均 <b>' + esc(kind === "credits" ? fmtCredit(avg) : compact(Math.round(avg))) + "</b></span>" +
+      '<span class="usage-sum-pill">峰值 <b>' + esc(kind === "credits" ? fmtCredit(peak) : compact(peak)) + "</b><em>（" + pLabel + "）</em></span>";
+  }
+
   function renderCharts(d, v) {
+    ensureUsageUi();
     var u = v.usage || {}, days = d.days || 7;
     var byDayArr = u.by_day || [];
     var cBox = $("#chartCredits"), tBox = $("#chartTokens");
+    var sumBox = $("#usageChartSummary");
     if (!byDayArr.length) {
       $("#chartCreditsTotal").textContent = "—";
       $("#chartTokensTotal").textContent = "—";
       var empty = '<div class="empty">暂无用量数据。使用 WorkBuddy 对话后，这里会按天展示积分消耗与 Token 用量。</div>';
       cBox.innerHTML = empty;
       tBox.innerHTML = "";
+      if (sumBox) sumBox.innerHTML = '<span class="usage-sum-pill">合计 <b>—</b></span><span class="usage-sum-pill">日均 <b>—</b></span><span class="usage-sum-pill">峰值 <b>—</b></span>';
       return;
     }
     var byDay = {};
@@ -1079,9 +1208,15 @@
     byDayArr.forEach(function (x) { cSum += Number(x.credits_used || 0); tSum += Number(x.tokens_total || 0); });
     $("#chartCreditsTotal").textContent = compact(cSum);
     $("#chartTokensTotal").textContent = compact(tSum);
-    var fallback = chartBoxSize(cBox) || { w: 380, h: 168 };
-    cBox.innerHTML = chartSvg(days, byDay, "credits", fallback);
+    var fallback = chartBoxSize(cBox) || chartBoxSize(tBox) || { w: 640, h: 224 };
+    cBox.innerHTML = chartSvg(days, byDay, "credits", chartBoxSize(cBox) || fallback);
     tBox.innerHTML = chartSvg(days, byDay, "tokens", chartBoxSize(tBox) || fallback);
+    if (sumBox) {
+      var key = usageMode === "credits" ? "credits_used" : "tokens_total";
+      var dates = lastDays(days);
+      var vals = dates.map(function (dt) { return Number((byDay[dayKey(dt)] || {})[key] || 0); });
+      sumBox.innerHTML = usageSummaryHtml(vals, dates, usageMode);
+    }
   }
 
   // 容器尺寸变化时按新宽度重画（刻度密度、柱宽、字号都跟着走）
@@ -1243,8 +1378,21 @@
     if (!sid) { showToast("这条记录没有会话编号，无法定位到洞察页。", "err"); return; }
     INS.sid = sid;
     INS.focus = sid;
-    try { history.replaceState(null, "", "?view=insights&sid=" + encodeURIComponent(sid)); } catch (e) {}
+    INS._autoPageSid = "";          // 清空已自动定位记录：重复点击同一条会话也重新定位过去
+    setInsTab("sessions", true);    // 显式切到「会话」子页签并立即 applyInsTab，先不改 URL
+    var wasLoading = INS.loading;
     setView("insights");
+    try {
+      var u = new URL(window.location.href);
+      u.searchParams.set("view", "insights");
+      u.searchParams.set("itab", "sessions");
+      u.searchParams.set("sid", sid);
+      history.replaceState(null, "", u.pathname + u.search);
+    } catch (e) {}
+    applyInsTab();
+    // setView 在 changed=false（已在洞察页）或 INS.loading 时不会发起新请求；这里补齐。
+    // loadInsights 自带 INS.loading -> INS.pending 排队机制，并发点击安全。
+    if (wasLoading || !INS.loading) loadInsights();
   }
 
   function openInMigration(sid, uid) {
@@ -1312,7 +1460,7 @@
       return;
     }
     var accts = poolAccounts(d);
-    $("#poolCountChip").textContent = accts.length + " 个绑定";
+    $("#poolCountChip").textContent = accts.length > 6 ? (accts.length + " 个绑定 · 可滚动") : (accts.length + " 个绑定");
     $("#navAccounts").textContent = accts.length;
     if (!accts.length) {
       var cur = d.account || {};
@@ -2310,6 +2458,7 @@
         title: "处理完成", wide: false,
         html: '<div class="mg-banner info"><b>' + esc(doneText) + "</b></div>" +
           '<div class="mg-kpi4"><div class="c"><b>' + copied + '</b><span>复制保留原件</span></div><div class="c"><b>' + moved + '</b><span>移动过去</span></div><div class="c"><b>' + skipped + '</b><span>跳过</span></div><div class="c"><b>' + (d.op_id ? "✓" : "—") + '</b><span>已记录历史</span></div></div>' +
+          (d.client_restart_hint ? '<div class="mg-banner warn mg-mt10" style="font-size:12px;line-height:1.6">' + esc(d.client_restart_hint) + "</div>" : "") +
           (d.manifest ? '<div class="mg-path-row"><code>' + esc(d.manifest) + "</code></div>" : "") +
           '<p class="mg-card-sub mg-mt10">批次号 <span class="mg-mono">' + esc(d.op_id || "") + '</span> 已记录，之后可在「历史与恢复」里查看或撤销。</p>',
         buttons: [
@@ -3836,16 +3985,8 @@
       var baseTxt = daemonOk ? "后台守护进程运行中" : "后台守护进程未运行（自动值守不会触发）";
       rLast.textContent = baseTxt + (rst.at ? (" · 最近记录（" + fmtWhen(rst.at) + "）：" + plainify(rst.message || "—")) : " · 开启后首次检查约在 1 分钟后进行");
     }
-    $$("#daysSeg .seg-btn").forEach(function (b) {
-      b.classList.toggle("active", Number(b.getAttribute("data-days")) === (d.days || state.days));
-    });
     showErrBar(d.errors || []);
-    // 汇总口径：说明数据来源与更新时间，避免把官方积分与本机 Token 用量混为一谈
-    var note = $("#dataSrcNote");
-    if (note) {
-      note.textContent = "汇总口径：积分余额来自各账号的官方接口实时查询（数据时间 " + (d.generated_at ? fmtWhen(d.generated_at) : "—") +
-        "）；本机 Token / 对话用量来自本地会话日志（近 " + (d.days || state.days) + " 天）。两者来源不同，不可直接相加。";
-    }
+    renderDaysUi(d);
     try { if (window.WBTSharePanel && typeof window.WBTSharePanel.onState === "function") window.WBTSharePanel.onState(state); } catch (e0) {}
   }
 
@@ -3869,6 +4010,18 @@
     if (btn) btn.classList.toggle("spinning", !!on);
   }
 
+  function renderDaysUi(d) {
+    $$("#daysSeg .seg-btn").forEach(function (b) {
+      b.classList.toggle("active", Number(b.getAttribute("data-days")) === state.days);
+    });
+    var note = $("#dataSrcNote");
+    if (note) {
+      var gen = (d && d.generated_at) || (state.data && state.data.generated_at) || "";
+      note.textContent = "汇总口径：积分余额来自各账号的官方接口实时查询（数据时间 " + (gen ? fmtWhen(gen) : "—") +
+        "）；本机 Token / 对话用量来自本地会话日志（近 " + state.days + " 天）。两者来源不同，不可直接相加。";
+    }
+  }
+
   function loadState(opts) {
     // 轮询跟着可见性和页面走：隐藏时不发请求；每次请求带序号与发起时所在页面，
     // 后台返回时如果已切页 / 有更新的请求，就丢弃渲染，避免旧响应覆盖新页面状态
@@ -3877,12 +4030,23 @@
     var viewAt = state.view;
     var daysAt = state.days;
     setSyncing(true);
-    return req("/api/state?days=" + encodeURIComponent(daysAt)).then(function (d) {
+    var url = "/api/state?days=" + encodeURIComponent(daysAt) + ((opts && opts.refresh) ? "&refresh=1" : "");
+    var reqOpts = {};
+    if (opts && opts.signal) reqOpts.signal = opts.signal;
+    return req(url, reqOpts).then(function (d) {
       if (seq !== state.reqSeq) return;
       setSyncing(false);
       if (d && d.ok) {
         lastLoadedAt = Date.now();
         state.data = d;
+        // 未手动切换过统计范围时，应用设置里的「默认统计时间」（若与首屏默认 30 不同则按新天数补拉一次本地用量，远程积分走缓存很快）
+        var dsdCfg = d.config ? Number(d.config.default_stats_days) : 0;
+        if (!state._daysTouched && !state._daysFromUrl && [7, 14, 30].indexOf(dsdCfg) >= 0 && dsdCfg !== state.days) {
+          state.days = dsdCfg;
+          renderDaysUi(d);
+          applySwitchState(d.switch_state);
+          return loadState({ force: true });
+        }
         if (d.config && !MG._prefsInitDone) {
           MG._prefsInitDone = true;
           applyMigrationPrefs(d.config, false);
@@ -3898,6 +4062,7 @@
         showErrBar([msgOf(d || { ok: false })], { force: true });
       }
     }).catch(function (e) {
+      if (e && e.name === "AbortError") { if (seq === state.reqSeq) setSyncing(false); return; }
       if (seq !== state.reqSeq) return;
       setSyncing(false);
       if (e && e.unauthorized) return handleUnauthorized();
@@ -3943,22 +4108,32 @@
     }
   }
 
-  function setDays(n) {
+  function setDays(n, opts) {
     n = Number(n);
     if ([7, 14, 30].indexOf(n) < 0) n = 7;
-    if (n === state.days) return;
+    if (!(opts && opts.fromCfg)) {
+      state._daysTouched = true;
+      state._daysFromUrl = false;
+    }
+    if (n === state.days && state.data && Number(state.data.days) === n) {
+      renderDaysUi(state.data);
+      return;
+    }
     state.days = n;
-    try { localStorage.setItem("wbt-days", String(n)); } catch (e) {}
-    $$("#daysSeg .seg-btn").forEach(function (b) {
-      b.classList.toggle("active", Number(b.getAttribute("data-days")) === n);
-    });
-    loadState();
+    try { localStorage.removeItem("wbt-days"); } catch (e) {}
+    // 立即反馈选中态与口径文案，不等网络返回；同时取消上一次未完成的天数请求，避免旧响应抢占
+    renderDaysUi(state.data);
+    if (state._daysAbort) { try { state._daysAbort.abort(); } catch (e0) {} }
+    var ctrl = (typeof AbortController !== "undefined") ? new AbortController() : null;
+    state._daysAbort = ctrl;
+    loadState({ force: true, signal: ctrl ? ctrl.signal : undefined });
   }
 
   /* ---------- 上下文洞察 ---------- */
   var INS = {
     tab: "sessions", days: 7, start: "", end: "", all: false, uid: "", day: "", skill: "", tool: "", cmd: "", search: "",
-    sort: "recent", group: false, data: null, loading: false, timer: null,
+    sort: "recent", group: false, mergeDup: true, expandedLids: {}, _famByRep: {}, data: null, loading: false, timer: null,
+    page: 1, pageSize: 12, _autoPageSid: "",
     sid: "", focus: "", more: { skill: false, tool: false, cmd: false },
     cal: null, calMonth: "", calPick: false, calPickYear: 0, calCache: {}, calLoading: "",
     beforeDay: null, pending: false,
@@ -4184,7 +4359,7 @@
 
   var STACK_SEGMENTS = [
     { key: "fresh", name: "新增输入", color: "var(--ins-c1)" },
-    { key: "cached", name: "缓存命中", color: "var(--ins-c5)" },
+    { key: "cached", name: "缓存命中", color: "var(--ins-c2)" },
     { key: "output", name: "输出", color: "var(--ins-c6)" }
   ];
 
@@ -4203,43 +4378,56 @@
     });
   }
 
-  // 洞察页每日 Token 构成：与总览的「积分 + Token 双柱」刻意错开，改为输入 / 缓存 / 输出堆叠
-  function insStackSvg(daily) {
-    var W = 640, H = 210, pl = 4, pr = 4, pt = 26, pb = 28, base = H - pb, plot = base - pt;
+  // 洞察页每日 Token 构成：输入 / 缓存 / 输出三段堆叠，带 Y 轴刻度网格与不重叠日期刻度
+  function insStackSvg(daily, boxW) {
+    var measured = (chartBoxSize($("#insChart")) || {}).w;
+    var W = Math.max(320, Math.round(boxW || measured || 640)), H = 238;
+    var pl = 52, pr = 12, pt = 22, pb = 28, base = H - pb, plot = base - pt;
     var rows = stackRows(daily);
     var n = rows.length;
     if (!n) return '<div class="empty">所选范围内没有模型请求。</div>';
     var max = Math.max.apply(null, rows.map(function (r) { return r.total; }).concat([1]));
-    var slot = (W - pl - pr) / n, bw = Math.max(3, Math.min(24, slot * 0.62));
-    var thin = n > 12;
-    var s = '<svg class="chart-svg" viewBox="0 0 ' + W + " " + H + '" preserveAspectRatio="xMidYMax meet" role="img" aria-label="每日 Token 构成">';
-    s += '<line x1="' + pl + '" y1="' + base + '" x2="' + (W - pr) + '" y2="' + base + '" stroke="var(--line)" stroke-width="1"/>';
+    var step = axisStep(max), ymax = step * 4;
+    var span = W - pl - pr, slot = span / n, bw = Math.max(4, Math.min(36, slot * 0.64));
+    var ticks = pickTickIndices(n, span >= 450 ? 6 : 5);
+    var valMarks = pickValueIndices(rows.map(function (r) { return r.total; }));
+    var s = '<svg class="chart-svg ins-stack-svg" viewBox="0 0 ' + W + " " + H + '" preserveAspectRatio="xMidYMid meet" role="img" aria-label="每日 Token 构成">';
+    for (var g = 1; g <= 4; g++) {
+      var gy = base - (step * g / ymax) * plot;
+      s += '<line x1="' + pl + '" y1="' + gy.toFixed(1) + '" x2="' + (W - pr) + '" y2="' + gy.toFixed(1) + '" stroke="var(--line-strong)" stroke-dasharray="4 4" stroke-width="1"/>';
+      s += '<text x="' + (pl - 8) + '" y="' + (gy + 3.5).toFixed(1) + '" text-anchor="end" class="c-y">' + esc(fmtAxisVal(step * g)) + "</text>";
+    }
+    s += '<line x1="' + pl + '" y1="' + base + '" x2="' + (W - pr) + '" y2="' + base + '" stroke="var(--line-strong)" stroke-width="1"/>';
     rows.forEach(function (r, i) {
       var x = pl + slot * i + (slot - bw) / 2;
       var label = r.date.slice(5);
+      var detail = label + " 当日明细\n新增输入：" + Math.round(r.fresh).toLocaleString("en-US") +
+        "\n缓存命中：" + Math.round(r.cached).toLocaleString("en-US") +
+        "\n输出：" + Math.round(r.output).toLocaleString("en-US") +
+        "\n计费 Token 合计：" + Math.round(r.total).toLocaleString("en-US");
       if (r.total > 0) {
-        var y = base;
-        STACK_SEGMENTS.forEach(function (sg) {
+        var topSi = -1, si;
+        for (si = 0; si < STACK_SEGMENTS.length; si++) { if (r[STACK_SEGMENTS[si].key] > 0) topSi = si; }
+        var acc = 0;
+        STACK_SEGMENTS.forEach(function (sg, sgi) {
           var v = r[sg.key];
           if (v <= 0) return;
-          var h = Math.max(1.5, (v / max) * plot);
-          y -= h;
-          s += '<rect x="' + x.toFixed(1) + '" y="' + y.toFixed(1) + '" width="' + bw.toFixed(1) + '" height="' + h.toFixed(1) +
-            '" rx="' + (thin ? 1.5 : 3) + '" fill="' + sg.color + '"><title>' + label + " " + sg.name + "：" + compact(v) +
-            "（占当日 " + pct(v / r.total, 0) + "）</title></rect>";
+          var y0 = base - (acc / ymax) * plot;
+          acc += v;
+          var y1 = base - (acc / ymax) * plot;
+          var h = Math.max(0.8, y0 - y1);
+          s += '<rect class="c-seg" x="' + x.toFixed(1) + '" y="' + (y0 - h).toFixed(1) + '" width="' + bw.toFixed(1) + '" height="' + h.toFixed(1) +
+            '" rx="' + (sgi === topSi ? 3 : 0.8) + '" fill="' + sg.color + '"><title>' + esc(detail) + "</title></rect>";
         });
-        if (!thin) {
-          s += '<text x="' + (x + bw / 2).toFixed(1) + '" y="' + (y - 6).toFixed(1) + '" text-anchor="middle" class="c-val">' +
-            esc(compact(r.total)) + "</text>";
+        if (valMarks[i]) {
+          var ty = base - (r.total / ymax) * plot - 7;
+          var tx = Math.max(pl + 16, Math.min(W - pr - 16, x + bw / 2));
+          s += '<text x="' + tx.toFixed(1) + '" y="' + ty.toFixed(1) + '" text-anchor="middle" class="c-val">' + esc(compact(r.total)) + "</text>";
         }
       } else {
-        s += '<rect x="' + x.toFixed(1) + '" y="' + (base - 2) + '" width="' + bw.toFixed(1) + '" height="2" rx="1" fill="var(--bar-zero)">' +
-          "<title>" + label + "：0</title></rect>";
+        s += '<rect x="' + x.toFixed(1) + '" y="' + (base - 2) + '" width="' + bw.toFixed(1) + '" height="2" rx="1" fill="var(--bar-zero)"><title>' + label + "：0</title></rect>";
       }
-      var showTick = !thin || i % 5 === 0 || i === n - 1;
-      if (showTick) {
-        s += '<text x="' + (pl + slot * i + slot / 2).toFixed(1) + '" y="' + (base + 18) + '" text-anchor="middle" class="c-x">' + label + "</text>";
-      }
+      if (ticks[i]) s += '<text x="' + (pl + slot * i + slot / 2).toFixed(1) + '" y="' + (base + 18) + '" text-anchor="middle" class="c-x">' + label + "</text>";
     });
     return s + "</svg>";
   }
@@ -4390,6 +4578,8 @@
   }
 
   function insCardHtml(c) {
+    var fam = (INS.mergeDup && INS._famByRep) ? INS._famByRep[String(c.id)] : null;
+    var famOpen = !!(fam && INS.expandedLids[fam.lid]);
     var win = c.ctx_window || 0;
     var ratio = win ? Math.min(1, c.ctx_tokens / win) : 0;
     var foot = [];
@@ -4403,10 +4593,10 @@
         '<span class="lg-name">' + esc(it.label) + '</span><span class="lg-share">' + pct(it.share) + '</span>' +
         '<span class="lg-val">' + compact(it.value) + "</span></div>";
     }).join("");
-    return '<article class="ins-card" data-ins-sid="' + esc(c.id) + '">' +
+    return '<article class="ins-card' + (c.__dupChild ? " ins-dup-child" : "") + '" data-ins-sid="' + esc(c.id) + '">' +
       '<div class="ins-card-top"><div class="ins-card-title">' + esc(c.title) + "</div>" +
       (c.account ? '<em class="acct-tag">' + esc(c.account) + "</em>" : "") + "</div>" +
-      '<div class="ins-card-meta">' +
+      '<div class="ins-card-meta">' + (fam && fam.dups.length ? '<span class="tag ins-owner-tag">' + (fam.isOrigin ? "原主人" : "代表会话") + "</span>" : (c.__dupChild ? '<span class="tag warn">副本</span>' : "")) +
       (c.workspace ? '<span class="tag">' + esc(c.workspace) + "</span>" : "") +
       (c.model ? "<span>" + esc(c.model) + "</span>" : "") +
       "<span>" + esc(relTime(c.last_ts)) + "</span>" +
@@ -4425,7 +4615,7 @@
       '<div class="ins-detail-rows">' + detail + "</div>" +
       '<p class="hint" style="margin:0">' + c.requests + " 次模型请求 · 活跃 " + fmtDur(c.active_ms) +
       (c.comp_covered < 0.999 ? " · 构成覆盖 " + pct(c.comp_covered, 0) : "") + "</p></div>" +
-      '<div class="ins-card-actions">' +'<button type="button" class="ins-view-btn" data-ins-migrate="' + esc(c.id) + '" data-ins-uid="' + esc(c.uid || "") + '" title="跳到「复制与移动」并自动勾选这条对话">迁移</button>' +'<button type="button" class="ins-view-btn" data-ins-lineage="' + esc(c.id) + '" title="查看这篇对话在各账号的副本与来源记录">副本与来源</button>' +'<button type="button" class="ins-view-btn" data-ins-view="' + esc(c.id) + '" title="打开这个会话，可滚动阅读、目录跳转与关键词查找">查看会话</button></div>' +
+      '<div class="ins-card-actions">' + (fam && fam.dups.length ? '<button type="button" class="ins-view-btn ins-fam-toggle' + (famOpen ? " is-on" : "") + '" data-ins-toggle-family="' + esc(fam.lid) + '" aria-expanded="' + (famOpen ? "true" : "false") + '" title="同源副本已合并收起；点击' + (famOpen ? "收起" : "展开查看各账号副本") + '">' + (famOpen ? "收起副本" : ("展开 " + fam.dups.length + " 个副本")) + "</button>" : "") +'<button type="button" class="ins-view-btn" data-ins-migrate="' + esc(c.id) + '" data-ins-uid="' + esc(c.uid || "") + '" title="跳到「复制与移动」并自动勾选这条对话">迁移</button>' +'<button type="button" class="ins-view-btn" data-ins-lineage="' + esc(c.id) + '" title="查看这篇对话在各账号的副本与来源记录">副本与来源</button>' +'<button type="button" class="ins-view-btn" data-ins-view="' + esc(c.id) + '" title="打开这个会话，可滚动阅读、目录跳转与关键词查找">查看会话</button></div>' +
       "</article>";
   }
 
@@ -4508,6 +4698,119 @@
     box.innerHTML = '<div class="heat-notice"><span>正在看 <b>' + esc(shortYm(ym)) + "</b>，当前筛选范围是 " +
       esc(insRangeText(r)) + "（翻月只换视图，不改整页范围）。</span>" +
       '<button type="button" class="link-btn" data-cal-set-month="' + esc(ym) + '">把范围切到该月</button></div>';
+  }
+
+  /* ---------- 会话分页栏（挂在 #insCards 滚动框外，只前端切片重绘） ---------- */
+  function ensureInsPager() {
+    var box = $("#insCards");
+    if (!box || !box.parentNode) return null;
+    var pager = $("#insPager");
+    if (!pager) {
+      pager = document.createElement("div");
+      pager.id = "insPager";
+      pager.className = "ins-pager";
+      pager.hidden = true;
+      box.parentNode.insertBefore(pager, box.nextSibling);
+    } else if (pager.previousElementSibling !== box) {
+      box.parentNode.insertBefore(pager, box.nextSibling);
+    }
+    if (!pager.__insBound) {
+      pager.__insBound = true;
+      pager.addEventListener("click", function (ev) {
+        var t = ev.target;
+        var b = t && t.closest ? t.closest("[data-ins-page]") : null;
+        if (!b || !pager.contains(b) || b.disabled) return;
+        var v = b.getAttribute("data-ins-page");
+        var total = (INS.data && INS.data.sessions || []).length;
+        var ps = Number(INS.pageSize) || 12;
+        var tp = Math.max(1, Math.ceil(total / ps));
+        var cur = Number(INS.page) || 1;
+        var next = cur;
+        if (v === "prev") next = Math.max(1, cur - 1);
+        else if (v === "next") next = Math.min(tp, cur + 1);
+        else {
+          var n = parseInt(v, 10);
+          if (n >= 1 && n <= tp) next = n;
+        }
+        // 手动翻页时记住当前聚焦 sid，避免后续重绘又被拉回聚焦页
+        if (INS.sid) INS._autoPageSid = INS.sid;
+        INS.page = next;
+        renderInsights();
+        var ib = $("#insCards");
+        if (ib) ib.scrollTop = 0;
+      });
+    }
+    return pager;
+  }
+
+  function renderInsPager(total) {
+    var pager = ensureInsPager();
+    if (!pager) return;
+    var ps = Number(INS.pageSize) || 12;
+    if ([12, 24, 48].indexOf(ps) < 0) { ps = 12; INS.pageSize = 12; }
+    if (!total || total < 0) {
+      INS.page = 1;
+      pager.hidden = true;
+      if (pager.innerHTML) { pager.innerHTML = ""; pager.__lastHtml = ""; }
+      enhanceSelectsIn(pager);
+      return;
+    }
+    var totalPages = Math.max(1, Math.ceil(total / ps));
+    var cur = Number(INS.page) || 1;
+    cur = Math.max(1, Math.min(totalPages, cur));
+    INS.page = cur;
+    pager.hidden = false;
+
+    var nums = [];
+    if (totalPages <= 7) {
+      for (var i = 1; i <= totalPages; i++) nums.push(i);
+    } else {
+      var seen = {};
+      [1, totalPages].forEach(function (n) { seen[n] = true; });
+      for (var p = cur - 2; p <= cur + 2; p++) if (p >= 1 && p <= totalPages) seen[p] = true;
+      nums = Object.keys(seen).map(Number).sort(function (a, b) { return a - b; });
+    }
+    var pageBtns = "";
+    for (var k = 0; k < nums.length; k++) {
+      if (k > 0 && nums[k] - nums[k - 1] > 1) {
+        if (nums[k] - nums[k - 1] === 2) {
+          var mid = nums[k] - 1;
+          pageBtns += '<button type="button" class="ins-pager-btn" data-ins-page="' + mid + '">' + mid + "</button>";
+        } else {
+          pageBtns += '<span class="ins-pager-ellipsis" aria-hidden="true">…</span>';
+        }
+      }
+      var on = nums[k] === cur;
+      pageBtns += '<button type="button" class="ins-pager-btn' + (on ? " is-on" : "") + '" data-ins-page="' + nums[k] + '"' +
+        (on ? ' aria-current="page"' : "") + ">" + nums[k] + "</button>";
+    }
+
+    var selHtml = '<select class="select slim" id="insPageSize" aria-label="每页显示条数">' +
+      [12, 24, 48].map(function (n) {
+        return '<option value="' + n + '"' + (n === ps ? " selected" : "") + ">" + n + " 条/页</option>";
+      }).join("") + "</select>";
+    var html = '<span class="ins-pager-info">共 ' + total + " 个 · 第 " + cur + " / " + totalPages + " 页</span>" +
+      '<div class="ins-pager-btns">' +
+      '<button type="button" class="ins-pager-btn ins-pager-nav" data-ins-page="prev"' + (cur <= 1 ? " disabled" : "") + ">上一页</button>" +
+      pageBtns +
+      '<button type="button" class="ins-pager-btn ins-pager-nav" data-ins-page="next"' + (cur >= totalPages ? " disabled" : "") + ">下一页</button>" +
+      '<span class="ins-pager-size">' + selHtml + "</span>" +
+      "</div>";
+
+    if (pager.__lastHtml !== html) {
+      // 下拉弹层展开时先不重建 DOM，避免后台轮询把用户正在选的每页条数弹层关掉
+      if (typeof CSEL !== "undefined" && CSEL.open && pager.contains(CSEL.open.sel)) return;
+      var hadFocus = !!(pager.contains && pager.contains(document.activeElement));
+      pager.innerHTML = html;
+      pager.__lastHtml = html;
+      enhanceSelectsIn(pager);
+      if (hadFocus) {
+        var nb = pager.querySelector(".csel-btn");
+        if (nb && nb.focus) nb.focus();
+      }
+    } else {
+      enhanceSelectsIn(pager);
+    }
   }
 
   function renderInsights() {
@@ -4593,31 +4896,57 @@
     if (rpEnd && rpEnd !== document.activeElement) rpEnd.value = r.end || "";
     syncRangePresets(r);
     var bucketNote = bucketed.unit === "month" ? "范围较长，已按月聚合。" : (bucketed.unit === "week" ? "范围较长，已按周聚合（每根柱为该周合计）。" : "");
-    if (hasStackFields(daily)) {
+    var stackOk = hasStackFields(daily);
+    if (stackOk) {
       $("#insChart").innerHTML = insStackSvg(daily);
       var sr = stackRows(daily);
-      var sIn = 0, sOut = 0, sCache = 0;
-      sr.forEach(function (x) { sIn += x.input; sOut += x.output; sCache += x.cached; });
-      $("#insChartHint").textContent = "柱内自下而上为新增输入 / 缓存命中 / 输出，柱高为当日计费 Token 合计。" + bucketNote +
-        (sIn > 0 ? "范围内缓存命中 " + pct(sCache / sIn, 1) + "（" + compact(sCache) + " / " + compact(sIn) + " 输入），输出 " + compact(sOut) + "。" : "");
+      var sFresh = 0, sIn = 0, sOut = 0, sCache = 0, sTotal = 0;
+      sr.forEach(function (x) { sFresh += x.fresh; sIn += x.input; sOut += x.output; sCache += x.cached; sTotal += x.total; });
+      var cacheShare = sTotal > 0 ? sCache / sTotal : 0, outShare = sTotal > 0 ? sOut / sTotal : 0;
+      var descText = "柱内自下而上为新增输入 / 缓存命中 / 输出，柱高为当日计费 Token 合计。" + bucketNote;
+      var fullHint = descText + (sIn > 0 ? "范围内缓存命中占输入 " + pct(sCache / sIn, 1) + "（" + compact(sCache) + " / " + compact(sIn) + " 输入）。" : "");
+      var hintEl = $("#insChartHint");
+      hintEl.className = "hint hint-caps";
+      hintEl.title = fullHint;
+      hintEl.innerHTML = '<div class="hint-pill-row">' +
+        '<span class="hint-pill">总计 <b>' + esc(compact(sTotal)) + "</b></span>" +
+        '<span class="hint-pill">缓存命中 <b>' + esc(pct(cacheShare, 1)) + "</b></span>" +
+        '<span class="hint-pill">输出 <b>' + esc(compact(sOut)) + "</b></span></div>" +
+        '<div class="hint-desc" title="' + esc(fullHint) + '">' + esc(descText) + "</div>";
+      var lgStackEl = $("#insLegendStack");
+      if (lgStackEl) {
+        var segSums = { fresh: sFresh, cached: sCache, output: sOut };
+        lgStackEl.innerHTML = STACK_SEGMENTS.map(function (sg, idx) {
+          return '<span class="legend lg-pill"><i class="lg seg-' + (idx === 0 ? "fresh" : (idx === 1 ? "cache" : "out")) +
+            '" style="background:' + sg.color + '"></i><span>' + sg.name + '</span> <b class="lg-pill-pct">' +
+            esc(pct(sTotal > 0 ? segSums[sg.key] / sTotal : 0, 1)) + "</b></span>";
+        }).join("");
+      }
     } else {
       $("#insChart").innerHTML = insChartSvgLegacy(daily);
-      $("#insChartHint").textContent = "按每次模型请求的发起日期归集；两根柱各自按自身最大值归一化，便于看趋势而非绝对比例。" + bucketNote;
+      var hintLegacy = $("#insChartHint");
+      hintLegacy.className = "hint";
+      hintLegacy.removeAttribute("title");
+      hintLegacy.textContent = "按每次模型请求的发起日期归集；两根柱各自按自身最大值归一化，便于看趋势而非绝对比例。" + bucketNote;
     }
     var lgStack = $("#insLegendStack"), lgLegacy = $("#insLegendLegacy");
-    if (lgStack) lgStack.hidden = !hasStackFields(daily);
-    if (lgLegacy) lgLegacy.hidden = hasStackFields(daily);
+    if (lgStack) lgStack.hidden = !stackOk;
+    if (lgLegacy) lgLegacy.hidden = stackOk;
     var cTitle = $("#insChartTitle");
-    if (cTitle) cTitle.textContent = hasStackFields(daily) ? "Token 构成" : "用量分布";
+    if (cTitle) cTitle.textContent = stackOk ? "Token 构成" : "用量分布";
+    if (cTitle && cTitle.parentNode) cTitle.parentNode.classList.add("ins-chart-head");
 
     // 构成
     var comp = d.composition || [];
-    $("#insRing").innerHTML = ringSvg(comp, 152, 20, { value: compact(k.total), label: "计费 Token" });
+    $("#insRing").innerHTML = ringSvg(comp, 158, 21, { value: compact(k.total), label: "计费 Token" });
     $("#insCompLegend").innerHTML = comp.map(function (it, i) {
       return '<div class="lg-row"><span class="lg-dot" style="background:' + COMP_COLORS[i % 7] + '"></span>' +
-        '<span class="lg-name">' + esc(it.label) + '</span><span class="lg-share">' + pct(it.share) + "</span>" +
+        '<span class="lg-name" title="' + esc(it.label) + '">' + esc(it.label) + '</span><span class="lg-share">' + pct(it.share) + "</span>" +
         '<span class="lg-val">' + compact(it.value) + "</span></div>";
     }).join("");
+    var ringWrap = $("#insRing"), compCard = ringWrap && ringWrap.closest ? ringWrap.closest(".card") : null;
+    var compHintEl = compCard && compCard.querySelector(".ins-comp + .hint");
+    if (compHintEl) { compHintEl.classList.add("comp-bottom-hint"); compHintEl.title = compHintEl.textContent; }
     var miss = Number(d.comp_missing_tokens || 0);
     $("#insCompNote").textContent = miss > 0 && k.total
       ? "覆盖 " + pct(1 - miss / k.total, 0)
@@ -4647,35 +4976,109 @@
     syncMoreBtn("tool", (t.tools || []).length, tt.tools);
     syncMoreBtn("cmd", (t.cmds || []).length, tt.cmds);
 
-    // 会话卡片
+    // 会话卡片（按页切片后再渲染；聚焦会话自动落到所在页）
     var cards = d.sessions || [];
+    // #insSessCount 按契约保持显示未合并的会话总数
     $("#insSessCount").textContent = (d.sessions_total || cards.length) + " 个";
     var box = $("#insCards");
+    var pageSize = Number(INS.pageSize) || 12;
+    if ([12, 24, 48].indexOf(pageSize) < 0) pageSize = 12;
+
+    // 合并相同对话（默认开启）：按血缘 logical_id 分组，代表卡优先取原主人，副本点击展开
+    var famByRep = {}, paginateList = cards;
+    if (INS.mergeDup) {
+      var groupsByLid = {}, famOrder = [];
+      cards.forEach(function (c) {
+        var lid = String(c.lid || "");
+        if (!lid) { famOrder.push({ single: c }); return; }
+        if (!groupsByLid[lid]) { groupsByLid[lid] = []; famOrder.push({ lid: lid }); }
+        groupsByLid[lid].push(c);
+      });
+      paginateList = [];
+      famOrder.forEach(function (item) {
+        if (item.single) { paginateList.push(item.single); return; }
+        var members = groupsByLid[item.lid];
+        var rep = null, mi;
+        for (mi = 0; mi < members.length; mi++) { if (members[mi].origin_sid && String(members[mi].id) === String(members[mi].origin_sid)) { rep = members[mi]; break; } }
+        if (!rep) for (mi = 0; mi < members.length; mi++) { if (members[mi].is_owner) { rep = members[mi]; break; } }
+        if (!rep) for (mi = 0; mi < members.length; mi++) { if (!members[mi].is_clone) { rep = members[mi]; break; } }
+        if (!rep) rep = members[0];
+        var dups = [];
+        for (mi = 0; mi < members.length; mi++) if (String(members[mi].id) !== String(rep.id)) dups.push(members[mi]);
+        var isOrigin = !!(rep && ((rep.origin_sid && String(rep.id) === String(rep.origin_sid)) || !rep.is_clone));
+        famByRep[String(rep.id)] = { lid: item.lid, dups: dups, isOrigin: isOrigin };
+        paginateList.push(rep);
+      });
+      INS._famByRep = famByRep;
+    } else {
+      INS._famByRep = {};
+    }
+
+    if (cards.length) {
+      var focusKey = INS.focus || (INS.sid && INS._autoPageSid !== INS.sid ? INS.sid : "");
+      if (focusKey) {
+        var fIdx = -1, fj;
+        for (fj = 0; fj < paginateList.length; fj++) {
+          var pc = paginateList[fj];
+          if (String(pc.id) === String(focusKey)) { fIdx = fj; break; }
+          var fmeta = famByRep[String(pc.id)];
+          if (fmeta && fmeta.dups.some(function (dc) { return String(dc.id) === String(focusKey); })) {
+            // 聚焦目标是副本：自动展开该组，保证聚焦卡在本页可见
+            INS.expandedLids[fmeta.lid] = true;
+            fIdx = fj; break;
+          }
+        }
+        if (fIdx < 0) { for (var fj2 = 0; fj2 < paginateList.length; fj2++) { if (paginateList[fj2].focus) { fIdx = fj2; break; } } }
+        if (fIdx >= 0) {
+          INS.page = Math.floor(fIdx / pageSize) + 1;
+          INS._autoPageSid = focusKey;
+        }
+      }
+    }
+    renderInsPager(paginateList.length);
+    var slice = paginateList.slice((INS.page - 1) * pageSize, INS.page * pageSize);
+    var renderSlice = [];
+    slice.forEach(function (c) {
+      renderSlice.push(c);
+      var fm = INS.mergeDup ? famByRep[String(c.id)] : null;
+      if (fm && INS.expandedLids[fm.lid]) {
+        fm.dups.forEach(function (dc) { renderSlice.push(Object.assign({}, dc, { __dupChild: true })); });
+      }
+    });
     if (!cards.length) {
       box.innerHTML = "";
       $("#insEmpty").hidden = false;
     } else {
       $("#insEmpty").hidden = true;
       if (INS.group) {
-        var groups = {}, order = [];
+        var fullGroups = {}, groups = {}, order = [];
         cards.forEach(function (c) {
+          var g0 = c.workspace || "未记录工作区";
+          (fullGroups[g0] = fullGroups[g0] || []).push(c);
+        });
+        renderSlice.forEach(function (c) {
           var g = c.workspace || "未记录工作区";
           if (!groups[g]) { groups[g] = []; order.push(g); }
           groups[g].push(c);
         });
         box.innerHTML = order.map(function (g) {
-          return '<div class="ins-group-title">' + esc(g) + " · " + groups[g].length + " 个会话</div>" +
+          var cnt = fullGroups[g] ? fullGroups[g].length : groups[g].length;
+          var label = esc(g) + " · " + cnt + " 个会话" + (groups[g].length !== cnt ? "（本页 " + groups[g].length + " 个）" : "");
+          return '<div class="ins-group-title">' + label + "</div>" +
             groups[g].map(insCardHtml).join("");
         }).join("");
       } else {
-        box.innerHTML = cards.map(insCardHtml).join("");
+        box.innerHTML = renderSlice.map(insCardHtml).join("");
       }
       // 恢复上次展开的会话：刷新 / 定时重拉都不再把展开状态冲掉
-      if (INS.openSids) {
+      if (INS.openSids || INS.sid) {
         var openCards = box.querySelectorAll(".ins-card");
         for (var oi = 0; oi < openCards.length; oi++) {
           var osid = String(openCards[oi].getAttribute("data-ins-sid") || "");
-          if (osid && INS.openSids[osid]) openCards[oi].classList.add("open");
+          if (!osid) continue;
+          if (INS.openSids && INS.openSids[osid]) openCards[oi].classList.add("open");
+          // 聚焦 sid 在后台刷新后仍保留品牌高亮描边，不被 innerHTML 重绘冲掉
+          if (INS.sid && osid === String(INS.sid)) openCards[oi].classList.add("focus");
         }
       }
       if (INS.focus) {
@@ -4686,11 +5089,20 @@
         if (target) {
           target.classList.add("open", "focus");
           INS.openSids[want] = true;
-          if (target.scrollIntoView) target.scrollIntoView({ block: "center" });
-        } else {
+          // 先在 #insCards 内滚动框里把聚焦卡露出来，再视情况滚动外层窗口
+          var br = box.getBoundingClientRect(), tr = target.getBoundingClientRect();
+          if (tr.top < br.top + 6 || tr.bottom > br.bottom - 6) {
+            box.scrollTop = Math.max(0, box.scrollTop + (tr.top - br.top) - Math.max(0, (br.height - tr.height) / 2));
+          }
+          var vr = target.getBoundingClientRect();
+          if ((vr.top < 64 || vr.bottom > window.innerHeight) && target.scrollIntoView) {
+            target.scrollIntoView({ block: "center", behavior: "auto" });
+          }
+          INS.focus = "";
+        } else if (!INS.pending) {
           showToast("没能在这个范围内找到该会话，可放宽时间范围后再试。", "info");
+          INS.focus = "";
         }
-        INS.focus = "";
       } else if (INS.openFirst) {
         var fc = box.querySelector(".ins-card");
         if (fc) fc.classList.add("open");
@@ -4724,7 +5136,7 @@
       Object.keys(INS.openSids || {}).forEach(function (k) { if (INS.openSids[k]) open.push(k); });
       if (open.length > 60) open = open.slice(-60);
       localStorage.setItem(INS_VIEW_KEY, JSON.stringify({
-        sort: INS.sort || "recent", group: !!INS.group, search: INS.search || "",
+        sort: INS.sort || "recent", group: !!INS.group, mergeDup: INS.mergeDup !== false, search: INS.search || "",
         skill: INS.skill || "", tool: INS.tool || "", cmd: INS.cmd || "", uid: INS.uid || "",
         day: INS.day || "", calMonth: INS.calMonth || "", more: INS.more || {},
         open: open, scrollY: Math.round(window.scrollY || 0), ts: Date.now()
@@ -4743,6 +5155,7 @@
     if (!v) return;
     if (v.sort) INS.sort = String(v.sort);
     if (v.group) INS.group = true;
+    if (v.mergeDup === false) INS.mergeDup = false;
     ["search", "skill", "tool", "cmd", "uid"].forEach(function (k) {
       if (v[k]) INS[k] = String(v[k]);
     });
@@ -5121,6 +5534,7 @@
     INS.calMonth = opts.calMonth || end.slice(0, 7);
     INS.calPick = false;
     if (!opts.keepSid) INS.sid = "";
+    INS.page = 1;
     insSaveRange();
     loadInsights();
   }
@@ -5136,6 +5550,7 @@
     if (opts.calMonth) INS.calMonth = opts.calMonth;
     INS.calPick = false;
     if (!opts.keepSid) INS.sid = "";
+    INS.page = 1;
     insSaveRange();
     loadInsights();
   }
@@ -5195,6 +5610,7 @@
     INS.beforeDay = null;
     INS.day = "";
     INS.sid = "";
+    INS.page = 1;
     if (snap && (snap.all || (snap.start && snap.end))) {
       if (snap.all) { INS.all = true; INS.start = ""; INS.end = ""; }
       else { INS.all = false; INS.start = snap.start; INS.end = snap.end; }
@@ -5207,6 +5623,7 @@
   }
 
   function insClear(key) {
+    INS.page = 1;
     if (key === "all") {
       INS.skill = INS.tool = INS.cmd = INS.search = "";
       var si = $("#insSearch");
@@ -5383,10 +5800,22 @@
       var kind = row.getAttribute("data-ins-kind"), key = row.getAttribute("data-ins-key");
       INS[kind] = INS[kind] === key ? "" : key;
       INS.sid = "";
+      INS.page = 1;
       if (INS.tab !== "sessions") setInsTab("sessions");
       loadInsights();
       return;
     }
+    var famToggle = t.closest("[data-ins-toggle-family]");
+    if (famToggle) {
+      var flid = famToggle.getAttribute("data-ins-toggle-family") || "";
+      if (flid) {
+        if (INS.expandedLids[flid]) delete INS.expandedLids[flid];
+        else INS.expandedLids[flid] = true;
+        renderInsights();
+      }
+      return;
+    }
+
     var card = t.closest(".ins-card");
     if (card) {
       if (t.closest(".ins-prompt") || t.closest(".ins-card-actions")) return;
@@ -5419,9 +5848,17 @@
   document.addEventListener("change", function (ev) {
     var t = ev.target;
     if (!t) return;
-    if (t.id === "insScope") { INS.uid = t.value || ""; INS.sid = ""; INS.calCache = {}; loadInsights(); }
-    else if (t.id === "insSort") { INS.sort = t.value || "recent"; loadInsights(); }
-    else if (t.id === "insGroup") { INS.group = !!t.checked; renderInsights(); }
+    if (t.id === "insScope") { INS.uid = t.value || ""; INS.sid = ""; INS.calCache = {}; INS.page = 1; loadInsights(); }
+    else if (t.id === "insSort") { INS.sort = t.value || "recent"; INS.page = 1; loadInsights(); }
+    else if (t.id === "insGroup") { INS.group = !!t.checked; INS.page = 1; renderInsights(); }
+    else if (t.id === "insMergeDup") { INS.mergeDup = !!t.checked; INS.page = 1; insSaveView(); renderInsights(); }
+    else if (t.id === "insPageSize") {
+      var psv = Number(t.value) || 12;
+      INS.pageSize = [12, 24, 48].indexOf(psv) >= 0 ? psv : 12;
+      INS.page = 1;
+      if (INS.sid) INS._autoPageSid = INS.sid;
+      renderInsights();
+    }
     else if (t.id === "calYearSel") {
       INS.calPickYear = Number(t.value) || 0;
       // 切年只更新面板里的月份按钮，不改动当前月份数据
@@ -5525,6 +5962,7 @@
       INS.timer = setTimeout(function () {
         INS.search = si.value || "";
         INS.sid = "";
+        INS.page = 1;
         loadInsights();
       }, 260);
     });
@@ -5608,6 +6046,7 @@
         if (v) INS[k] = v;
       });
       if (q.get("ins_group") === "1") INS.group = true;
+      if (q.get("ins_merge") === "0") INS.mergeDup = false;
       if (q.get("ins_open") === "1") INS.openFirst = true;
       if (q.get("sid")) { INS.sid = q.get("sid"); INS.focus = q.get("sid"); }
       if (q.get("ins_more")) {
@@ -5619,6 +6058,8 @@
       if (so && INS.sort) so.value = INS.sort;
       var gp = $("#insGroup");
       if (gp) gp.checked = !!INS.group;
+      var md = $("#insMergeDup");
+      if (md) md.checked = INS.mergeDup !== false;
     } catch (e) {}
   })();
 
@@ -5683,7 +6124,7 @@
         else if (MG.tab === "history") { MG.batches = null; loadBatches(true); }
         else if (state.fromUid) loadSessions(state.fromUid, true);
       }
-      loadState({ force: true });
+      loadState({ force: true, refresh: true });
       return;
     }
     if (act.indexOf("mg_") === 0 || act === "sess_invert" || act === "sess_clear" || act.indexOf("relay_pick_") === 0 || act === "relay_go_groups") {
@@ -6188,9 +6629,11 @@
   /* ---------- 初始化 ---------- */
   enhanceAllSelects();
   watchCharts();
+  ensureUsageUi();
   try {
-    var savedDays = Number(localStorage.getItem("wbt-days"));
-    if ([7, 14, 30].indexOf(savedDays) >= 0) state.days = savedDays;
+    // 统计范围默认天数由「设置 → 通用 → 默认统计时间」决定；清理旧版永久 localStorage 记忆避免覆盖默认配置
+    localStorage.removeItem("wbt-days");
+    state.days = 30;
     var savedSort = localStorage.getItem("wbt-sess-sort");
     if (savedSort === "title" || savedSort === "time") state.sort = savedSort;
     var savedScope = localStorage.getItem("wbt-scope");
@@ -6208,15 +6651,29 @@
     var qs = new URLSearchParams(window.location.search);
     initView = qs.get("view") || localStorage.getItem("wbt-view") || "overview";
     if (qs.get("scope")) state.scope = qs.get("scope");
+    var qDays = Number(qs.get("days"));
+    if ([7, 14, 30].indexOf(qDays) >= 0) { state.days = qDays; state._daysFromUrl = true; state._daysTouched = true; }
     if (qs.get("from")) state.fromUid = qs.get("from");
     if (qs.get("to")) state.toName = qs.get("to");
     if (qs.get("sel")) { state.pendingSelect = qs.get("sel"); state.pendingUid = qs.get("from") || ""; }
     if (qs.get("mtab") && ["workbench", "ledger", "groups", "history"].indexOf(qs.get("mtab")) >= 0) MG.tab = qs.get("mtab");
-    var itab0 = qs.get("itab") || localStorage.getItem("wbt-ins-tab") || "sessions";
+    var itab0 = qs.get("itab") || (qs.get("sid") ? "sessions" : localStorage.getItem("wbt-ins-tab")) || "sessions";
     INS.tab = itab0 === "charts" ? "charts" : "sessions";
     if (qs.get("passport")) MG.pendingPassport = qs.get("passport");
     if (qs.get("tab") === "recent" || qs.get("tab") === "top") state.convTab = qs.get("tab");
   } catch (e) {}
+  $$("#daysSeg .seg-btn").forEach(function (b) {
+    b.classList.toggle("active", Number(b.getAttribute("data-days")) === state.days);
+  });
+  window.addEventListener("wbt-settings-saved", function (ev) {
+    var cfg = ev && ev.detail && ev.detail.config;
+    var dsd = cfg ? Number(cfg.default_stats_days) : 0;
+    if ([7, 14, 30].indexOf(dsd) >= 0) {
+      state._daysFromUrl = false;
+      if (state.view === "overview" && state.days !== dsd) setDays(dsd, { fromCfg: true });
+      else state._daysTouched = false;
+    }
+  });
   setView(initView);
   applyInsTab();
   if (MG.pendingPassport) {

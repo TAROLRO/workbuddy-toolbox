@@ -268,10 +268,11 @@
 #stGuideMask .g-preview-note { margin: 10px 0 0; font-size: 11.5px; color: var(--text-3); line-height: 1.6; }
 #stGuideMask .g-finish-tip { margin-top: 14px; font-size: 12px; color: var(--text-3); line-height: 1.6; }
 
-#stMask .st-share-card { padding: 14px 16px; background: var(--surface); border-radius: 14px; }
-#stMask .st-share-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
-#stMask .st-share-head .st-sec-title { font-size: 14px; margin: 0; }
-#stMask .st-share-status { margin: 8px 0 14px; font-size: 12.5px; color: var(--text-2); line-height: 1.6; }
+/* 注意：必须写成 .st-card.st-share-card 双类优先级 (1,2,0)，否则会被后面的 #stMask .st-card { padding: 0 14px } 覆盖导致按钮顶边框 */
+#stMask .st-card.st-share-card { padding: 14px 16px 16px; background: var(--surface); border-radius: 12px; }
+#stMask .st-share-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: nowrap; }
+#stMask .st-share-head .st-sec-title { font-size: 13.5px; margin: 0; }
+#stMask .st-share-status { margin: 6px 0 12px; font-size: 12px; color: var(--text-3); line-height: 1.5; }
 #stMask .st-share-grid { display: grid; grid-template-columns: 1.4fr 1fr; gap: 12px; }
 #stMask .st-field-label { display: block; font-size: 12px; color: var(--text-2); margin-bottom: 6px; }
 #stMask .st-sel-wrap, #stMask .st-sel-wrap .csel { width: 100%; }
@@ -326,12 +327,13 @@
   flex: none;
   display: flex;
   align-items: center;
-  justify-content: space-between;
+  justify-content: flex-end;
   gap: 12px;
   padding: 12px 22px;
   border-top: 1px solid var(--line);
   background: var(--surface);
 }
+#stMask .st-foot .st-close-bottom { margin-left: auto; }
 #stMask .st-hint { font-size: 12px; color: var(--brand-ink); line-height: 1.5; }
 #stMask .st-placeholder { padding: 4px 0 12px; }
 
@@ -385,26 +387,66 @@
 #stMask .st-ver-pill { display: inline-flex; align-items: center; padding: 1px 8px; border-radius: 999px; background: var(--surface); color: var(--brand-ink); border: 1px solid var(--brand); font-size: 12px; font-weight: 650; }
 #stMask .st-ver-old { font-size: 12px; font-weight: 500; color: var(--text-3); }
 #stMask .st-update-ops { margin-top: 10px; display: flex; align-items: center; gap: 12px; flex-wrap: wrap; }
+#stMask .st-update-primary-ops { margin-top: 12px; }
+#stMask .st-update-primary-ops #stDoUpdateBtn { font-weight: 600; min-height: 34px; padding: 0 16px; }
+#stMask .st-update-secondary-ops { margin-top: 12px; padding-top: 10px; border-top: 1px dashed var(--line-strong); }
+#stMask .st-update-noauto { margin-top: 8px; font-size: 12px; color: var(--text-2); line-height: 1.6; }
+#stMask .st-update-confirm {
+  margin-top: 12px; padding: 11px 12px; border-radius: 10px;
+  background: var(--surface); border: 1px solid var(--brand-line);
+}
+#stMask .st-update-confirm-txt { margin: 0; font-size: 12px; color: var(--text-2); line-height: 1.65; }
+#stMask .st-update-confirm-ops { margin-top: 10px; display: flex; align-items: center; gap: 10px; flex-wrap: wrap; }
+#stMask .st-update-loading-txt { display: flex; align-items: center; gap: 10px; color: var(--text); font-weight: 500; line-height: 1.6; }
+#stMask .st-update-reload-row { margin-top: 10px; display: flex; align-items: center; gap: 10px; }
+#stMask .st-apply-err { margin-top: 10px; }
+#stMask .st-autostart-card { padding: 0 14px; }
+#stMask .st-autostart-card .st-row-desc { color: var(--text-2); font-size: 12px; margin-top: 5px; }
 #stMask .st-update-tip { margin-top: 8px; font-size: 11.5px; color: var(--text-2); line-height: 1.55; }
 #stMask .st-update-time { margin-top: 6px; font-size: 11px; color: var(--text-3); text-align: right; }
 
-/* 左侧入口按钮（ID 作用域，无全局污染） */
+/* 默认统计时间胶囊分段（通用页） */
+#stMask .st-dsd-card { padding: 0 14px; }
+#stMask .st-dsd-seg { flex: none; height: 32px; padding: 3px; border-radius: 10px; }
+#stMask .st-dsd-seg .seg-btn { height: 24px; padding: 0 13px; font-size: 12px; border-radius: 7px; }
+#stMask .st-dsd-seg .seg-btn.active { background: var(--brand-soft); color: var(--brand-ink); font-weight: 600; box-shadow: 0 0 0 1px var(--brand-line); }
+
+/* 点击版本号跳转后高亮检查更新卡 */
+#stMask .st-update-card { transition: box-shadow .2s ease, border-color .2s ease; }
+#stMask .st-update-card.st-update-flash { border-color: var(--brand); box-shadow: 0 0 0 3px var(--brand-soft), 0 0 0 1px var(--brand); }
+
+/* 左侧入口按钮（紧凑设置按钮 + 右侧版本号/更新徽标） */
 .side-settings-bar { display: flex; align-items: center; justify-content: space-between; gap: 8px; width: 100%; }
-.side-settings-bar .side-ver { font-size: 11px; color: var(--text-3); font-variant-numeric: tabular-nums; white-space: nowrap; flex: none; padding-right: 2px; }
+.side-settings-bar .side-ver {
+  font-size: 11px; color: var(--text-3); font-variant-numeric: tabular-nums; white-space: nowrap; flex: none;
+  display: inline-flex; align-items: center; gap: 4px; padding: 4px 6px; border-radius: 7px; cursor: pointer;
+  border: 1px solid transparent; transition: border-color .15s ease, transform .15s ease;
+}
+.side-settings-bar .side-ver:hover { color: var(--brand-ink); background: var(--surface-2); border-color: var(--line); }
+.side-settings-bar .side-ver .ver-up-ic { display: none; flex: none; }
+.side-settings-bar .side-ver.has-update {
+  color: var(--brand-ink); font-weight: 650; background: var(--brand-soft); border-color: var(--brand-line);
+}
+.side-settings-bar .side-ver.has-update:hover { background: var(--brand-soft); border-color: var(--brand); }
+.side-settings-bar .side-ver.has-update .ver-up-ic { display: inline-block; }
+.side-settings-bar .side-ver .ver-up-tag {
+  display: inline-flex; align-items: center; font-size: 10px; font-weight: 650; line-height: 1;
+  padding: 2px 5px; border-radius: 5px; background: var(--brand); color: #fff; letter-spacing: .2px;
+}
 #openSettingsBtn {
   appearance: none;
-  flex: 1;
+  flex: 0 0 auto;
   display: inline-flex;
   align-items: center;
-  justify-content: flex-start;
-  gap: 8px;
-  min-height: 34px;
-  padding: 0 11px;
+  justify-content: center;
+  gap: 6px;
+  min-height: 30px;
+  padding: 0 10px;
   border: 1px solid var(--line);
-  border-radius: 10px;
+  border-radius: 9px;
   background: var(--surface);
   color: var(--text-2);
-  font-size: 12.5px;
+  font-size: 12px;
   font-weight: 500;
   cursor: pointer;
   transition: background .15s ease, color .15s ease, border-color .15s ease;

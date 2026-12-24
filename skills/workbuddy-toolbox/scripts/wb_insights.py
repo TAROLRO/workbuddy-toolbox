@@ -855,6 +855,93 @@ def _session_card(sid, agg, meta, fmeta, labels):
     }
 
 
+def lineage_db_path():
+    return os.environ.get("WORKBUDDY_LINEAGE_DB") or os.path.join(data_dir(), "lineage.db")
+
+
+def _attach_family_info(sessions_out, meta):
+    """为洞察会话卡附加血缘家族信息（只读 lineage.db，毫秒级、异常静默兜底）：
+
+    - lid: logical_id（同源副本共享同一个 logical_id；不在血缘库的普通会话为 ""，绝不按标题误合并）；
+    - is_clone: 是否为复制副本；
+    - origin_sid: 该家族「原主人」会话 sid（优先未被回收的非副本成员，按被克隆引用次数与最早创建时间选出）。
+    """
+    for c in sessions_out or []:
+        c.setdefault("lid", "")
+        c.setdefault("is_clone", False)
+        c.setdefault("origin_sid", "")
+
+    lpath = lineage_db_path()
+    if not os.path.isfile(lpath):
+        return sessions_out
+
+    by_sid = {}
+    try:
+        con = sqlite3.connect("file:%s?mode=ro" % lpath.replace("?", "%3F"), uri=True)
+        try:
+            for sid, lid, is_clone, cloned_from, recycled in con.execute(
+                "SELECT sid, logical_id, is_clone, cloned_from_sid, recycled_at FROM instance"
+            ).fetchall():
+                by_sid[str(sid)] = {
+                    "lid": str(lid or ""),
+                    "is_clone": bool(is_clone) or bool(cloned_from),
+                    "cloned_from": str(cloned_from or ""),
+                    "recycled": bool(recycled and str(recycled).strip()),
+                }
+            try:
+                for sid, lid in con.execute("SELECT sid, logical_id FROM family_alias").fetchall():
+                    s = str(sid)
+                    lid_s = str(lid or "")
+                    if s not in by_sid:
+                        by_sid[s] = {"lid": lid_s, "is_clone": False, "cloned_from": "", "recycled": False}
+                    elif lid_s and not by_sid[s]["lid"]:
+                        by_sid[s]["lid"] = lid_s
+            except sqlite3.Error:
+                pass
+        finally:
+            con.close()
+    except sqlite3.Error:
+        return sessions_out
+
+    fam_members = {}
+    for sid in (meta or {}).keys():
+        s = str(sid)
+        it = by_sid.get(s) or {}
+        lid = it.get("lid") or ""
+        if lid and not it.get("recycled"):
+            fam_members.setdefault(lid, []).append(s)
+
+    lid_origin = {}
+    for lid, sids in fam_members.items():
+        non_clones = [s for s in sids if not (by_sid.get(s) or {}).get("is_clone")]
+        pool = non_clones or sids
+        ref_cnt = {}
+        for s in sids:
+            cf = (by_sid.get(s) or {}).get("cloned_from") or ""
+            if cf:
+                ref_cnt[cf] = ref_cnt.get(cf, 0) + 1
+
+        def _rank(s):
+            cre = int((meta.get(s) or {}).get("created_at") or 0)
+            return (-ref_cnt.get(s, 0), cre or (10 ** 15), s)
+
+        lid_origin[lid] = sorted(pool, key=_rank)[0]
+
+    for c in sessions_out or []:
+        sid = str(c.get("id") or "")
+        it = by_sid.get(sid) or {}
+        lid = it.get("lid") or ""
+        origin_sid = lid_origin.get(lid) or (lid_origin.get(lid, "") if lid else "")
+        # 若原主人不在 meta（极端情况），回退同源成员里最早者；都没有则不设
+        if lid and not origin_sid:
+            origin_sid = sid if not it.get("is_clone") else ""
+        c["lid"] = lid
+        c["is_clone"] = bool(it.get("is_clone"))
+        c["origin_sid"] = origin_sid
+        c["is_owner"] = bool(origin_sid and sid == origin_sid)
+    return sessions_out
+
+
 def _parse_ymd(s):
     try:
         return datetime.strptime(str(s)[:10], "%Y-%m-%d").date()
@@ -1268,6 +1355,8 @@ def query(days=7, uid=None, day=None, skill=None, tool=None, cmd=None, search=No
         fcard = _session_card(focus_sid, fagg, meta, fmeta, labels)
         fcard["focus"] = True
         sessions_out = [fcard] + [c for c in sessions_out if c["id"] != focus_sid]
+
+    _attach_family_info(sessions_out, meta)
 
     accounts = {}
     for sid in set(list(meta.keys())):

@@ -18,6 +18,7 @@
 
 import argparse
 import contextlib
+import copy
 import glob
 import hashlib
 import io
@@ -38,13 +39,21 @@ from datetime import datetime
 from string import Template
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "1.6.0"
+VERSION = "1.6.1"
 # v1.6.0 省心共享配置向导：升级自 1.5.x 的用户引导完成/跳过后写 1.6.0，本版本不再重复弹
 GUIDE_VERSION = "1.6.0"
 
 _HELPER_LOCK = threading.Lock()
 _STATE_LOCK = threading.Lock()
 _STATE_CACHE = {"t": 0.0, "days": None, "data": None}
+_STATE_INFLIGHT_LOCK = threading.Lock()
+_STATE_INFLIGHT = {}
+# 本地用量与远程积分缓存（v1.6.1 性能修复：切 7/14/30 天不再重查积分接口、不再重复解析全部 JSONL）
+_TRANSCRIPT_CACHE = {}
+_TRANSCRIPT_CACHE_LOCK = threading.Lock()
+_REMOTE_FULL_CACHE = {"t": 0.0, "key": None, "items": None}
+_REMOTE_FULL_LOCK = threading.Lock()
+_REMOTE_FULL_TTL = 45.0
 _TOKEN_CACHE = {}
 _TOKEN_MEM_TTL = 600.0            # 进程内缓存有效期（秒）
 _TOKEN_SOFT_TTL = 6 * 3600.0      # expires_at 缺失时的磁盘软过期（秒）
@@ -2451,6 +2460,68 @@ def _find_transcripts(session_ids):
     return found
 
 
+def _transcript_token_records(path):
+    """按 (mtime_ns, size) 缓存单个会话 JSONL 的 Token 记录 [(ts, prompt, completion, total), ...]。
+
+    规则与历史实现完全一致：含 toolbox-origin 的克隆文件只统计标记之后的记录；只取 providerData.rawUsage。
+    不在解析时过滤 cutoff_ms，以便后续任意 7/14/30 天切换都在内存中毫秒级完成。
+    """
+    try:
+        st = os.stat(path)
+        sig = (int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))), int(st.st_size))
+    except OSError:
+        return []
+    with _TRANSCRIPT_CACHE_LOCK:
+        hit = _TRANSCRIPT_CACHE.get(path)
+        if hit is not None and hit[0] == sig:
+            return hit[1]
+    origin_bytes_re = re.compile(rb'"type"\s*:\s*"toolbox-origin"')
+    recs = []
+    try:
+        with open(path, "rb") as bf:
+            raw_bytes = bf.read()
+        before_origin = bool(origin_bytes_re.search(raw_bytes))
+        for raw_line in raw_bytes.splitlines():
+            if before_origin:
+                if b'"toolbox-origin"' in raw_line:
+                    try:
+                        cand = json.loads(raw_line.decode("utf-8", "replace"))
+                        if isinstance(cand, dict) and cand.get("type") == "toolbox-origin":
+                            before_origin = False
+                    except ValueError:
+                        pass
+                continue
+            if b'"rawUsage"' not in raw_line:
+                continue
+            try:
+                obj = json.loads(raw_line.decode("utf-8", "replace"))
+            except ValueError:
+                continue
+            if not isinstance(obj, dict):
+                continue
+            ts = obj.get("timestamp")
+            if not isinstance(ts, (int, float)) or isinstance(ts, bool):
+                continue
+            pd = obj.get("providerData")
+            ru = pd.get("rawUsage") if isinstance(pd, dict) else None
+            if not isinstance(ru, dict):
+                continue
+            try:
+                p = int(ru.get("prompt_tokens") or 0)
+                c = int(ru.get("completion_tokens") or 0)
+                t = int(ru.get("total_tokens") or (p + c))
+            except (TypeError, ValueError):
+                p, c, t = 0, 0, 0
+            recs.append((float(ts), p, c, t))
+    except OSError:
+        recs = []
+    with _TRANSCRIPT_CACHE_LOCK:
+        if len(_TRANSCRIPT_CACHE) > 6000:
+            _TRANSCRIPT_CACHE.clear()
+        _TRANSCRIPT_CACHE[path] = (sig, recs)
+    return recs
+
+
 def _usage_from_rows(session_ids, titles, usage_rows, transcripts, days, account=None):
     """按给定会话集合统计积分消耗与 Token 用量（纯计算，不读盘）。"""
     cutoff_ms = int((time.time() - days * 86400) * 1000)
@@ -2482,62 +2553,22 @@ def _usage_from_rows(session_ids, titles, usage_rows, transcripts, days, account
             day = datetime.fromtimestamp(updated_at / 1000.0).strftime("%Y-%m-%d")
             day_bucket(day)["credits_used"] = round(day_bucket(day)["credits_used"] + total, 2)
 
-    # Token 用量：会话 jsonl 中带 providerData.rawUsage 的记录，按记录时间戳归日。
+    # Token 用量：会话 jsonl 中带 providerData.rawUsage 的记录，按记录时间戳归日（文件解析走 mtime 缓存）。
     # 克隆副本（E4）：toolbox-origin 标记之前的继承历史不计入 Token 统计，只统计克隆后的新增请求。
-    origin_bytes_re = re.compile(rb'"type"\s*:\s*"toolbox-origin"')
     for sid, path in transcripts.items():
         sid = str(sid)
         if sid not in ids:
             continue
-        is_clone_file = False
-        try:
-            with open(path, "rb") as bf:
-                tail = b""
-                while True:
-                    chunk = bf.read(262144)
-                    if not chunk:
-                        break
-                    data = tail + chunk
-                    if origin_bytes_re.search(data):
-                        is_clone_file = True
-                        break
-                    tail = data[-64:]
-        except OSError:
-            is_clone_file = False
-        before_origin = is_clone_file
-        try:
-            with open(path, "r", encoding="utf-8", errors="replace") as f:
-                for line in f:
-                    if before_origin:
-                        if '"toolbox-origin"' in line:
-                            try:
-                                cand = json.loads(line)
-                                if isinstance(cand, dict) and cand.get("type") == "toolbox-origin":
-                                    before_origin = False
-                            except ValueError:
-                                pass
-                        continue
-                    if '"rawUsage"' not in line:
-                        continue
-                    try:
-                        obj = json.loads(line)
-                    except ValueError:
-                        continue
-                    ts = obj.get("timestamp")
-                    if not isinstance(ts, (int, float)) or ts < cutoff_ms:
-                        continue
-                    pd = obj.get("providerData")
-                    ru = pd.get("rawUsage") if isinstance(pd, dict) else None
-                    if not isinstance(ru, dict):
-                        continue
-                    day = datetime.fromtimestamp(ts / 1000.0).strftime("%Y-%m-%d")
-                    b = day_bucket(day)
-                    b["tokens_prompt"] += int(ru.get("prompt_tokens") or 0)
-                    b["tokens_completion"] += int(ru.get("completion_tokens") or 0)
-                    b["tokens_total"] += int(ru.get("total_tokens") or (int(ru.get("prompt_tokens") or 0) + int(ru.get("completion_tokens") or 0)))
-                    b["model_records"] += 1
-        except OSError:
-            continue
+        recs = _transcript_token_records(path)
+        for ts, p, c, t in recs:
+            if ts < cutoff_ms:
+                continue
+            day = datetime.fromtimestamp(ts / 1000.0).strftime("%Y-%m-%d")
+            b = day_bucket(day)
+            b["tokens_prompt"] += p
+            b["tokens_completion"] += c
+            b["tokens_total"] += t
+            b["model_records"] += 1
 
     days_list = [by_day[d] for d in sorted(by_day.keys())]
     totals = {
@@ -6582,6 +6613,7 @@ DEFAULT_CONFIG = {
     # v1.6.0 共享圈与临时车道
     "share_new_account_policy": "ask",   # 新绑定账号共享策略：ask / auto / none
     "lane_protect_minutes": 30,          # 临时接管保护默认时长（5..240 分钟）
+    "default_stats_days": 30,            # 总览「统计范围」默认天数：7 / 14 / 30
     "share_circle_config": None,         # 规范化共享圈 dict；未配置/暂不自动共享为 None
 }
 
@@ -6638,6 +6670,9 @@ def load_config():
         lpm = raw.get("lane_protect_minutes")
         if isinstance(lpm, (int, float)) and not isinstance(lpm, bool) and 5 <= lpm <= 240:
             cfg["lane_protect_minutes"] = lpm
+        dsd = raw.get("default_stats_days")
+        if isinstance(dsd, (int, float)) and not isinstance(dsd, bool) and int(dsd) in (7, 14, 30):
+            cfg["default_stats_days"] = int(dsd)
         try:
             cfg["share_circle_config"] = _share().normalize_circle_config(raw.get("share_circle_config"))
         except Exception:  # noqa: BLE001
@@ -6691,6 +6726,11 @@ def save_settings_payload(payload):
             if not (isinstance(lpm, (int, float)) and not isinstance(lpm, bool) and 5 <= lpm <= 240):
                 raise ToolError("BAD_REQUEST", "临时保护时长需为 5~240 之间的数字（分钟）")
             cfg["lane_protect_minutes"] = lpm
+        if "default_stats_days" in src:
+            dsd = src["default_stats_days"]
+            if isinstance(dsd, bool) or str(dsd) not in ("7", "14", "30"):
+                raise ToolError("BAD_REQUEST", "默认统计时间只能是 7、14 或 30 天")
+            cfg["default_stats_days"] = int(dsd)
         for k in ("guide_done_version", "guide_snoozed_version"):
             if k in src and isinstance(src[k], str) and src[k]:
                 cfg[k] = src[k][:32]
@@ -6712,6 +6752,67 @@ UPDATE_REPO_OWNER = "TAROLRO"
 UPDATE_REPO_NAME = "workbuddy-toolbox"
 UPDATE_BRANCH = "main"
 _UPDATE_CHECK_LOCK = threading.Lock()
+# 左下角版本号更新徽标：后台守护线程只读检查（30 分钟过期），ui_state 永远只读内存快照、零阻塞
+_UPDATE_BADGE_LOCK = threading.Lock()
+_UPDATE_BADGE_TTL = 1800.0
+_UPDATE_BADGE = {
+    "t": 0.0,
+    "running": False,
+    "data": {"update_available": False, "latest_version": "", "current_version": VERSION, "checked_at": ""},
+}
+
+
+def _update_badge_default():
+    return {"update_available": False, "latest_version": "", "current_version": VERSION, "checked_at": ""}
+
+
+def _record_update_badge(res):
+    if not isinstance(res, dict) or not res.get("ok"):
+        return
+    try:
+        d = {
+            "update_available": bool(res.get("update_available")),
+            "latest_version": str(res.get("latest_version") or ""),
+            "current_version": str(res.get("current_version") or VERSION),
+            "checked_at": str(res.get("checked_at") or now_iso()),
+        }
+        with _UPDATE_BADGE_LOCK:
+            _UPDATE_BADGE["data"] = d
+            _UPDATE_BADGE["t"] = time.time()
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _update_badge_worker(initial_delay=0.0):
+    try:
+        if initial_delay and initial_delay > 0:
+            time.sleep(initial_delay)
+        r = check_update_payload({})
+        _record_update_badge(r)
+    except Exception:  # noqa: BLE001
+        pass
+    finally:
+        with _UPDATE_BADGE_LOCK:
+            _UPDATE_BADGE["running"] = False
+
+
+def _update_badge_cached():
+    with _UPDATE_BADGE_LOCK:
+        snap = dict(_UPDATE_BADGE.get("data") or _update_badge_default())
+        snap.setdefault("current_version", VERSION)
+        stale = (time.time() - float(_UPDATE_BADGE.get("t") or 0.0)) > _UPDATE_BADGE_TTL
+        if stale and not _UPDATE_BADGE.get("running") and os.environ.get("WORKBUDDY_TOOLBOX_NO_UPDATE_BG") != "1":
+            _UPDATE_BADGE["running"] = True
+            delay = 2.5 if float(_UPDATE_BADGE.get("t") or 0.0) <= 0 else 0.2
+            try:
+                threading.Thread(target=_update_badge_worker, args=(delay,), name="wbt-update-badge", daemon=True).start()
+            except Exception:  # noqa: BLE001
+                _UPDATE_BADGE["running"] = False
+        return snap
+_UPDATE_APPLY_LOCK = threading.Lock()
+_AUTOSTART_CACHE_LOCK = threading.Lock()
+_AUTOSTART_CACHE = {"t": 0.0, "data": None}
+_AUTOSTART_CACHE_TTL = 15.0
 
 
 def _ver_key(v):
@@ -6849,7 +6950,7 @@ def check_update_payload(payload=None):
             report = "本机 v%s 已高于 GitHub 最新版 v%s，无需更新" % (cur, latest)
         else:
             report = "已是最新版本（v%s）" % cur
-        return {
+        out = {
             "ok": True, "action": "settings_check_update", "report": report,
             "current_version": cur, "latest_version": latest,
             "update_available": update_available, "up_to_date": not update_available,
@@ -6857,9 +6958,12 @@ def check_update_payload(payload=None):
             "repo": "%s/%s" % (UPDATE_REPO_OWNER, UPDATE_REPO_NAME), "branch": UPDATE_BRANCH,
             "repo_url": repo_url,
             "commit_sha": (info.get("sha") or "")[:7], "commit_full_sha": info.get("sha") or "",
+            "can_auto_update": bool(_gh_exe()),
             "commit_message": info.get("message") or "", "commit_date": info.get("date") or "",
             "checked_at": now_iso(),
         }
+        _record_update_badge(out)
+        return out
     except ToolError as e:
         return e.to_dict()
     except subprocess.TimeoutExpired:
@@ -7099,11 +7203,8 @@ def _account_full(ctx, name, active, bound):
     return item
 
 
-def _collect_accounts_full(days=7):
-    """一次性读取「当前登录 + 全部绑定账号」的积分、签到与本机用量。
-
-    返回 (items, merged_usage, usage_error)。items 每项含 credits / checkin / usage。
-    """
+def _collect_remote_account_items():
+    """只采集各账号的远程积分/签到与状态（与统计天数无关），供 45 秒短缓存复用。"""
     reg = load_registry()
     cur_uid = current_uid()
     targets = []
@@ -7171,6 +7272,31 @@ def _collect_accounts_full(days=7):
             except Exception:  # noqa: BLE001
                 pass
         items.append(full)
+
+    return items, cur_uid
+
+
+def _collect_accounts_full(days=7, force_remote=False):
+    """一次性读取「当前登录 + 全部绑定账号」的积分、签到与本机用量。
+
+    返回 (items, merged_usage, usage_error)。items 每项含 credits / checkin / usage。
+    远程积分/签到与天数无关，做 45 秒缓存；切 7/14/30 天只重算本地用量（文件 mtime 缓存，毫秒级）。
+    """
+    cur_uid_for_key = current_uid() or ""
+    reg_for_key = load_registry()
+    key = (cur_uid_for_key, tuple(sorted(str(e.get("uid")) for e in reg_for_key.get("accounts", []) if e.get("uid"))))
+    items = None
+    now = time.time()
+    with _REMOTE_FULL_LOCK:
+        if (not force_remote) and _REMOTE_FULL_CACHE["items"] is not None and _REMOTE_FULL_CACHE["key"] == key and (now - _REMOTE_FULL_CACHE["t"]) < _REMOTE_FULL_TTL:
+            items = copy.deepcopy(_REMOTE_FULL_CACHE["items"])
+    if items is None:
+        raw_items, cur_uid = _collect_remote_account_items()
+        with _REMOTE_FULL_LOCK:
+            _REMOTE_FULL_CACHE["t"] = time.time()
+            _REMOTE_FULL_CACHE["key"] = key
+            _REMOTE_FULL_CACHE["items"] = copy.deepcopy(raw_items)
+        items = raw_items
 
     labels = {}
     for i in items:
@@ -8956,31 +9082,79 @@ def _ui_log(msg):
         pass
 
 
-def _invalidate_state_cache():
-    _STATE_CACHE["t"] = 0.0
-    _STATE_CACHE["days"] = None
-    _STATE_CACHE["data"] = None
-
-
-def ui_state(days=7):
-    # 页面定时刷新或多个标签页同时请求时，4 秒内复用同一份状态，避免重复解密与并发助手进程；
-    # 切换进行中（有未结束的操作）时不复用缓存，保证阶段进度及时可见
+def _invalidate_state_cache(clear_remote=False):
     with _STATE_LOCK:
-        now = time.time()
-        st = None
+        _STATE_CACHE["t"] = 0.0
+        _STATE_CACHE["days"] = None
+        _STATE_CACHE["data"] = None
+    if clear_remote:
+        with _REMOTE_FULL_LOCK:
+            _REMOTE_FULL_CACHE["t"] = 0.0
+            _REMOTE_FULL_CACHE["key"] = None
+            _REMOTE_FULL_CACHE["items"] = None
+        with _TRANSCRIPT_CACHE_LOCK:
+            _TRANSCRIPT_CACHE.clear()
+
+
+def ui_state(days=7, force_refresh=False):
+    # 页面定时刷新或多个标签页同时请求时，4 秒内复用同一份状态；
+    # 构建过程不持有 _STATE_LOCK（避免一个慢请求把其它天数的请求全部卡死排队）；
+    # 同一 days 并发请求通过 single-flight 合并为一次构建。
+    try:
+        days = int(days or 7)
+    except (ValueError, TypeError):
+        days = 7
+    if force_refresh:
+        _invalidate_state_cache(clear_remote=True)
+
+    def _cached_hit():
+        with _STATE_LOCK:
+            st = None
+            try:
+                st = read_switch_state()
+            except Exception:  # noqa: BLE001
+                st = None
+            switching = bool(st and st.get("stage") not in ("done", "failed"))
+            if (not switching) and _STATE_CACHE["data"] is not None and _STATE_CACHE["days"] == days and (time.time() - _STATE_CACHE["t"]) < 4.0:
+                return _STATE_CACHE["data"]
+        return None
+
+    hit = _cached_hit()
+    if hit is not None:
+        return hit
+
+    with _STATE_INFLIGHT_LOCK:
+        ev = _STATE_INFLIGHT.get(days)
+        if ev is None:
+            ev = threading.Event()
+            _STATE_INFLIGHT[days] = ev
+            leader = True
+        else:
+            leader = False
+    if not leader:
+        ev.wait(45.0)
+        hit = _cached_hit()
+        if hit is not None:
+            return hit
+
+    try:
+        data = _build_ui_state(days)
         try:
             st = read_switch_state()
         except Exception:  # noqa: BLE001
             st = None
-        switching = bool(st and st.get("stage") not in ("done", "failed"))
-        if (not switching) and _STATE_CACHE["data"] is not None and _STATE_CACHE["days"] == days and (now - _STATE_CACHE["t"]) < 4.0:
-            return _STATE_CACHE["data"]
-        data = _build_ui_state(days)
         data["switch_state"] = st
-        _STATE_CACHE["t"] = time.time()
-        _STATE_CACHE["days"] = days
-        _STATE_CACHE["data"] = data
+        with _STATE_LOCK:
+            _STATE_CACHE["t"] = time.time()
+            _STATE_CACHE["days"] = days
+            _STATE_CACHE["data"] = data
         return data
+    finally:
+        if leader:
+            with _STATE_INFLIGHT_LOCK:
+                if _STATE_INFLIGHT.get(days) is ev:
+                    del _STATE_INFLIGHT[days]
+            ev.set()
 
 
 def _build_ui_state(days=7):
@@ -9086,8 +9260,360 @@ def _build_ui_state(days=7):
     except Exception as e:  # noqa: BLE001
         _ui_log("lane_public in ui_state failed: %s" % short(e))
         data["share_lane"] = {"active": False, "error": short(e, 120)}
+    try:
+        data["autostart"] = _autostart_cached(force=False)
+    except Exception as e:  # noqa: BLE001
+        _ui_log("autostart in ui_state failed: %s" % short(e))
+        data["autostart"] = {
+            "enabled": False, "available": False,
+            "summary": "开机自启状态读取失败，请稍后重试", "tasks": [],
+        }
+    try:
+        data["update_badge"] = _update_badge_cached()
+    except Exception as e:  # noqa: BLE001
+        _ui_log("update_badge in ui_state failed: %s" % short(e))
+        data["update_badge"] = _update_badge_default()
     data["ok"] = True
     return data
+
+
+# ---------------------------------------------------------------------------
+# v1.6.1 开机自启真实开关（已存在任务 /Change /ENABLE|/DISABLE；缺失核心任务自动 /Create ONLOGON；绝不删除/Run/End/杀进程）
+# ---------------------------------------------------------------------------
+_AUTOSTART_CORE_TASKS = ("WorkBuddyToolbox-Web", "WorkBuddyToolbox-Daemon")
+_AUTOSTART_ALL_TASKS = ("WorkBuddyToolbox-Web", "WorkBuddyToolbox-Daemon", "WorkBuddyToolbox-AutoCheckin")
+
+
+def _autostart_fallback(msg="开机自启状态暂不可用"):
+    return {"enabled": False, "available": False, "summary": msg, "tasks": []}
+
+
+def _parse_task_enabled_from_list(text):
+    for line in (text or "").splitlines():
+        m = re.match(r"^\s*(状态|Status|Scheduled Task State)\s*[:：]\s*(.*?)\s*$", line, re.IGNORECASE)
+        if m:
+            val = m.group(2).strip().lower()
+            if "已禁用" in val or "disabled" in val:
+                return False
+            return True
+    return True  # rc=0 但未匹配到状态行且非禁用关键字时视为启用
+
+
+def _autostart_status_real():
+    if os.name != "nt":
+        return _autostart_fallback("开机自启计划任务开关仅支持 Windows 系统")
+    tasks = []
+    available = True
+    denied_kw = ("拒绝访问", "access is denied", "access denied", "permission denied", "0x80070005")
+    for name in _AUTOSTART_ALL_TASKS:
+        try:
+            proc = _schtasks(["/Query", "/TN", name, "/FO", "LIST"])
+        except Exception as e:  # noqa: BLE001
+            _ui_log("autostart query exception for %s: %s" % (name, short(e)))
+            available = False
+            tasks.append({"name": name, "exists": False, "enabled": False})
+            continue
+        rc = getattr(proc, "returncode", 1)
+        out = (getattr(proc, "stdout", "") or "")
+        err = (getattr(proc, "stderr", "") or "")
+        blob_l = (out + "\n" + err).lower()
+        if any(k in blob_l for k in denied_kw):
+            available = False
+        if rc != 0:
+            tasks.append({"name": name, "exists": False, "enabled": False})
+        else:
+            tasks.append({"name": name, "exists": True, "enabled": bool(_parse_task_enabled_from_list(out))})
+
+    core_map = {t["name"]: t for t in tasks if t["name"] in _AUTOSTART_CORE_TASKS}
+    enabled = bool(core_map) and all(t["exists"] and t["enabled"] for t in core_map.values())
+    any_core_exists = any(t["exists"] for t in core_map.values())
+    if not available:
+        summary = "暂时无法读取开机自启状态（系统查询被拒绝或不可用）"
+    elif enabled:
+        summary = "已开启：登录 Windows 后自动启动工具箱服务（Web 控制台 + 后台守护）"
+    elif any_core_exists:
+        summary = "已关闭：当前运行不受影响，下次重启电脑后不会自动启动"
+    else:
+        summary = "未安装：未找到工具箱常驻计划任务，可先运行 autostart install 安装"
+    return {"enabled": enabled, "available": available, "summary": summary, "tasks": tasks}
+
+
+def _autostart_invalidate_cache():
+    with _AUTOSTART_CACHE_LOCK:
+        _AUTOSTART_CACHE["t"] = 0.0
+        _AUTOSTART_CACHE["data"] = None
+
+
+def _autostart_store_cache(data):
+    import copy as _copy
+    with _AUTOSTART_CACHE_LOCK:
+        _AUTOSTART_CACHE["t"] = time.time()
+        _AUTOSTART_CACHE["data"] = _copy.deepcopy(data)
+        return _copy.deepcopy(data)
+
+
+def _autostart_cached(force=False):
+    import copy as _copy
+    now = time.time()
+    with _AUTOSTART_CACHE_LOCK:
+        if (not force and _AUTOSTART_CACHE["data"] is not None
+                and now - _AUTOSTART_CACHE["t"] < _AUTOSTART_CACHE_TTL):
+            return _copy.deepcopy(_AUTOSTART_CACHE["data"])
+    data = _autostart_status_real()
+    return _autostart_store_cache(data)
+
+
+def _ui_autostart_status():
+    try:
+        return {"ok": True, "autostart": _autostart_status_real()}
+    except Exception as e:  # noqa: BLE001
+        _ui_log("autostart_status error: %s: %s" % (type(e).__name__, e))
+        return {"ok": True, "autostart": _autostart_fallback()}
+
+
+def _ui_autostart_set(payload):
+    enable = payload.get("enable")
+    if not isinstance(enable, bool):
+        return {"ok": False, "error": {"code": "BAD_REQUEST", "message": "enable 参数必须是布尔值（true 或 false）"}}
+    try:
+        cur = _autostart_status_real()
+        if not cur.get("available"):
+            return {"ok": False, "error": {"code": "AUTOSTART_UNAVAILABLE", "message": "当前无法访问 Windows 计划任务（可能被系统权限限制），未做修改"}}
+        tasks = cur.get("tasks") or []
+        core_existing = [t for t in tasks if t["name"] in _AUTOSTART_CORE_TASKS and t["exists"]]
+        created_names = []
+        if enable:
+            existing_names = {t["name"] for t in core_existing}
+            missing_core = [n for n in _AUTOSTART_CORE_TASKS if n not in existing_names]
+            if missing_core:
+                pythonw_exe = _pythonw_path()
+                script_path = os.path.abspath(__file__)
+                port = int(globals().get("UI_DEFAULT_PORT") or 8765)
+                tr_map = {
+                    "WorkBuddyToolbox-Web": '"%s" "%s" serve --port %d --quiet' % (pythonw_exe, script_path, port),
+                    "WorkBuddyToolbox-Daemon": '"%s" "%s" daemon --silent --delay 45' % (pythonw_exe, script_path),
+                }
+                for name in missing_core:
+                    args = ["/Create", "/TN", name, "/TR", tr_map[name], "/SC", "ONLOGON", "/F"]
+                    try:
+                        proc = _schtasks(args)
+                        rc = getattr(proc, "returncode", 1)
+                    except Exception as e:  # noqa: BLE001
+                        _autostart_invalidate_cache()
+                        _invalidate_state_cache()
+                        return {"ok": False, "error": {
+                            "code": "AUTOSTART_FAILED",
+                            "message": "注册开机自启计划任务「%s」时执行异常：%s" % (name, short(e)),
+                        }}
+                    if rc != 0:
+                        detail = ((getattr(proc, "stderr", "") or "") or (getattr(proc, "stdout", "") or "")).strip()
+                        _autostart_invalidate_cache()
+                        _invalidate_state_cache()
+                        return {"ok": False, "error": {
+                            "code": "AUTOSTART_FAILED",
+                            "message": "注册开机自启计划任务「%s」失败：%s" % (name, short(detail, 160) or ("退出码 %s" % rc)),
+                        }}
+                    created_names.append(name)
+            targets = [t["name"] for t in tasks if t["exists"]]
+            for n in created_names:
+                if n not in targets:
+                    targets.append(n)
+        else:
+            targets = [t["name"] for t in core_existing]
+
+        flag = "/ENABLE" if enable else "/DISABLE"
+        for name in targets:
+            try:
+                proc = _schtasks(["/Change", "/TN", name, flag])
+                rc = getattr(proc, "returncode", 1)
+            except Exception as e:  # noqa: BLE001
+                _autostart_invalidate_cache()
+                _invalidate_state_cache()
+                return {"ok": False, "error": {
+                    "code": "AUTOSTART_FAILED",
+                    "message": "%s开机自启时任务「%s」执行异常：%s" % ("开启" if enable else "关闭", name, short(e)),
+                }}
+            if rc != 0:
+                detail = ((getattr(proc, "stderr", "") or "") or (getattr(proc, "stdout", "") or "")).strip()
+                _autostart_invalidate_cache()
+                _invalidate_state_cache()
+                return {"ok": False, "error": {
+                    "code": "AUTOSTART_FAILED",
+                    "message": "%s开机自启失败（任务「%s」返回错误）：%s" % (
+                        "开启" if enable else "关闭", name, short(detail, 160) or ("退出码 %s" % rc)),
+                }}
+
+        fresh = _autostart_status_real()
+        _autostart_store_cache(fresh)
+        _invalidate_state_cache()
+        if enable and created_names:
+            report = "已开启开机自启（已自动注册登录启动计划任务）"
+        else:
+            report = ("开机自启已开启：下次登录 Windows 将自动启动工具箱服务" if enable
+                      else "开机自启已关闭：当前正在运行的面板与服务不受影响")
+        return {"ok": True, "autostart": fresh, "report": report}
+    except Exception as e:  # noqa: BLE001
+        _ui_log("autostart_set error: %s: %s" % (type(e).__name__, e))
+        return {"ok": False, "error": {"code": "AUTOSTART_FAILED", "message": "设置开机自启失败：%s" % short(e)}}
+
+
+# ---------------------------------------------------------------------------
+# v1.6.1 一键更新与本地服务安全重启调度
+# ---------------------------------------------------------------------------
+def _wb_update_mod():
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    import wb_update  # noqa: WPS433
+    return wb_update
+
+
+def _app_update_paths():
+    """推导插件源目录、plugins 根目录、marketplace 根目录与备份目录。
+
+    __file__ = <src>/skills/workbuddy-toolbox/scripts/wb_toolbox.py
+      dirname 1 -> scripts；2 -> skills/workbuddy-toolbox；3 -> skills；4 -> <src>（插件源根目录）。
+    src_dir = <plugins_root>/marketplaces/workbuddy-plugins-local/workbuddy-toolbox
+      src_dir 上溯 3 级 dirname = <plugins_root>；dirname(src_dir) = marketplace 根目录（含 .codebuddy-plugin）。
+    """
+    here = os.path.abspath(__file__)
+    p1 = os.path.dirname(here)
+    p2 = os.path.dirname(p1)
+    p3 = os.path.dirname(p2)
+    src_dir = os.path.abspath(os.path.dirname(p3))
+    marketplace_dir = os.path.abspath(os.path.dirname(src_dir))
+    plugins_root = os.path.abspath(os.path.dirname(os.path.dirname(marketplace_dir)))
+    backup_root = os.path.join(data_dir(), "update_backups")
+    return {
+        "src_dir": src_dir,
+        "plugins_root": plugins_root,
+        "marketplace_dir": marketplace_dir,
+        "backup_root": backup_root,
+    }
+
+
+def _schedule_post_update_restart(new_version, log_path=None):
+    """拉起 detached 短 Python 子进程，延迟结束后重启本地计划任务（绝不杀桌面客户端或其它进程）。"""
+    log_path = log_path or os.path.join(logs_dir(), "update.log")
+    log_dir = os.path.dirname(os.path.abspath(log_path))
+    ensure_dir(log_dir)
+    child_code = (
+        "import subprocess, sys, time\n"
+        "ver = sys.argv[1] if len(sys.argv) > 1 else ''\n"
+        "print('scheduled post-update restart for v' + ver, flush=True)\n"
+        "time.sleep(1.5)\n"
+        "for name in ('WorkBuddyToolbox-Daemon', 'WorkBuddyToolbox-Web'):\n"
+        "    try:\n"
+        "        subprocess.run(['schtasks', '/End', '/TN', name], capture_output=True, timeout=15)\n"
+        "    except Exception as e:\n"
+        "        print('End failed for', name, e, flush=True)\n"
+        "    time.sleep(0.8)\n"
+        "    try:\n"
+        "        subprocess.run(['schtasks', '/Run', '/TN', name], capture_output=True, timeout=15)\n"
+        "    except Exception as e:\n"
+        "        print('Run failed for', name, e, flush=True)\n"
+        "    time.sleep(0.5)\n"
+    )
+    flags = 0
+    if os.name == "nt":
+        flags = (getattr(subprocess, "DETACHED_PROCESS", 0)
+                 | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0))
+    fh = open(log_path, "ab")
+    try:
+        subprocess.Popen(
+            [sys.executable, "-c", child_code, str(new_version)],
+            stdin=subprocess.DEVNULL, stdout=fh, stderr=fh,
+            cwd=tempfile.gettempdir(), close_fds=True,
+            creationflags=flags,
+        )
+    finally:
+        fh.close()
+    return True
+
+
+def _ui_app_update_now(payload):
+    if not _UPDATE_APPLY_LOCK.acquire(blocking=False):
+        return {"ok": False, "error": {"code": "UPDATE_BUSY", "message": "工具箱正在更新中，请勿重复点击，请稍候"}}
+    try:
+        target_version = str(payload.get("target_version") or "").strip()
+        if not re.match(r"^\d+\.\d+\.\d+$", target_version):
+            return {"ok": False, "error": {"code": "BAD_REQUEST", "message": "目标版本号格式不正确（应为 x.y.z 格式）"}}
+        if _ver_key(target_version) <= _ver_key(VERSION):
+            return {"ok": False, "error": {
+                "code": "UPDATE_NOT_NEEDED",
+                "message": "目标版本 v%s 不高于当前版本 v%s，只允许升级到更高版本" % (target_version, VERSION),
+            }}
+        if not _gh_exe():
+            return {"ok": False, "error": {
+                "code": "UPDATE_NO_GH",
+                "message": "未检测到本机 GitHub CLI（gh），无法直接拉取私有仓库更新包。请安装并登录 gh，或点击「复制给 AI 更新」完成升级。",
+            }}
+        try:
+            info = _fetch_remote_update_info()
+        except Exception as e:  # noqa: BLE001
+            msg = e.message if isinstance(e, ToolError) else short(e)
+            _ui_log("app_update_now remote check failed: %s" % msg)
+            return {"ok": False, "error": {"code": "UPDATE_CHECK_FAILED", "message": "更新前在线核对远端版本失败：%s" % msg}}
+        remote_ver = str((info or {}).get("version") or "").strip()
+        if not remote_ver or _ver_key(remote_ver) < _ver_key(target_version):
+            return {"ok": False, "error": {
+                "code": "UPDATE_CHECK_FAILED",
+                "message": "远端最新版本（v%s）低于请求的目标版本（v%s），已中止更新" % (remote_ver or "未知", target_version),
+            }}
+        if _ver_key(remote_ver) <= _ver_key(VERSION):
+            return {"ok": False, "error": {
+                "code": "UPDATE_NOT_NEEDED",
+                "message": "远端最新版本 v%s 不高于当前版本 v%s，无需更新" % (remote_ver, VERSION),
+            }}
+        expected_sha = str((info or {}).get("sha") or "").strip()
+        paths = _app_update_paths()
+        upd = _wb_update_mod()
+
+        def gh_runner(args_list, timeout=30):
+            try:
+                return _run_gh(list(args_list), timeout=timeout)
+            except ToolError as e:
+                raise upd.UpdateError("UPDATE_DOWNLOAD_FAILED", "从 GitHub 下载更新文件失败：%s" % e.message)
+            except Exception as e:  # noqa: BLE001
+                raise upd.UpdateError("UPDATE_DOWNLOAD_FAILED", "从 GitHub 下载更新异常：%s" % short(e))
+
+        log_path = os.path.join(logs_dir(), "update.log")
+        res = upd.install_from_github(
+            UPDATE_REPO_OWNER, UPDATE_REPO_NAME, UPDATE_BRANCH,
+            remote_ver, expected_sha,
+            paths["src_dir"], paths["plugins_root"], paths["marketplace_dir"], paths["backup_root"],
+            gh_runner,
+        )
+        installed_ver = str(res.get("version") or remote_ver)
+        try:
+            _schedule_post_update_restart(installed_ver, log_path=log_path)
+        except Exception as e:  # noqa: BLE001
+            _ui_log("schedule_post_update_restart failed: %s: %s" % (type(e).__name__, e))
+        _invalidate_state_cache()
+        _ui_log("app_update_now ok: installed v%s, files=%s, backup=%s" % (
+            installed_ver, res.get("files_written"), res.get("backup_dir")))
+        return {
+            "ok": True,
+            "restarting": True,
+            "version": installed_ver,
+            "files_written": res.get("files_written") or 0,
+            "backup_dir": res.get("backup_dir") or "",
+            "report": "已更新到 v%s，本地工具箱服务正在重启…" % installed_ver,
+        }
+    except Exception as e:  # noqa: BLE001
+        if isinstance(e, ToolError) or hasattr(e, "to_dict"):
+            try:
+                d = e.to_dict()
+                if isinstance(d, dict) and not d.get("ok"):
+                    _ui_log("app_update_now failed (%s): %s" % (d.get("error", {}).get("code"), d.get("error", {}).get("message")))
+                    return d
+            except Exception:  # noqa: BLE001
+                pass
+        import traceback as _tb
+        _ui_log("app_update_now error: %s: %s\n%s" % (type(e).__name__, e, _tb.format_exc()[-1500:]))
+        return {"ok": False, "error": {"code": "UPDATE_FAILED", "message": "一键更新未完成：%s" % short(e)}}
+    finally:
+        _UPDATE_APPLY_LOCK.release()
 
 
 def _run_cli_json(argv):
@@ -9371,6 +9897,12 @@ def ui_action(payload):
         return _ui_share_lane_action(action, payload)
     if action in ("settings_check_update", "check_update"):
         return check_update_payload(payload)
+    if action == "autostart_status":
+        return _ui_autostart_status()
+    if action == "autostart_set":
+        return _ui_autostart_set(payload)
+    if action == "app_update_now":
+        return _ui_app_update_now(payload)
     if action == "relay_auto":
         enable = bool(payload.get("enable"))
         argv = ["relay", "auto", "on" if enable else "off"]
@@ -9707,11 +10239,13 @@ def _ui_handler_class():
                 try:
                     qs = parse_qs(parsed.query)
                     days = int((qs.get("days") or ["7"])[0])
+                    force_r = str((qs.get("refresh") or ["0"])[0]).lower() in ("1", "true", "yes")
                 except (ValueError, TypeError):
                     days = 7
+                    force_r = False
                 days = max(1, min(days, 30))
                 try:
-                    return self._json(200, ui_state(days))
+                    return self._json(200, ui_state(days, force_refresh=force_r))
                 except Exception as e:  # noqa: BLE001
                     _ui_log("state error: %s: %s" % (type(e).__name__, e))
                     return self._json(200, {"ok": False, "error": {"code": "STATE_ERROR", "message": "读取状态失败：%s" % short(e)}})

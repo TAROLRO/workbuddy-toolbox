@@ -4,6 +4,9 @@
     WorkBuddy 工具箱安装脚本（Windows）。
 
 .DESCRIPTION
+    默认行为：安装完成后立即注册并启动登录自启计划任务（面板服务 + 后台守护），下次登录 Windows 也会自动运行；
+    如不想开启开机自启，可显式加 -NoAutostart。卸载（-Uninstall）会移除上述计划任务。
+
     仓库有两种用法，用的是同一份代码：
       standalone  独立工具：把工具箱复制到 %LOCALAPPDATA%\WorkBuddyToolbox，用浏览器打开面板或直接跑命令行（默认）。
       plugin      WorkBuddy 插件：把插件文件复制到 WorkBuddy 的本地插件市场目录，重启客户端后在插件页安装 / 启用。
@@ -16,11 +19,13 @@
     独立工具的安装目录，默认 %LOCALAPPDATA%\WorkBuddyToolbox。
 
 .PARAMETER Autostart
-    注册两个登录自启的计划任务：<TaskPrefix>-Web（登录后在后台启动面板服务）
-    与 <TaskPrefix>-Daemon（登录后补签、每天 00:05 签到，并负责自动接力的定时检查）。
+    兼容旧参数：注册两个登录自启的计划任务。自 v1.6.1 起默认就会注册并启动开机自启，无需显式传此参数。
+
+.PARAMETER NoAutostart
+    显式关闭「默认开启开机自启」，本次安装不注册/不启动自启计划任务（后续仍可在面板 设置 -> 通用 -> 开机自启 开启）。
 
 .PARAMETER StartUI
-    安装后立即启动面板服务并打开浏览器。
+    安装后额外打开浏览器面板（面板服务本身会随开机自启任务立即在后台启动）。
 
 .PARAMETER Uninstall
     卸载所选形态：停止相关进程、移除上面两个计划任务、删除安装目录。
@@ -36,11 +41,11 @@
     插件安装目录，默认 %USERPROFILE%\.workbuddy\plugins\marketplaces\workbuddy-plugins-local\workbuddy-toolbox。
 
 .EXAMPLE
-    .\install.ps1
-    .\install.ps1 -StartUI
-    .\install.ps1 -Autostart -StartUI
+    .\install.ps1                       （默认安装并开启开机自启）
+    .\install.ps1 -StartUI              （默认开启自启，并自动打开浏览器面板）
+    .\install.ps1 -NoAutostart          （本次不开启开机自启）
     .\install.ps1 -Mode plugin
-    .\install.ps1 -Mode both -Autostart
+    .\install.ps1 -Mode both -StartUI
     .\install.ps1 -Uninstall
 #>
 [CmdletBinding()]
@@ -51,6 +56,8 @@ param(
     [string]$TargetDir = '',
 
     [switch]$Autostart,
+
+    [switch]$NoAutostart,
 
     [switch]$StartUI,
 
@@ -64,6 +71,8 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
+# 自 v1.6.1 起：安装默认开启开机自启（-Autostart 保留向后兼容；只有显式传 -NoAutostart 才不开启）
+$EnableAutostart = [bool]($Autostart -or (-not $NoAutostart))
 
 # ---------------------------------------------------------------------------
 # 路径与开关
@@ -242,7 +251,7 @@ if ($Uninstall) {
 # Python
 # ---------------------------------------------------------------------------
 $pythonExe = $null
-if ($WantStandalone -or $Autostart -or $StartUI) {
+if ($WantStandalone -or $EnableAutostart -or $StartUI) {
     $pythonExe = Find-Python
     if (-not $pythonExe) {
         throw '没有找到 Python 3.8 及以上版本。请先安装 Python 3（https://www.python.org/downloads/ ，安装时勾选 Add python.exe to PATH），再重新运行本脚本。'
@@ -320,7 +329,7 @@ if ($WantPlugin) {
 # ---------------------------------------------------------------------------
 # 登录自启
 # ---------------------------------------------------------------------------
-if ($Autostart) {
+if ($EnableAutostart -and -not $Uninstall) {
     $scriptForTasks = $standaloneScript
     if (-not $scriptForTasks) { $scriptForTasks = $pluginScript }
     $pythonwExe = Join-Path (Split-Path -Parent $pythonExe) 'pythonw.exe'
@@ -354,6 +363,17 @@ if ($StartUI) {
     if (-not $scriptForUI) { $scriptForUI = $pluginScript }
     if (-not $scriptForUI) { throw '找不到可启动的脚本。' }
     Write-Step '启动面板'
+    if ($EnableAutostart -and $TaskPrefix -eq 'WorkBuddyToolbox') {
+        # 开机自启任务已经把面板服务在后台拉起了，这里只打开浏览器，避免另起脱离计划任务托管的重复进程
+        try {
+            Start-Process "http://127.0.0.1:$Port/" -ErrorAction Stop
+            Write-Note "已在默认浏览器打开面板：http://127.0.0.1:$Port/（服务由计划任务托管运行）"
+            $StartUI = $false
+        } catch {
+            Write-Note "自动打开浏览器失败（$($_.Exception.Message)），请手动访问 http://127.0.0.1:$Port/"
+            $StartUI = $false
+        }
+    }
     $out = & $pythonExe $scriptForUI ui start --port $Port --open 2>&1 | Out-String
     try {
         $obj = $out | ConvertFrom-Json
@@ -382,6 +402,9 @@ if ($WantPlugin) {
     Write-Host '  接下来：重启 WorkBuddy -> 在插件页安装 / 启用「WorkBuddy 工具箱」-> 对话里说「打开工具箱面板」'
     Write-Host '  如果插件页里看不到：在插件页把它添加为本地插件目录（选上面那个目录的上一级 workbuddy-plugins-local）'
 }
-if ($WantStandalone -and -not $Autostart) {
-    Write-Host '提示：加 -Autostart 可注册登录自启（面板服务 + 每日签到 / 自动接力检查）。'
+if ($EnableAutostart) {
+    Write-Host '开机自启已默认开启：面板服务与后台守护已立即启动，之后每次登录 Windows 也会自动运行。'
+    Write-Host '如需关闭：打开面板左下角 设置 -> 通用 -> 开机自启，或重跑 install.ps1 时加 -NoAutostart。'
+} else {
+    Write-Host '本次按 -NoAutostart 未开启开机自启；之后可在面板 设置 -> 通用 -> 开机自启 一键开启。'
 }

@@ -62,6 +62,7 @@
   background: var(--surface); border: 1px solid var(--line);
   border-radius: var(--radius, 18px); padding: 16px 18px 13px;
   margin-bottom: 14px; box-shadow: var(--shadow-sm); color: var(--text);
+  container-type: inline-size;
 }
 .sp-head { display: flex; align-items: center; justify-content: space-between; gap: 12px; flex-wrap: wrap; }
 .sp-head-l { display: flex; align-items: center; gap: 10px; min-width: 0; flex-wrap: wrap; }
@@ -132,7 +133,7 @@
 
 /* 主体两列 */
 .sp-grid { display: grid; grid-template-columns: 1.55fr 1fr; gap: 0; margin-top: 12px; }
-.sp-col-l { padding-right: 18px; border-right: 1px solid var(--line); min-width: 0; }
+.sp-col-l { padding-right: 18px; border-right: 1px solid var(--line); min-width: 0; container-type: inline-size; }
 .sp-col-r { padding-left: 18px; min-width: 0; display: flex; flex-direction: column; }
 @media (max-width: 1100px) {
   .sp-grid { grid-template-columns: 1fr; gap: 14px; }
@@ -142,28 +143,68 @@
 .sp-sec-h { display: flex; align-items: center; justify-content: space-between; font-size: 12.5px; font-weight: 600; color: var(--text-2); margin-bottom: 6px; }
 .sp-sec-sub { font-size: 11.5px; font-weight: 400; color: var(--text-3); }
 
+/* 6 列严格网格：头像 | 名字 | 当前标签固定槽 | 进度条 | 数字 | 补齐固定槽 */
 .sp-mrows { display: flex; flex-direction: column; }
 .sp-mrow {
-  display: flex; align-items: center; gap: 8px; min-height: 34px; padding: 2px 0;
+  display: grid;
+  grid-template-columns: 24px minmax(56px, 96px) 36px minmax(48px, 1fr) 64px 64px;
+  column-gap: 8px; align-items: center; min-width: 0;
+  min-height: 34px; padding: 2px 0;
   border-bottom: 1px dashed transparent;
 }
 .sp-ava {
   width: 23px; height: 23px; border-radius: 50%; flex: none; background: var(--brand-soft); color: var(--brand-ink);
   font-size: 11px; font-weight: 650; display: inline-flex; align-items: center; justify-content: center;
 }
-.sp-mname { font-size: 12.5px; color: var(--text); font-weight: 500; max-width: 120px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: none; }
+.sp-mrow > .sp-ava { justify-self: center; }
+.sp-mname {
+  font-size: 12.5px; color: var(--text); font-weight: 500;
+  width: 100%; max-width: none; min-width: 0;
+  overflow: hidden; text-overflow: ellipsis; white-space: nowrap;
+}
+.sp-tag-slot { display: inline-flex; align-items: center; min-width: 0; width: 36px; overflow: hidden; }
 .sp-tag-cur {
   font-size: 10.5px; color: var(--brand-ink); background: var(--brand-soft); border-radius: 5px;
-  padding: 0 5px; line-height: 17px; flex: none; margin-left: -2px;
+  padding: 0 5px; line-height: 17px; flex: none; margin-left: -2px; white-space: nowrap;
 }
-.sp-bar { flex: 1; min-width: 44px; height: 6px; border-radius: 999px; background: var(--surface-3, var(--surface-2)); overflow: hidden; }
+.sp-tag-slot .sp-tag-cur { margin-left: 0; }
+.sp-bar { display: block; width: 100%; min-width: 0; height: 6px; border-radius: 999px; background: var(--surface-3, var(--surface-2)); overflow: hidden; }
 .sp-bar i { display: block; height: 100%; border-radius: 999px; background: var(--brand); transition: width .25s ease; }
-.sp-mnum { font-size: 11.5px; color: var(--text-2); white-space: nowrap; font-variant-numeric: tabular-nums; flex: none; }
-.sp-mfill { width: 54px; flex: none; text-align: right; }
+.sp-mnum {
+  font-size: 11.5px; color: var(--text-2); white-space: nowrap; font-variant-numeric: tabular-nums;
+  min-width: 0; width: 100%; text-align: right; overflow: hidden;
+}
+.sp-mfill { width: 100%; min-width: 0; display: flex; align-items: center; justify-content: flex-end; }
+.sp-mfill-btn {
+  appearance: none; display: inline-flex; align-items: center; justify-content: center;
+  height: 24px; padding: 0 8px; border-radius: 999px; max-width: 100%;
+  border: 1px solid var(--brand-line); background: var(--brand-soft); color: var(--brand-ink);
+  font-size: 11.5px; font-weight: 550; line-height: 1; white-space: nowrap; cursor: pointer;
+  text-decoration: none; transition: background .15s, border-color .15s;
+}
+.sp-mfill-btn:hover { background: var(--brand-soft); border-color: var(--brand); text-decoration: none; }
+.sp-mfill-btn:disabled { opacity: .5; cursor: not-allowed; }
+.sp-mfill-btn:focus-visible { outline: 2px solid var(--brand); outline-offset: 1px; }
+.sp-mok { font-size: 11px; color: var(--text-3); white-space: nowrap; line-height: 24px; padding-right: 4px; }
 
-.sp-col-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 9px; flex-wrap: wrap; }
-.sp-scope-line { font-size: 11px; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 180px; }
-.sp-foot-ops { display: flex; align-items: center; gap: 10px; flex: none; }
+/* 胶囊跳转按钮（不依赖 .link-btn，hover 绝不出下划线） */
+.sp-pill-link {
+  appearance: none; display: inline-flex; align-items: center; justify-content: center; gap: 4px;
+  height: 28px; min-height: 28px; padding: 0 11px; border-radius: 999px;
+  border: 1px solid var(--line-strong); background: var(--surface-2); color: var(--brand-ink);
+  font-size: 12px; font-weight: 500; font-family: inherit; line-height: 1;
+  cursor: pointer; white-space: nowrap; text-decoration: none; flex: none;
+  transition: background .15s, border-color .15s, transform .12s;
+}
+.sp-pill-link:hover { background: var(--brand-soft); border-color: var(--brand-line); text-decoration: none; }
+.sp-pill-link:active { transform: translateY(1px); }
+.sp-pill-link:focus-visible { outline: 2px solid var(--brand); outline-offset: 2px; text-decoration: none; }
+.sp-pill-link.primary { background: var(--brand-soft); border-color: var(--brand-line); color: var(--brand-ink); }
+.sp-pill-link.primary:hover { background: var(--brand-soft); border-color: var(--brand); }
+
+.sp-col-foot { display: flex; align-items: center; justify-content: space-between; gap: 10px; margin-top: 9px; flex-wrap: nowrap; }
+.sp-scope-line { font-size: 11px; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; flex: 1; min-width: 0; }
+.sp-foot-ops { display: flex; align-items: center; gap: 8px; flex: none; }
 
 /* 右列只读接力状态 */
 .sp-kv { display: flex; align-items: baseline; justify-content: space-between; gap: 10px; padding: 4px 0; font-size: 12.2px; line-height: 1.5; }
@@ -236,7 +277,7 @@
 .sp-mc-h { display: flex; align-items: center; gap: 8px; }
 .sp-mc-name { flex: 1; min-width: 0; font-size: 13px; font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: flex; align-items: center; gap: 6px; }
 .sp-mc-num { font-size: 12px; color: var(--text-2); white-space: nowrap; font-variant-numeric: tabular-nums; }
-.sp-bar-wide { margin-top: 9px; width: 100%; height: 6px; }
+.sp-bar-wide { display: block; margin-top: 9px; width: 100%; height: 6px; min-width: 0; }
 .sp-mc-sub { font-size: 11.3px; color: var(--text-3); margin-top: 6px; }
 .sp-ok-mini { font-size: 11px; color: var(--brand-ink); background: var(--brand-soft); border-radius: 6px; padding: 2px 7px; }
 .sp-miss { margin-top: 9px; padding: 8px 10px; border-radius: 9px; background: var(--surface-2); border: 1px solid var(--line); }
@@ -340,9 +381,27 @@
 .sp-empty-line { font-size: 12px; color: var(--text-3); padding: 10px 0; text-align: center; }
 
 @media (max-width: 720px) {
-  .sp-mname { max-width: 84px; }
   .sp-tip-text span { display: none; }
   .sp-lane-ops { width: 100%; justify-content: flex-end; }
   .sp-inh-ft-note { display: none; }
   .sp-inh-ft { justify-content: flex-end; }
+}
+
+/* 卡片本身容器过窄时同样折叠为单列（优先查询最近的 .sp-col-l 容器用于成员行） */
+@container (max-width: 760px) {
+  .sp-grid { grid-template-columns: 1fr; gap: 14px; }
+  .sp-col-l { padding-right: 0; border-right: none; border-bottom: 1px solid var(--line); padding-bottom: 12px; }
+  .sp-col-r { padding-left: 0; }
+}
+
+/* 窄容器兜底：按左列实际可用宽度（容器查询）收缩轨道，同一容器内所有行仍共享同一组轨道 */
+@container (max-width: 480px) {
+  .sp-mrow {
+    grid-template-columns: 22px minmax(40px, 84px) 34px minmax(36px, 1fr) 58px 60px;
+    column-gap: 6px;
+  }
+  .sp-tag-slot { width: 34px; }
+  .sp-mnum { font-size: 11px; }
+  .sp-mfill-btn { padding: 0 6px; font-size: 11px; }
+  .sp-col-foot { gap: 8px; }
 }
