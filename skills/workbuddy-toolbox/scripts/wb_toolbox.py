@@ -16,6 +16,7 @@
 """
 
 import argparse
+import concurrent.futures
 import contextlib
 import copy
 import glob
@@ -38,20 +39,28 @@ from datetime import datetime
 from string import Template
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "1.6.2"
+VERSION = "1.6.3"
 # v1.6.0 省心共享配置向导：升级自 1.5.x 的用户引导完成/跳过后写 1.6.0，本版本不再重复弹
 GUIDE_VERSION = "1.6.0"
 
 _HELPER_LOCK = threading.Lock()
 _STATE_LOCK = threading.Lock()
-_STATE_CACHE = {"t": 0.0, "days": None, "data": None}
+_STATE_CACHE = {"t": 0.0, "days": None, "data": None}  # 最近一次构建结果（供本地零网络读取）
+_STATE_CACHE_BY_DAYS = {}                                # {days: (built_at, data)} 多天数并存缓存
+_STATE_CACHE_TTL = 10.0
 _STATE_INFLIGHT_LOCK = threading.Lock()
 _STATE_INFLIGHT = {}
 # 本地用量与远程积分缓存（v1.6.1 性能修复：切 7/14/30 天不再重查积分接口、不再重复解析全部 JSONL）
 _TRANSCRIPT_CACHE = {}
 _TRANSCRIPT_CACHE_LOCK = threading.Lock()
+_TRANSCRIPT_INDEX_CACHE = {"t": 0.0, "map": None}
+_TRANSCRIPT_INDEX_LOCK = threading.Lock()
+_TRANSCRIPT_INDEX_TTL = 15.0
+_BRIEF_CACHE = {}
+_BRIEF_CACHE_LOCK = threading.Lock()
 _REMOTE_FULL_CACHE = {"t": 0.0, "key": None, "items": None}
 _REMOTE_FULL_LOCK = threading.Lock()
+_REMOTE_REFRESH_LOCK = threading.Lock()
 _REMOTE_FULL_TTL = 45.0
 _TOKEN_CACHE = {}
 _TOKEN_MEM_TTL = 600.0            # 进程内缓存有效期（秒）
@@ -2445,18 +2454,30 @@ def _session_ids_of(uid):
 
 
 def _find_transcripts(session_ids):
-    found = {}
     ids = set(str(s) for s in session_ids)
     root = projects_dir()
     if not ids or not os.path.isdir(root):
-        return found
-    for dirpath, _dirnames, filenames in os.walk(root):
-        for name in filenames:
-            if name.endswith(".jsonl"):
-                stem = name[:-6]
-                if stem in ids and stem not in found:
-                    found[stem] = os.path.join(dirpath, name)
-    return found
+        return {}
+    now = time.time()
+    # 15 秒短缓存目录索引，避免每次列表/用量统计都全量 os.walk 上千个目录；
+    # 若缺失目标会话且缓存较旧（>4 秒），立即重扫一次，保证新会话及时可见。
+    with _TRANSCRIPT_INDEX_LOCK:
+        idx = _TRANSCRIPT_INDEX_CACHE["map"]
+        age = now - float(_TRANSCRIPT_INDEX_CACHE["t"] or 0.0)
+        if idx is not None and age < _TRANSCRIPT_INDEX_TTL:
+            found = {sid: idx[sid] for sid in ids if sid in idx}
+            if len(found) == len(ids) or age < 4.0:
+                return found
+        full = {}
+        for dirpath, _dirnames, filenames in os.walk(root):
+            for name in filenames:
+                if name.endswith(".jsonl"):
+                    stem = name[:-6]
+                    if stem not in full:
+                        full[stem] = os.path.join(dirpath, name)
+        _TRANSCRIPT_INDEX_CACHE["t"] = time.time()
+        _TRANSCRIPT_INDEX_CACHE["map"] = full
+        return {sid: full[sid] for sid in ids if sid in full}
 
 
 def _transcript_token_records(path):
@@ -5481,22 +5502,46 @@ def _open_db_readonly():
 
 
 def _transcript_brief(path, max_chars=160):
-    """从会话 jsonl 中提取消息条数与首条用户提问，用于列表预览。"""
+    """从会话 jsonl 中提取消息条数与首条用户提问，用于列表预览。
+
+    按 (mtime_ns, size) 缓存；JSONL 追加写入时只 seek 到上次完整行末尾增量解析新增行，
+    避免每次打开会话页都把上万个历史 JSON 行重新 json.loads。
+    """
+    empty = {"messages": 0, "user_messages": 0, "assistant_messages": 0, "preview": ""}
+    if not path or not os.path.isfile(path):
+        return dict(empty)
+    try:
+        st = os.stat(path)
+        size = int(st.st_size)
+        sig = (int(getattr(st, "st_mtime_ns", int(st.st_mtime * 1e9))), size)
+    except OSError:
+        return dict(empty)
+    ino = int(getattr(st, "st_ino", 0) or 0)
+    offset = 0
     user_msgs = 0
     assistant_msgs = 0
     first_user = ""
-    if not path or not os.path.isfile(path):
-        return {"messages": 0, "user_messages": 0, "assistant_messages": 0, "preview": ""}
+    with _BRIEF_CACHE_LOCK:
+        hit = _BRIEF_CACHE.get(path)
+        if hit is not None and hit[0] == sig:
+            return dict(hit[2])
+        if (hit is not None and len(hit) > 4 and hit[3] == ino and hit[4] == max_chars
+                and 0 < hit[1] <= size):
+            offset, user_msgs, assistant_msgs, first_user = hit[1], hit[2]["user_messages"], hit[2]["assistant_messages"], hit[2]["preview"]
     try:
-        with open(path, "r", encoding="utf-8", errors="replace") as f:
-            for line in f:
-                if '"message"' not in line:
+        with open(path, "rb") as f:
+            f.seek(offset)
+            for raw_line in f:
+                if not raw_line.endswith(b"\n"):
+                    break  # 末尾尚未写完的半行留待下次追加后再解析
+                offset += len(raw_line)
+                if b'"message"' not in raw_line:
                     continue
                 try:
-                    obj = json.loads(line)
+                    obj = json.loads(raw_line.decode("utf-8", "replace"))
                 except ValueError:
                     continue
-                if obj.get("type") != "message":
+                if not isinstance(obj, dict) or obj.get("type") != "message":
                     continue
                 role = obj.get("role")
                 if role == "user":
@@ -5511,12 +5556,17 @@ def _transcript_brief(path, max_chars=160):
                         first_user = text[:max_chars]
     except OSError:
         pass
-    return {
+    brief = {
         "messages": user_msgs + assistant_msgs,
         "user_messages": user_msgs,
         "assistant_messages": assistant_msgs,
         "preview": first_user,
     }
+    with _BRIEF_CACHE_LOCK:
+        if len(_BRIEF_CACHE) > 4000:
+            _BRIEF_CACHE.clear()
+        _BRIEF_CACHE[path] = (sig, offset, dict(brief), ino, max_chars)
+    return brief
 
 
 _USER_QUERY_RE = re.compile(r"<user_query\b[^>]*>(.*?)</user_query\s*>", re.IGNORECASE | re.DOTALL)
@@ -6811,7 +6861,7 @@ def _update_badge_cached():
 _UPDATE_APPLY_LOCK = threading.Lock()
 _AUTOSTART_CACHE_LOCK = threading.Lock()
 _AUTOSTART_CACHE = {"t": 0.0, "data": None}
-_AUTOSTART_CACHE_TTL = 15.0
+_AUTOSTART_CACHE_TTL = 120.0
 
 
 def _ver_key(v):
@@ -6905,11 +6955,23 @@ def _fetch_remote_update_info():
     # 匿名只读兜底（仓库公开或未安装 gh 时可用；私有仓库无权限时返回明确原因）
     raw_url = "https://raw.githubusercontent.com/%s/%s/%s/.codebuddy-plugin/plugin.json" % (
         UPDATE_REPO_OWNER, UPDATE_REPO_NAME, UPDATE_BRANCH)
+    body_bytes = None
+    last_net_err = None
     try:
-        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
-        req = urllib.request.Request(raw_url, headers={"User-Agent": "workbuddy-toolbox-update-check"})
-        with opener.open(req, timeout=10) as resp:
-            pj = json.loads(resp.read().decode("utf-8", "replace"))
+        for opener in (urllib.request.build_opener(urllib.request.ProxyHandler({})),
+                       urllib.request.build_opener()):
+            try:
+                req = urllib.request.Request(raw_url, headers={"User-Agent": "workbuddy-toolbox-update-check"})
+                with opener.open(req, timeout=10) as resp:
+                    body_bytes = resp.read()
+                break
+            except urllib.error.HTTPError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                last_net_err = e
+        if body_bytes is None:
+            raise last_net_err or RuntimeError("network unavailable")
+        pj = json.loads(body_bytes.decode("utf-8", "replace"))
         ver = str(pj.get("version") or "").strip()
         if ver:
             return {"version": ver, "sha": "", "date": "", "message": ""}
@@ -6957,7 +7019,7 @@ def check_update_payload(payload=None):
             "repo": "%s/%s" % (UPDATE_REPO_OWNER, UPDATE_REPO_NAME), "branch": UPDATE_BRANCH,
             "repo_url": repo_url,
             "commit_sha": (info.get("sha") or "")[:7], "commit_full_sha": info.get("sha") or "",
-            "can_auto_update": bool(_gh_exe()),
+            "can_auto_update": True,
             "commit_message": info.get("message") or "", "commit_date": info.get("date") or "",
             "checked_at": now_iso(),
         }
@@ -7203,7 +7265,11 @@ def _account_full(ctx, name, active, bound):
 
 
 def _collect_remote_account_items():
-    """只采集各账号的远程积分/签到与状态（与统计天数无关），供 45 秒短缓存复用。"""
+    """只采集各账号的远程积分/签到与状态（与统计天数无关），供 45 秒短缓存复用。
+
+    多账号并行发起网络查询（每账号内部 HTTP 顺序不变），保持输出顺序与目标列表一致；
+    账号库状态写回（mark_account_auth）统一在主线程串行执行，避免并发读写 accounts.json。
+    """
     reg = load_registry()
     cur_uid = current_uid()
     targets = []
@@ -7218,8 +7284,7 @@ def _collect_remote_account_items():
         seen.add(cur_uid)
         targets.append({"name": None, "uid": cur_uid, "bound": False, "entry": None})
 
-    items = []
-    for t in targets:
+    def _fetch_one(t):
         entry = t.get("entry") or {}
         item = {
             "name": t["name"], "uid": t["uid"], "nickname": entry.get("nickname"),
@@ -7229,6 +7294,7 @@ def _collect_remote_account_items():
             "last_checkin_result": entry.get("last_checkin_result"),
             "last_checkin_report": entry.get("last_checkin_report"),
         }
+        mark = None
         try:
             ctx = resolve_account(t["name"])
         except ToolError as e:
@@ -7238,13 +7304,18 @@ def _collect_remote_account_items():
             item["state"] = ACCOUNT_STATE_UNAUTHORIZED if e.code in ("SNAPSHOT_MISSING", "SNAPSHOT_INVALID") else ACCOUNT_STATE_FAILED
             item["needs_relogin"] = item["state"] == ACCOUNT_STATE_UNAUTHORIZED
             if item["state"] == ACCOUNT_STATE_UNAUTHORIZED:
-                mark_account_auth(t["uid"], ACCOUNT_STATE_UNAUTHORIZED, error=e.message)
+                mark = (t["uid"], ACCOUNT_STATE_UNAUTHORIZED, e.message, None)
             if not item["name"]:
                 item["name"] = entry.get("nickname") or "当前登录"
-            items.append(item)
-            continue
+            return item, mark
         item["uid"] = ctx["uid"]
-        full = _account_full(ctx, t["name"] or (decrypt_nickname(ctx) or "当前登录"), t["uid"] == cur_uid, t["bound"])
+        try:
+            full = _account_full(ctx, t["name"] or (decrypt_nickname(ctx) or "当前登录"), t["uid"] == cur_uid, t["bound"])
+        except Exception as e:  # noqa: BLE001
+            full = dict(item)
+            full["error"] = short(e)
+            full["checked_at"] = now_iso()
+            full["state"] = ACCOUNT_STATE_FAILED
         full["last_checkin_at"] = item["last_checkin_at"]
         full["last_checkin_result"] = item["last_checkin_result"]
         full["last_checkin_report"] = item["last_checkin_report"]
@@ -7265,37 +7336,83 @@ def _collect_remote_account_items():
                     "earliest_expiry": first.get("expire_at") or "",
                     "earliest_remain": first.get("remain"),
                 }
+            mark = (t["uid"], full.get("state") or ACCOUNT_STATE_FAILED, full.get("error"), snap_ok)
+        return full, mark
+
+    if len(targets) <= 1:
+        results = [_fetch_one(t) for t in targets]
+    else:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=min(6, len(targets)), thread_name_prefix="wbt-acct") as pool:
+            results = list(pool.map(_fetch_one, targets))
+
+    items = []
+    for full, mark in results:
+        if mark is not None:
+            uid_m, state_m, err_m, snap_m = mark
             try:
-                mark_account_auth(t["uid"], full.get("state") or ACCOUNT_STATE_FAILED,
-                                  error=full.get("error"), ok_snapshot=snap_ok)
+                mark_account_auth(uid_m, state_m, error=err_m, ok_snapshot=snap_m)
             except Exception:  # noqa: BLE001
                 pass
         items.append(full)
-
     return items, cur_uid
+
+
+def _fetch_and_store_remote(key):
+    raw_items, _cur_uid = _collect_remote_account_items()
+    with _REMOTE_FULL_LOCK:
+        _REMOTE_FULL_CACHE["t"] = time.time()
+        _REMOTE_FULL_CACHE["key"] = key
+        _REMOTE_FULL_CACHE["items"] = copy.deepcopy(raw_items)
+    return raw_items
+
+
+def _remote_bg_refresh(key):
+    if not _REMOTE_REFRESH_LOCK.acquire(blocking=False):
+        return
+    try:
+        _fetch_and_store_remote(key)
+    except Exception as e:  # noqa: BLE001
+        _ui_log("remote bg refresh failed: %s: %s" % (type(e).__name__, e))
+    finally:
+        _REMOTE_REFRESH_LOCK.release()
 
 
 def _collect_accounts_full(days=7, force_remote=False):
     """一次性读取「当前登录 + 全部绑定账号」的积分、签到与本机用量。
 
     返回 (items, merged_usage, usage_error)。items 每项含 credits / checkin / usage。
-    远程积分/签到与天数无关，做 45 秒缓存；切 7/14/30 天只重算本地用量（文件 mtime 缓存，毫秒级）。
+    远程积分/签到与天数无关：45 秒内直接用缓存；超过 45 秒立即返回旧值并后台刷新（SWR），
+    只有 force_remote=True（用户手动点刷新）才同步拉取；冷启动并发请求合并为一次采集（single-flight）。
     """
     cur_uid_for_key = current_uid() or ""
     reg_for_key = load_registry()
     key = (cur_uid_for_key, tuple(sorted(str(e.get("uid")) for e in reg_for_key.get("accounts", []) if e.get("uid"))))
-    items = None
     now = time.time()
     with _REMOTE_FULL_LOCK:
-        if (not force_remote) and _REMOTE_FULL_CACHE["items"] is not None and _REMOTE_FULL_CACHE["key"] == key and (now - _REMOTE_FULL_CACHE["t"]) < _REMOTE_FULL_TTL:
-            items = copy.deepcopy(_REMOTE_FULL_CACHE["items"])
-    if items is None:
-        raw_items, cur_uid = _collect_remote_account_items()
-        with _REMOTE_FULL_LOCK:
-            _REMOTE_FULL_CACHE["t"] = time.time()
-            _REMOTE_FULL_CACHE["key"] = key
-            _REMOTE_FULL_CACHE["items"] = copy.deepcopy(raw_items)
-        items = raw_items
+        cached = _REMOTE_FULL_CACHE["items"] if _REMOTE_FULL_CACHE["key"] == key else None
+        cached_age = (now - _REMOTE_FULL_CACHE["t"]) if cached is not None else 1e9
+
+    if cached is not None and not force_remote and cached_age < _REMOTE_FULL_TTL:
+        items = copy.deepcopy(cached)
+    elif cached is not None and not force_remote:
+        try:
+            threading.Thread(target=_remote_bg_refresh, args=(key,), name="wbt-remote-refresh", daemon=True).start()
+        except Exception:  # noqa: BLE001
+            pass
+        items = copy.deepcopy(cached)
+    else:
+        with _REMOTE_REFRESH_LOCK:
+            with _REMOTE_FULL_LOCK:
+                cur_cached = _REMOTE_FULL_CACHE["items"] if _REMOTE_FULL_CACHE["key"] == key else None
+                cur_age = (time.time() - _REMOTE_FULL_CACHE["t"]) if cur_cached is not None else 1e9
+            # 等待其它线程冷启动/刷新完成后直接复用结果；手动强制刷新最多合并 3 秒内的重复点击
+            reuse_age = 3.0 if force_remote else _REMOTE_FULL_TTL
+            if cur_cached is not None and cur_age < reuse_age:
+                items = copy.deepcopy(cur_cached)
+            else:
+                _fetch_and_store_remote(key)
+                with _REMOTE_FULL_LOCK:
+                    items = copy.deepcopy(_REMOTE_FULL_CACHE["items"])
 
     labels = {}
     for i in items:
@@ -9086,6 +9203,9 @@ def _invalidate_state_cache(clear_remote=False):
         _STATE_CACHE["t"] = 0.0
         _STATE_CACHE["days"] = None
         _STATE_CACHE["data"] = None
+        _STATE_CACHE_BY_DAYS.clear()
+    with _TRANSCRIPT_INDEX_LOCK:
+        _TRANSCRIPT_INDEX_CACHE["t"] = 0.0
     if clear_remote:
         with _REMOTE_FULL_LOCK:
             _REMOTE_FULL_CACHE["t"] = 0.0
@@ -9096,7 +9216,7 @@ def _invalidate_state_cache(clear_remote=False):
 
 
 def ui_state(days=7, force_refresh=False, skip_cache=False):
-    # 页面定时刷新或多个标签页同时请求时，4 秒内复用同一份状态；
+    # 7/14/30 天各自独立缓存（10 秒 TTL），来回切换天数互不挤掉缓存；
     # 构建过程不持有 _STATE_LOCK（避免一个慢请求把其它天数的请求全部卡死排队）；
     # 同一 days 并发请求通过 single-flight 合并为一次构建。
     try:
@@ -9104,24 +9224,31 @@ def ui_state(days=7, force_refresh=False, skip_cache=False):
     except (ValueError, TypeError):
         days = 7
     if force_refresh:
-        _invalidate_state_cache(clear_remote=True)
-    elif skip_cache:
-        # 仅跳过 4 秒本地状态缓存（立即看到客户端刚写入的新会话/共享缺口），远程积分快照与文件 mtime 缓存继续复用
-        _invalidate_state_cache(clear_remote=False)
-
-    def _cached_hit():
+        # 手动刷新只重查远程积分/签到与本地状态，不清空按 mtime 校验的 JSONL 解析缓存
         with _STATE_LOCK:
+            _STATE_CACHE_BY_DAYS.clear()
+            _STATE_CACHE["t"] = 0.0
+        with _TRANSCRIPT_INDEX_LOCK:
+            _TRANSCRIPT_INDEX_CACHE["t"] = 0.0
+
+    def _read_cache(bypass):
+        if bypass:
+            return None
+        try:
+            st = read_switch_state()
+        except Exception:  # noqa: BLE001
             st = None
-            try:
-                st = read_switch_state()
-            except Exception:  # noqa: BLE001
-                st = None
-            switching = bool(st and st.get("stage") not in ("done", "failed"))
-            if (not switching) and _STATE_CACHE["data"] is not None and _STATE_CACHE["days"] == days and (time.time() - _STATE_CACHE["t"]) < 4.0:
-                return _STATE_CACHE["data"]
+        switching = bool(st and st.get("stage") not in ("done", "failed"))
+        if switching:
+            return None
+        now = time.time()
+        with _STATE_LOCK:
+            ent = _STATE_CACHE_BY_DAYS.get(days)
+            if ent is not None and (now - ent[0]) < _STATE_CACHE_TTL:
+                return ent[1]
         return None
 
-    hit = _cached_hit()
+    hit = _read_cache(bypass=bool(skip_cache and not force_refresh))
     if hit is not None:
         return hit
 
@@ -9135,21 +9262,26 @@ def ui_state(days=7, force_refresh=False, skip_cache=False):
             leader = False
     if not leader:
         ev.wait(45.0)
-        hit = _cached_hit()
+        hit = _read_cache(bypass=False)
         if hit is not None:
             return hit
 
     try:
-        data = _build_ui_state(days)
+        data = _build_ui_state(days, force_remote=bool(force_refresh))
         try:
             st = read_switch_state()
         except Exception:  # noqa: BLE001
             st = None
         data["switch_state"] = st
+        built_at = time.time()
         with _STATE_LOCK:
-            _STATE_CACHE["t"] = time.time()
+            _STATE_CACHE["t"] = built_at
             _STATE_CACHE["days"] = days
             _STATE_CACHE["data"] = data
+            _STATE_CACHE_BY_DAYS[days] = (built_at, data)
+            for k in list(_STATE_CACHE_BY_DAYS.keys()):
+                if built_at - _STATE_CACHE_BY_DAYS[k][0] > 60.0:
+                    _STATE_CACHE_BY_DAYS.pop(k, None)
         return data
     finally:
         if leader:
@@ -9159,12 +9291,12 @@ def ui_state(days=7, force_refresh=False, skip_cache=False):
             ev.set()
 
 
-def _build_ui_state(days=7):
+def _build_ui_state(days=7, force_remote=False):
     # 总览要覆盖全部账号：这里一次性采集所有账号的积分 / 签到 / 本机用量，
     # 既给前端做合计与按账号筛选，也顺带构造账号池，避免重复请求接口。
     data = collect_dashboard(days, with_pool=False, with_status=False)
     try:
-        items, usage_all, usage_error = _collect_accounts_full(days)
+        items, usage_all, usage_error = _collect_accounts_full(days, force_remote=force_remote)
     except Exception as e:  # noqa: BLE001
         items, usage_all, usage_error = [], None, "%s: %s" % (type(e).__name__, e)
     data["accounts_full"] = items
@@ -9307,11 +9439,23 @@ def _autostart_status_real():
     tasks = []
     available = True
     denied_kw = ("拒绝访问", "access is denied", "access denied", "permission denied", "0x80070005")
-    for name in _AUTOSTART_ALL_TASKS:
+
+    def _query_one(name):
         try:
             proc = _schtasks(["/Query", "/TN", name, "/FO", "LIST"])
+            return name, proc, None
         except Exception as e:  # noqa: BLE001
-            _ui_log("autostart query exception for %s: %s" % (name, short(e)))
+            return name, None, e
+
+    names = list(_AUTOSTART_ALL_TASKS)
+    try:
+        with concurrent.futures.ThreadPoolExecutor(max_workers=len(names), thread_name_prefix="wbt-schq") as pool:
+            results = list(pool.map(_query_one, names))
+    except Exception:  # noqa: BLE001
+        results = [_query_one(n) for n in names]
+    for name, proc, exc in results:
+        if exc is not None:
+            _ui_log("autostart query exception for %s: %s" % (name, short(exc)))
             available = False
             tasks.append({"name": name, "exists": False, "enabled": False})
             continue
@@ -9354,13 +9498,35 @@ def _autostart_store_cache(data):
         return _copy.deepcopy(data)
 
 
+def _autostart_bg_refresh():
+    try:
+        data = _autostart_status_real()
+        _autostart_store_cache(data)
+    except Exception as e:  # noqa: BLE001
+        _ui_log("autostart bg refresh failed: %s: %s" % (type(e).__name__, e))
+    finally:
+        with _AUTOSTART_CACHE_LOCK:
+            _AUTOSTART_CACHE["refreshing"] = False
+
+
 def _autostart_cached(force=False):
     import copy as _copy
     now = time.time()
     with _AUTOSTART_CACHE_LOCK:
-        if (not force and _AUTOSTART_CACHE["data"] is not None
-                and now - _AUTOSTART_CACHE["t"] < _AUTOSTART_CACHE_TTL):
-            return _copy.deepcopy(_AUTOSTART_CACHE["data"])
+        data = _AUTOSTART_CACHE.get("data")
+        age = now - float(_AUTOSTART_CACHE.get("t") or 0.0)
+        if not force and data is not None and age < _AUTOSTART_CACHE_TTL:
+            return _copy.deepcopy(data)
+        if not force and data is not None:
+            # 过期但有旧缓存：立即返回旧值，后台单飞刷新，绝不让 /api/state 同步等待 schtasks.exe
+            if not _AUTOSTART_CACHE.get("refreshing"):
+                _AUTOSTART_CACHE["refreshing"] = True
+                try:
+                    threading.Thread(target=_autostart_bg_refresh, name="wbt-autostart-refresh", daemon=True).start()
+                except Exception:  # noqa: BLE001
+                    _AUTOSTART_CACHE["refreshing"] = False
+            return _copy.deepcopy(data)
+    # 首次无缓存才同步查询（内部 3 个 schtasks /Query 已并行执行）
     data = _autostart_status_real()
     return _autostart_store_cache(data)
 
@@ -9545,11 +9711,7 @@ def _ui_app_update_now(payload):
                 "code": "UPDATE_NOT_NEEDED",
                 "message": "目标版本 v%s 不高于当前版本 v%s，只允许升级到更高版本" % (target_version, VERSION),
             }}
-        if not _gh_exe():
-            return {"ok": False, "error": {
-                "code": "UPDATE_NO_GH",
-                "message": "未检测到本机 GitHub CLI（gh），无法直接拉取 GitHub 更新包。请安装并登录 gh，或点击「复制给 AI 更新」完成升级。",
-            }}
+        has_gh = bool(_gh_exe())
         try:
             info = _fetch_remote_update_info()
         except Exception as e:  # noqa: BLE001
@@ -9580,11 +9742,13 @@ def _ui_app_update_now(payload):
                 raise upd.UpdateError("UPDATE_DOWNLOAD_FAILED", "从 GitHub 下载更新异常：%s" % short(e))
 
         log_path = os.path.join(logs_dir(), "update.log")
+        gh_token = (os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or "").strip() or None
         res = upd.install_from_github(
             UPDATE_REPO_OWNER, UPDATE_REPO_NAME, UPDATE_BRANCH,
             remote_ver, expected_sha,
             paths["src_dir"], paths["plugins_root"], paths["marketplace_dir"], paths["backup_root"],
-            gh_runner,
+            gh_runner if has_gh else None,
+            token=gh_token,
         )
         installed_ver = str(res.get("version") or remote_ver)
         try:

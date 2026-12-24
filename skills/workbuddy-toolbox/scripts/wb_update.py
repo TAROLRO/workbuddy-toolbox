@@ -9,12 +9,16 @@
 import base64
 import datetime
 import hashlib
+import io
 import json
 import os
 import py_compile
 import re
 import shutil
 import tempfile
+import urllib.error
+import urllib.request
+import zipfile
 
 
 class UpdateError(Exception):
@@ -347,10 +351,125 @@ def _sync_cache_and_meta(src_dir, cache_dir, staged_files, staging_dir, plugins_
             _atomic_write_json(mk_path, mk)
 
 
+_ZIP_MAX_BYTES = 80 * 1024 * 1024
+_ZIP_UNPACKED_MAX_BYTES = 240 * 1024 * 1024
+
+
+def _http_get_bytes(url, token=None, max_bytes=_ZIP_MAX_BYTES, timeout=45):
+    """直连优先（绕过失效本机代理），网络层失败时回退系统默认代理；HTTP 4xx 直接抛出。"""
+    headers = {"User-Agent": "workbuddy-toolbox-updater"}
+    if token:
+        headers["Authorization"] = "Bearer " + token
+    last_exc = None
+    for opener in (urllib.request.build_opener(urllib.request.ProxyHandler({})),
+                   urllib.request.build_opener()):
+        try:
+            req = urllib.request.Request(url, headers=headers)
+            with opener.open(req, timeout=timeout) as resp:
+                chunks = []
+                total = 0
+                while True:
+                    chunk = resp.read(1024 * 256)
+                    if not chunk:
+                        break
+                    total += len(chunk)
+                    if total > max_bytes:
+                        raise UpdateError("UPDATE_DOWNLOAD_FAILED", "更新压缩包体积超出上限，已中止下载")
+                    chunks.append(chunk)
+                return b"".join(chunks)
+        except urllib.error.HTTPError:
+            raise
+        except UpdateError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            last_exc = e
+            continue
+    raise last_exc if last_exc is not None else RuntimeError("网络请求失败")
+
+
+def download_repo_zip(owner, repo, ref, token=None, max_bytes=_ZIP_MAX_BYTES):
+    """无需 gh 的整包 zip 下载：优先 GitHub API zipball（可带 Token 读私有仓库），匿名兜底 codeload。"""
+    urls = ["https://api.github.com/repos/%s/%s/zipball/%s" % (owner, repo, ref)]
+    if not token:
+        urls.append("https://codeload.github.com/%s/%s/zip/%s" % (owner, repo, ref))
+    last_err = None
+    for url in urls:
+        try:
+            return _http_get_bytes(url, token=token, max_bytes=max_bytes, timeout=60)
+        except urllib.error.HTTPError as e:
+            last_err = e
+            # 401/403/404 说明无权限或 ref 不存在，换 codeload 同样无权；直接给出明确错误
+            if e.code in (401, 403, 404):
+                break
+        except UpdateError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            last_err = e
+    detail = ("HTTP %d" % last_err.code) if isinstance(last_err, urllib.error.HTTPError) else short_err(last_err)
+    raise UpdateError(
+        "UPDATE_DOWNLOAD_FAILED",
+        "从 GitHub 下载更新压缩包失败（%s）。若仓库为私有，请确保本机已登录 GitHub CLI 或配置 GH_TOKEN 环境变量后重试。" % detail,
+    )
+
+
+def short_err(e):
+    return (str(e) or type(e).__name__)[:140]
+
+
+def _extract_zip_to_staging(zip_bytes, staging_dir):
+    """把 GitHub zip 包中白名单文件解到 staging_dir，复用路径安全与白名单规则。返回 staged_files。"""
+    seen = {}
+    try:
+        zf = zipfile.ZipFile(io.BytesIO(zip_bytes))
+    except Exception as e:  # noqa: BLE001
+        raise UpdateError("UPDATE_VERIFY_FAILED", "下载的更新压缩包损坏或不是有效 zip：%s" % short_err(e))
+    try:
+        infos = [info for info in zf.infolist() if not info.is_dir()]
+        if not infos:
+            raise UpdateError("UPDATE_VERIFY_FAILED", "下载的更新压缩包为空")
+        roots = set()
+        for info in infos:
+            first = str(info.filename or "").split("/", 1)[0]
+            roots.add(first)
+        prefix = (roots.pop() + "/") if len(roots) == 1 else ""
+        total_unpacked = 0
+        for info in infos:
+            raw_name = str(info.filename or "")
+            if prefix and raw_name.startswith(prefix):
+                rel = raw_name[len(prefix):]
+            elif not prefix:
+                rel = raw_name
+            else:
+                continue
+            if not rel or not _is_whitelisted(rel):
+                continue
+            _safe_rel_parts(rel)
+            total_unpacked += int(info.file_size or 0)
+            if total_unpacked > _ZIP_UNPACKED_MAX_BYTES:
+                raise UpdateError("UPDATE_VERIFY_FAILED", "解压后文件总体积异常，已中止更新")
+            try:
+                data = zf.read(info)
+            except Exception as e:  # noqa: BLE001
+                raise UpdateError("UPDATE_DOWNLOAD_FAILED", "解压文件 %s 失败：%s" % (rel, short_err(e)))
+            dst = _safe_join(staging_dir, rel)
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            with open(dst, "wb") as f:
+                f.write(data)
+                f.flush()
+                os.fsync(f.fileno())
+            seen[rel] = True
+    finally:
+        zf.close()
+    if _PLUGIN_JSON_REL not in seen:
+        raise UpdateError("UPDATE_DOWNLOAD_FAILED", "远端压缩包缺少 .codebuddy-plugin/plugin.json，已中止更新")
+    return sorted(seen.keys())
+
+
 def install_from_github(owner, repo, branch, target_version, expected_sha, src_dir, plugins_root,
-                        marketplace_dir, backup_root, gh_runner, progress_cb=None):
+                        marketplace_dir, backup_root, gh_runner=None, progress_cb=None, token=None):
     """从 GitHub 拉取指定版本插件并安全覆盖到 src_dir，同步缓存与安装记录。
 
+    有 gh_runner 时走 gh blob 逐文件拉取（适合私有仓库）；gh_runner 为 None 时改走 zip 整包下载（无需 gh）。
     返回 {version, files_written, backup_dir}；失败抛 UpdateError（源码目录自动回滚或保持原样）。
     """
     if not re.match(r"^\d+\.\d+\.\d+$", str(target_version or "")):
@@ -362,33 +481,35 @@ def install_from_github(owner, repo, branch, target_version, expected_sha, src_d
     if not ref:
         ref = "main"
 
-    _notify(progress_cb, "fetch_tree")
-    tree = _fetch_tree(owner, repo, ref, gh_runner)
-
-    seen = {}
-    for item in tree:
-        if not isinstance(item, dict) or item.get("type") != "blob":
-            continue
-        rel = item.get("path")
-        if not isinstance(rel, str):
-            raise UpdateError("UPDATE_VERIFY_FAILED", "远端文件清单包含非字符串路径")
-        _safe_rel_parts(rel)
-        if _is_whitelisted(rel):
-            sha = str(item.get("sha") or "").strip()
-            if not re.match(r"^[0-9a-fA-F]{40}$", sha):
-                raise UpdateError("UPDATE_VERIFY_FAILED", "文件 %s 缺少有效的 blob sha" % rel)
-            seen[rel] = sha.lower()
-
-    if _PLUGIN_JSON_REL not in seen:
-        raise UpdateError("UPDATE_DOWNLOAD_FAILED", "远端仓库缺少 .codebuddy-plugin/plugin.json，已中止更新")
-
-    staged_files = sorted(seen.keys())
     tmp_root = tempfile.mkdtemp(prefix="update-tmp-%d-" % os.getpid(), dir=src_dir)
     try:
         staging_dir = os.path.join(tmp_root, "staging")
         os.makedirs(staging_dir, exist_ok=True)
-        _notify(progress_cb, "download_blobs")
-        _download_blobs(owner, repo, [(r, seen[r]) for r in staged_files], staging_dir, gh_runner, progress_cb)
+        if gh_runner is not None:
+            _notify(progress_cb, "fetch_tree")
+            tree = _fetch_tree(owner, repo, ref, gh_runner)
+            seen = {}
+            for item in tree:
+                if not isinstance(item, dict) or item.get("type") != "blob":
+                    continue
+                rel = item.get("path")
+                if not isinstance(rel, str):
+                    raise UpdateError("UPDATE_VERIFY_FAILED", "远端文件清单包含非字符串路径")
+                _safe_rel_parts(rel)
+                if _is_whitelisted(rel):
+                    sha = str(item.get("sha") or "").strip()
+                    if not re.match(r"^[0-9a-fA-F]{40}$", sha):
+                        raise UpdateError("UPDATE_VERIFY_FAILED", "文件 %s 缺少有效的 blob sha" % rel)
+                    seen[rel] = sha.lower()
+            if _PLUGIN_JSON_REL not in seen:
+                raise UpdateError("UPDATE_DOWNLOAD_FAILED", "远端仓库缺少 .codebuddy-plugin/plugin.json，已中止更新")
+            staged_files = sorted(seen.keys())
+            _notify(progress_cb, "download_blobs")
+            _download_blobs(owner, repo, [(r, seen[r]) for r in staged_files], staging_dir, gh_runner, progress_cb)
+        else:
+            _notify(progress_cb, "download_zip")
+            zip_bytes = download_repo_zip(owner, repo, ref, token=token)
+            staged_files = _extract_zip_to_staging(zip_bytes, staging_dir)
         _notify(progress_cb, "verify")
         _verify_staging(staging_dir, target_version, tmp_root)
 

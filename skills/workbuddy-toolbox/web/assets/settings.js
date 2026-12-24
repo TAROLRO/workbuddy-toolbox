@@ -306,7 +306,7 @@
   function currentVerText() {
     var st = null, b = bridge();
     try { if (b && typeof b.getState === "function") st = b.getState(); } catch (e) {}
-    var v = (st && st.version) || (st && st.data && st.data.version) || "1.6.2";
+    var v = (st && st.version) || (st && st.data && st.data.version) || "1.6.3";
     v = String(v);
     return v.charAt(0) === "v" ? v : ("v" + v);
   }
@@ -433,7 +433,7 @@
     if (r.update_available && r.latest_version) {
       var canAuto = r.can_auto_update !== false;
       var noAutoReason = r.auto_update_reason || r.update_reason ||
-        "未检测到本机 gh 登录工具，无法直接拉取 GitHub 更新包；可点下方「复制给 AI 帮我更新」。";
+        "当前环境暂时无法直接拉取 GitHub 更新包；可点下方「复制给 AI 帮我更新」。";
       var confirmHtml = (updateState.confirmOpen && canAuto && !updateState.applying)
         ? '<div class="st-update-confirm" id="stUpdateConfirmBar">' +
             '<p class="st-update-confirm-txt">将从 GitHub 仓库下载新版本并先备份现有文件；更新完成后只重启本地工具箱服务，不会关闭或重启你的 WorkBuddy 客户端。</p>' +

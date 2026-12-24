@@ -62,6 +62,13 @@ _SHELL_NOISE = {"cd", "export", "set", "then", "do", "if", "for", "while", "else
 
 _INDEX_LOCK = threading.Lock()
 _INDEX_STATE = {"running": False, "done": 0, "total": 0, "error": None, "last": 0.0, "current": ""}
+# 待索引扫描结果短缓存 + 查询结果缓存（索引数据变更时 _QUERY_EPOCH 递增自动失效）
+_PENDING_CACHE = {"t": 0.0, "has_work": False}
+_PENDING_CACHE_LOCK = threading.Lock()
+_PENDING_TTL = 5.0
+_QUERY_CACHE = {}
+_QUERY_CACHE_LOCK = threading.Lock()
+_QUERY_EPOCH = [0]
 
 
 # ---------------------------------------------------------------------------
@@ -682,6 +689,12 @@ def sync_index(force=False):
                     con.commit()
                 _INDEX_STATE["done"] += 1
             _INDEX_STATE["last"] = time.time()
+            if todo or gone or force:
+                with _PENDING_CACHE_LOCK:
+                    _PENDING_CACHE["t"] = 0.0
+                with _QUERY_CACHE_LOCK:
+                    _QUERY_EPOCH[0] += 1
+                    _QUERY_CACHE.clear()
             return {"ok": True, "indexed": len(todo), "removed": len(gone)}
         finally:
             con.close()
@@ -694,19 +707,32 @@ def sync_index(force=False):
         _INDEX_LOCK.release()
 
 
-def ensure_index_async(force=False):
-    """若索引过期且没有任务在跑，就起一个后台线程重建。"""
-    if _INDEX_STATE["running"]:
-        return False
+def _has_pending_cached():
+    now = time.time()
+    with _PENDING_CACHE_LOCK:
+        if now - float(_PENDING_CACHE["t"] or 0.0) < _PENDING_TTL:
+            return bool(_PENDING_CACHE["has_work"])
     try:
         con = open_db()
         try:
             todo, gone = _pending_work(con)
         finally:
             con.close()
+        has_work = bool(todo or gone)
     except Exception:  # noqa: BLE001
-        todo, gone = [], []
-    if not todo and not gone and not force:
+        has_work = False
+    with _PENDING_CACHE_LOCK:
+        _PENDING_CACHE["t"] = time.time()
+        _PENDING_CACHE["has_work"] = has_work
+    return has_work
+
+
+def ensure_index_async(force=False):
+    """若索引过期且没有任务在跑，就起一个后台线程重建（5 秒内复用待索引扫描结论，避免反复全量扫盘）。"""
+    if _INDEX_STATE["running"]:
+        return False
+    has_work = force or _has_pending_cached()
+    if not has_work and not force:
         return False
     # 先标记 running，避免后台线程尚未真正启动时被状态接口误判为「没在索引」
     _INDEX_STATE["running"] = True
@@ -1266,9 +1292,9 @@ def calendar_data(month=None, uid=None):
     }
 
 
-def query(days=7, uid=None, day=None, skill=None, tool=None, cmd=None, search=None,
-          sort="recent", limit=120, account_labels=None, sid=None,
-          start=None, end=None, month=None, cal_month=None, all_dates=False):
+def _query_impl(days=7, uid=None, day=None, skill=None, tool=None, cmd=None, search=None,
+                sort="recent", limit=120, account_labels=None, sid=None,
+                start=None, end=None, month=None, cal_month=None, all_dates=False):
     """按范围与筛选条件聚合洞察数据。
 
     全局日期范围：all_dates（全部记录） > 显式 start/end > month(YYYY-MM) > day(YYYY-MM-DD) > days 预设。
@@ -1592,6 +1618,49 @@ def query(days=7, uid=None, day=None, skill=None, tool=None, cmd=None, search=No
         "index": dict(index_status(), files=indexed_files, sessions=indexed_sessions,
                       last_indexed=last_indexed),
     }
+
+
+def query(days=7, uid=None, day=None, skill=None, tool=None, cmd=None, search=None,
+          sort="recent", limit=120, account_labels=None, sid=None,
+          start=None, end=None, month=None, cal_month=None, all_dates=False):
+    """带结果缓存的 query 包装：索引 epoch、今日日期与全部筛选参数共同决定键值。
+
+    索引无变化时重复请求（15 秒轮询、来回切筛选/分页）直接返回缓存，毫秒级完成；
+    返回浅拷贝并实时刷新 index.running 等进度字段，不影响前端对索引进度的判断。
+    """
+    try:
+        lim = int(limit or 120)
+    except (TypeError, ValueError):
+        lim = 120
+    labels_key = tuple(sorted((str(k), str(v)) for k, v in (account_labels or {}).items()))
+    with _QUERY_CACHE_LOCK:
+        epoch = _QUERY_EPOCH[0]
+    key = (epoch, date.today().isoformat(), days, str(uid or ""), str(day or ""),
+           str(skill or ""), str(tool or ""), str(cmd or ""), str(search or ""),
+           str(sort or "recent"), lim, str(sid or ""), str(start or ""), str(end or ""),
+           str(month or ""), str(cal_month or ""), bool(all_dates), labels_key)
+    now = time.time()
+    with _QUERY_CACHE_LOCK:
+        ent = _QUERY_CACHE.get(key)
+        if ent is not None and (now - ent[0]) < 120.0:
+            cached = ent[1]
+            out = dict(cached)
+            idx = dict(cached.get("index") or {})
+            idx.update(index_status())
+            out["index"] = idx
+            return out
+    res = _query_impl(
+        days=days, uid=uid, day=day, skill=skill, tool=tool, cmd=cmd, search=search,
+        sort=sort, limit=limit, account_labels=account_labels, sid=sid,
+        start=start, end=end, month=month, cal_month=cal_month, all_dates=all_dates,
+    )
+    if isinstance(res, dict) and res.get("ok") is not False:
+        with _QUERY_CACHE_LOCK:
+            if len(_QUERY_CACHE) >= 32:
+                for old_k, _v in sorted(_QUERY_CACHE.items(), key=lambda kv: kv[1][0])[:16]:
+                    _QUERY_CACHE.pop(old_k, None)
+            _QUERY_CACHE[key] = (now, res)
+    return res
 
 
 # ---------------------------------------------------------------------------

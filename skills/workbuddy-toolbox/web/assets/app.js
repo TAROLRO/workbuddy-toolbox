@@ -4155,6 +4155,17 @@
     }
   }
 
+  function _stateRenderSig(d) {
+    // 排除每秒都变的 generated_at 后做轻量序列化比对：数据没变就不整页 innerHTML 重绘
+    try {
+      var obj = {};
+      for (var k in d) {
+        if (Object.prototype.hasOwnProperty.call(d, k) && k !== "generated_at") obj[k] = d[k];
+      }
+      return JSON.stringify(obj);
+    } catch (e) { return ""; }
+  }
+
   function loadState(opts) {
     // 轮询跟着可见性和页面走：隐藏时不发请求；每次请求带序号与发起时所在页面，
     // 后台返回时如果已切页 / 有更新的请求，就丢弃渲染，避免旧响应覆盖新页面状态
@@ -4178,7 +4189,7 @@
           state.days = dsdCfg;
           renderDaysUi(d);
           applySwitchState(d.switch_state);
-          return loadState({ force: true });
+          return loadState();
         }
         if (d.config && !MG._prefsInitDone) {
           MG._prefsInitDone = true;
@@ -4189,7 +4200,11 @@
         var lbl = $("#syncLbl");
         if (lbl) lbl.textContent = "更新于 " + clockNow();
         if (state.view !== viewAt || state.days !== daysAt) return; // 已切页/切范围：只更新数据，不重绘当前页面
-        render(d);
+        var rsig = _stateRenderSig(d);
+        if (!rsig || rsig !== state._lastRenderSig) {
+          render(d);
+          if (rsig) state._lastRenderSig = rsig;
+        }
         applySwitchState(d.switch_state);
       } else {
         showErrBar([msgOf(d || { ok: false })], { force: true });
@@ -4259,7 +4274,7 @@
     if (state._daysAbort) { try { state._daysAbort.abort(); } catch (e0) {} }
     var ctrl = (typeof AbortController !== "undefined") ? new AbortController() : null;
     state._daysAbort = ctrl;
-    loadState({ force: true, signal: ctrl ? ctrl.signal : undefined });
+    loadState({ signal: ctrl ? ctrl.signal : undefined });
   }
 
   /* ---------- 上下文洞察 ---------- */
@@ -6857,7 +6872,7 @@
     if (document.visibilityState === "hidden") return;
     if (state.busy) return;
     if (state.view === "insights") { if (!INS.loading) loadInsights(); return; }
-    if (!$("#modalMask").classList.contains("show") && !(loginMaskEl && loginMaskEl.classList.contains("show"))) loadState({ force: true });
+    if (!$("#modalMask").classList.contains("show") && !(loginMaskEl && loginMaskEl.classList.contains("show")) && Date.now() - lastLoadedAt > 8000) loadState();
   });
   window.addEventListener("focus", function () {
     if (document.visibilityState === "hidden" || state.busy) return;
@@ -6868,7 +6883,7 @@
     }
   });
 
-  loadState({ force: true });
+  loadState();
 
   setInterval(function () {
     if (state.view === "insights") return; // 洞察页有自己的刷新节奏
