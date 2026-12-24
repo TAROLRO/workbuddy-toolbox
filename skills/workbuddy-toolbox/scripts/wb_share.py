@@ -1,0 +1,1037 @@
+# -*- coding: utf-8 -*-
+"""WorkBuddy Toolbox v1.6.0 省心共享圈与临时车道（纯标准库，不 import wb_toolbox）。"""
+import copy
+import datetime
+import json
+import os
+import tempfile
+import time
+import uuid
+
+VERSION = "1.6.0"
+
+_EXTRAS_KEYS = ("spaces", "memory", "connectors", "automations", "cloud_mapping")
+_REASON_LABELS = {
+    "capability": "模型/工具不支持当前任务",
+    "credits": "想保留前序号额度",
+    "temp": "临时使用稍后切回",
+}
+
+
+class ShareError(Exception):
+    def __init__(self, code, message=""):
+        self.code = code
+        self.message = message or str(code)
+        super().__init__(self.message)
+
+    def to_dict(self):
+        return {"ok": False, "error": {"code": self.code, "message": self.message}}
+
+
+def _now_iso():
+    return datetime.datetime.now().strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _uniq_str(seq):
+    out = []
+    seen = set()
+    for v in seq or []:
+        if isinstance(v, str) and v and v not in seen:
+            seen.add(v)
+            out.append(v)
+    return out
+
+
+def _atomic_write_json(path, data):
+    folder = os.path.dirname(os.path.abspath(path)) or "."
+    if not os.path.isdir(folder):
+        os.makedirs(folder, exist_ok=True)
+    fd, tmp = tempfile.mkstemp(prefix=".tmp_share_", dir=folder)
+    try:
+        with os.fdopen(fd, "w", encoding="utf-8") as f:
+            json.dump(data, f, ensure_ascii=False, indent=2)
+            f.flush()
+            try:
+                os.fsync(f.fileno())
+            except OSError:
+                pass
+        os.replace(tmp, path)
+    except Exception:
+        try:
+            if os.path.isfile(tmp):
+                os.remove(tmp)
+        except OSError:
+            pass
+        raise
+
+
+def _read_json(path, default):
+    try:
+        if not os.path.isfile(path):
+            return copy.deepcopy(default)
+        with open(path, "r", encoding="utf-8") as f:
+            val = json.load(f)
+        return val
+    except Exception:
+        return copy.deepcopy(default)
+
+
+def _state_path(toolbox_dir):
+    return os.path.join(toolbox_dir, "share-state.json")
+
+
+def _lane_path(toolbox_dir):
+    return os.path.join(toolbox_dir, "session-lane.json")
+
+
+def _default_state():
+    return {
+        "dismissed_new_uids": [],
+        "last_fill_text": "",
+        "last_fill_at": "",
+        "last_inherit_text": "",
+    }
+
+
+def _load_state(toolbox_dir):
+    raw = _read_json(_state_path(toolbox_dir), {})
+    st = _default_state()
+    if isinstance(raw, dict):
+        st["dismissed_new_uids"] = _uniq_str(raw.get("dismissed_new_uids"))
+        for k in ("last_fill_text", "last_fill_at", "last_inherit_text"):
+            if isinstance(raw.get(k), str):
+                st[k] = raw[k]
+    return st
+
+
+def _save_state(toolbox_dir, st):
+    _atomic_write_json(_state_path(toolbox_dir), st)
+
+
+def _bound_accounts(toolbox_dir):
+    raw = _read_json(os.path.join(toolbox_dir, "accounts.json"), {})
+    items = []
+    if isinstance(raw, dict):
+        items = raw.get("accounts") or []
+    elif isinstance(raw, list):
+        items = raw
+    out, seen = [], set()
+    for it in items or []:
+        if not isinstance(it, dict):
+            continue
+        uid = it.get("uid")
+        if not isinstance(uid, str) or not uid or uid in seen:
+            continue
+        seen.add(uid)
+        name = it.get("name")
+        label = name if isinstance(name, str) and name.strip() else uid[:8]
+        out.append({"uid": uid, "label": label})
+    return out
+
+
+def _label_map(toolbox_dir):
+    return {a["uid"]: a["label"] for a in _bound_accounts(toolbox_dir)}
+
+
+def _label_of(lmap, uid):
+    if not uid:
+        return ""
+    return lmap.get(uid) or str(uid)[:8]
+
+
+# ---------------------------------------------------------------------------
+# 共享圈配置规范化
+# ---------------------------------------------------------------------------
+
+def normalize_circle_config(raw, strict=False):
+    if raw is None:
+        return None
+    if not isinstance(raw, dict):
+        if strict:
+            raise ShareError("BAD_REQUEST", "共享圈配置格式不正确")
+        return None
+
+    scope_mode = raw.get("scope_mode", "all")
+    if scope_mode == "none":
+        return None
+    if scope_mode not in ("all", "custom"):
+        if strict:
+            raise ShareError("BAD_REQUEST", "不支持的共享范围模式 scope_mode")
+        scope_mode = "all"
+
+    content_mode = raw.get("content_mode", "all")
+    if content_mode not in ("all", "spaces", "manual"):
+        if strict:
+            raise ShareError("BAD_REQUEST", "不支持的共享内容模式 content_mode")
+        content_mode = "all"
+
+    bools = {}
+    for k, default_v in (("follow_switch", True), ("follow_relay", True), ("keep_both", True)):
+        v = raw.get(k, default_v)
+        if not isinstance(v, bool):
+            if strict:
+                raise ShareError("BAD_REQUEST", "开关 %s 必须是布尔值" % k)
+            v = default_v
+        bools[k] = v
+
+    if "account_uids" in raw and raw.get("account_uids") is not None and not isinstance(raw.get("account_uids"), list):
+        if strict:
+            raise ShareError("BAD_REQUEST", "account_uids 必须是列表")
+        return None
+    account_uids = _uniq_str(raw.get("account_uids"))
+    if not account_uids:
+        return None
+
+    if raw.get("pool_owner_uids") is None:
+        pool_owner_uids = list(account_uids)
+    elif isinstance(raw.get("pool_owner_uids"), list):
+        pool_owner_uids = _uniq_str(raw.get("pool_owner_uids"))
+    else:
+        if strict:
+            raise ShareError("BAD_REQUEST", "pool_owner_uids 必须是列表")
+        pool_owner_uids = list(account_uids)
+
+    if strict:
+        for lk in ("spaces", "session_ids", "known_uids"):
+            if raw.get(lk) is not None and not isinstance(raw.get(lk), list):
+                raise ShareError("BAD_REQUEST", "%s 必须是列表" % lk)
+
+    spaces = _uniq_str(raw.get("spaces") if isinstance(raw.get("spaces"), list) else [])
+    session_ids = _uniq_str(raw.get("session_ids") if isinstance(raw.get("session_ids"), list) else [])
+    known_uids = _uniq_str(raw.get("known_uids") if isinstance(raw.get("known_uids"), list) else [])
+
+    if content_mode == "spaces":
+        scope_desc = "空间：" + "、".join(spaces) if spaces else "按空间挑选的对话"
+    elif content_mode == "manual":
+        scope_desc = "手动挑选的对话"
+    else:
+        scope_desc = "全部本地对话"
+
+    group_id = raw.get("group_id") if isinstance(raw.get("group_id"), str) else ""
+    group_name = raw.get("group_name") if isinstance(raw.get("group_name"), str) else ""
+    updated_at = raw.get("updated_at") if isinstance(raw.get("updated_at"), str) and raw.get("updated_at") else _now_iso()
+    last_fill_report = raw.get("last_fill_report") if isinstance(raw.get("last_fill_report"), str) else ""
+
+    return {
+        "account_uids": account_uids,
+        "pool_owner_uids": pool_owner_uids,
+        "scope_mode": scope_mode,
+        "content_mode": content_mode,
+        "spaces": spaces,
+        "session_ids": session_ids,
+        "mode": "copy",
+        "follow_switch": bools["follow_switch"],
+        "follow_relay": bools["follow_relay"],
+        "keep_both": bools["keep_both"],
+        "scope_desc": scope_desc,
+        "group_id": group_id or "",
+        "group_name": group_name or "",
+        "known_uids": known_uids,
+        "last_fill_report": last_fill_report,
+        "updated_at": updated_at,
+    }
+
+
+def _extras_from_config(current_config):
+    mg = (current_config or {}).get("mg_extras")
+    out = {}
+    if isinstance(mg, dict):
+        for k in _EXTRAS_KEYS:
+            if k in mg and isinstance(mg[k], bool):
+                out[k] = mg[k]
+    return out
+
+
+# ---------------------------------------------------------------------------
+# 数据集与共享池计算（按逻辑家族 lid 去重，复制新 sid 算已拥有）
+# ---------------------------------------------------------------------------
+
+def _load_dataset(lg):
+    con_w = con_l = None
+    try:
+        con_w = lg._open_workbuddy_ro()
+        con_l = lg._open_lineage(True)
+        return lg._load_local_dataset(con_l, con_w)
+    finally:
+        for con in (con_l, con_w):
+            if con is not None:
+                try:
+                    con.close()
+                except Exception:
+                    pass
+
+
+def _row_space_name(row, space_map):
+    sid_space = row.get("space_id")
+    if sid_space in (space_map or {}):
+        sp = space_map.get(sid_space)
+        if isinstance(sp, dict) and sp.get("name"):
+            return sp.get("name")
+    for k in ("space", "space_name"):
+        if isinstance(row.get(k), str) and row.get(k):
+            return row.get(k)
+    return ""
+
+
+def _build_pool(dataset, content_mode, spaces, session_ids, pool_owner_uids):
+    rows_local, space_map, lid_by_sid, _by_lid, _prev_map = dataset
+    spaces_set = set(spaces or [])
+    sess_set = set(session_ids or [])
+    owners_set = set(pool_owner_uids or [])
+
+    member_lids = {}
+    member_rows = {}
+    lid_owner_sids = {}  # lid -> {uid: first_sid}（所有本地会话，用于精确归属）
+
+    for r in rows_local or []:
+        if (r.get("transport") or "local") != "local":
+            continue
+        sid = r.get("id")
+        uid = r.get("user_id")
+        if not sid:
+            continue
+        lid = lid_by_sid.get(sid) or sid
+        if uid:
+            member_lids.setdefault(uid, set()).add(lid)
+            member_rows.setdefault(uid, []).append(lid)
+            per = lid_owner_sids.setdefault(lid, {})
+            if uid not in per:
+                per[uid] = sid
+
+    pool_map = {}
+    order = []
+    for r in rows_local or []:
+        if (r.get("transport") or "local") != "local":
+            continue
+        uid = r.get("user_id")
+        if uid not in owners_set:
+            continue
+        sid = r.get("id")
+        if not sid:
+            continue
+        if content_mode == "spaces":
+            if _row_space_name(r, space_map) not in spaces_set:
+                continue
+        elif content_mode == "manual":
+            if sid not in sess_set:
+                continue
+        lid = lid_by_sid.get(sid) or sid
+        if lid not in pool_map:
+            title = r.get("custom_title") or r.get("title") or "未命名对话"
+            pool_map[lid] = {"lid": lid, "sid": sid, "title": title, "owners": {}}
+            order.append(lid)
+        item = pool_map[lid]
+        item["owners"].setdefault(uid, sid)
+
+    pool_items = [pool_map[lid] for lid in order]
+    return pool_items, member_lids, member_rows, lid_owner_sids
+
+
+def _source_sid_for_item(item, target_uid, pool_owner_uids, lid_owner_sids, prefer_uid=None):
+    if prefer_uid:
+        sid = (item.get("owners") or {}).get(prefer_uid)
+        if sid:
+            return sid
+        sid = (lid_owner_sids.get(item["lid"]) or {}).get(prefer_uid)
+        if sid:
+            return sid
+    for owner in pool_owner_uids or []:
+        if owner == target_uid:
+            continue
+        sid = (item.get("owners") or {}).get(owner)
+        if sid:
+            return sid
+    for owner, sid in (lid_owner_sids.get(item["lid"]) or {}).items():
+        if owner != target_uid:
+            return sid
+    return None
+
+
+def _groups_list_safe(lg):
+    try:
+        raw = lg.groups_list()
+    except Exception:
+        return []
+    if isinstance(raw, dict):
+        gs = raw.get("groups")
+        return gs if isinstance(gs, list) else []
+    return raw if isinstance(raw, list) else []
+
+
+def _saved_group_result(res, fallback_group):
+    if isinstance(res, dict):
+        g = res.get("group")
+        if isinstance(g, dict):
+            return g
+        if res.get("group_id"):
+            return res
+    return fallback_group
+
+
+# ---------------------------------------------------------------------------
+# 公开共享函数
+# ---------------------------------------------------------------------------
+
+def apply_share_setup(settings, toolbox_dir, lg, current_config, mark_guide_done_version=None):
+    settings = dict(settings or {})
+    current_config = current_config or {}
+    scope_mode = settings.get("scope_mode", "all")
+    if scope_mode not in ("all", "custom", "none"):
+        raise ShareError("BAD_REQUEST", "不支持的共享范围模式")
+    content_mode = settings.get("content_mode", "all")
+    if content_mode not in ("all", "spaces", "manual"):
+        raise ShareError("BAD_REQUEST", "不支持的共享内容模式")
+
+    bool_vals = {}
+    for k, dv in (("follow_switch", True), ("follow_relay", True), ("keep_both", True), ("initial_fill", True)):
+        v = settings.get(k, dv)
+        if not isinstance(v, bool):
+            raise ShareError("BAD_REQUEST", "选项 %s 必须是布尔值" % k)
+        bool_vals[k] = v
+
+    policy = settings.get("new_account_policy", "ask")
+    if policy not in ("ask", "auto", "none"):
+        raise ShareError("BAD_REQUEST", "新绑定账号处理方式不正确")
+
+    bound = _bound_accounts(toolbox_dir)
+    bound_uids = [a["uid"] for a in bound]
+    bound_set = set(bound_uids)
+    label_map = {a["uid"]: a["label"] for a in bound}
+
+    if scope_mode == "none":
+        config_patch = {
+            "share_circle_config": None,
+            "share_new_account_policy": policy,
+            "mg_default_mode": "copy",
+        }
+        if mark_guide_done_version:
+            config_patch["guide_done_version"] = mark_guide_done_version
+        return {
+            "ok": True,
+            "config_patch": config_patch,
+            "circle": None,
+            "group": None,
+            "report": "已设为暂不自动共享，各账号保持独立；默认采用复制副本方式，原对话始终保留。",
+            "setup": {
+                "group_id": "",
+                "group_name": "",
+                "pool_total": 0,
+                "fill": {"copied": 0, "skipped": 0, "errors": [], "batch_ids": []},
+            },
+        }
+
+    raw_uids = settings.get("account_uids")
+    if scope_mode == "all" and not (isinstance(raw_uids, list) and raw_uids):
+        account_uids = list(bound_uids)
+    else:
+        account_uids = [u for u in _uniq_str(raw_uids if isinstance(raw_uids, list) else []) if u in bound_set]
+
+    if len(account_uids) < 2:
+        raise ShareError("BAD_REQUEST", "共享圈至少需要选择 2 个已绑定账号")
+
+    spaces = _uniq_str(settings.get("spaces") if isinstance(settings.get("spaces"), list) else [])
+    session_ids = _uniq_str(settings.get("session_ids") if isinstance(settings.get("session_ids"), list) else [])
+
+    old_circle = normalize_circle_config(current_config.get("share_circle_config"), strict=False)
+    groups = _groups_list_safe(lg)
+    group_map = {g.get("group_id"): g for g in groups if isinstance(g, dict) and g.get("group_id")}
+    old_gid = (old_circle or {}).get("group_id") or ""
+    reuse_gid = old_gid if old_gid and old_gid in group_map else ""
+    old_group = group_map.get(reuse_gid) or {}
+
+    if scope_mode == "all" and len(account_uids) == len(bound_uids) and content_mode == "all":
+        group_name = "全账号共享圈"
+    elif content_mode in ("spaces", "manual"):
+        group_name = "项目精选共享圈"
+    else:
+        group_name = "%d 号共享圈" % len(account_uids)
+
+    dataset = _load_dataset(lg)
+    pool_items, member_lids, _member_rows, lid_owner_sids = _build_pool(
+        dataset, content_mode, spaces, session_ids, account_uids
+    )
+
+    group_dict = {
+        "name": group_name,
+        "mode": "copy",
+        "target_policy": "to_target",
+        "fixed_target_uid": "",
+        "allowed_target_uids": list(account_uids),
+        "trigger_manual": bool_vals["follow_switch"],
+        "trigger_relay": bool_vals["follow_relay"],
+        "conflict_policy": "keep_both" if bool_vals["keep_both"] else "pause",
+        "cloud_policy": "skip",
+        "enabled": True,
+        "member_sids": [it["sid"] for it in pool_items],
+        "excluded_sids": list(old_group.get("excluded_sids") or []),
+        "filter": {
+            "space": spaces[0] if (content_mode == "spaces" and len(spaces) == 1) else "",
+            "keyword": "",
+        },
+        "extras": _extras_from_config(current_config),
+    }
+    if reuse_gid:
+        group_dict["group_id"] = reuse_gid
+
+    save_res = lg.groups_save(group_dict)
+    saved_group = _saved_group_result(save_res, group_dict)
+    saved_gid = saved_group.get("group_id") or reuse_gid or ""
+
+    fill = {"copied": 0, "skipped": 0, "errors": [], "batch_ids": []}
+    last_fill_text = ""
+    state = _load_state(toolbox_dir)
+    if bool_vals["initial_fill"]:
+        for t in account_uids:
+            try:
+                t_lids = member_lids.get(t, set())
+                src_sids = []
+                for it in pool_items:
+                    if it["lid"] in t_lids:
+                        continue
+                    s = _source_sid_for_item(it, t, account_uids, lid_owner_sids)
+                    if s:
+                        src_sids.append(s)
+                if not src_sids:
+                    continue
+                r = lg.execute_transfer({
+                    "mode": "copy",
+                    "ids": src_sids,
+                    "to_uid": t,
+                    "kind": "share_init_fill",
+                }) or {}
+                fill["copied"] += int(r.get("copied") or 0)
+                fill["skipped"] += int(r.get("skipped") or 0)
+                if r.get("op_id"):
+                    fill["batch_ids"].append(r["op_id"])
+            except Exception as e:
+                fill["errors"].append({"to_uid": t, "message": str(e)})
+        last_fill_text = "刚刚（首次自动补齐）"
+        state["last_fill_text"] = last_fill_text
+        state["last_fill_at"] = _now_iso()
+        _save_state(toolbox_dir, state)
+
+    circle = normalize_circle_config({
+        "account_uids": account_uids,
+        "pool_owner_uids": list(account_uids),
+        "scope_mode": scope_mode,
+        "content_mode": content_mode,
+        "spaces": spaces,
+        "session_ids": session_ids,
+        "follow_switch": bool_vals["follow_switch"],
+        "follow_relay": bool_vals["follow_relay"],
+        "keep_both": bool_vals["keep_both"],
+        "group_id": saved_gid,
+        "group_name": saved_group.get("name") or group_name,
+        "known_uids": list(bound_uids),
+        "last_fill_report": last_fill_text,
+        "updated_at": _now_iso(),
+    }, strict=True)
+
+    if bool_vals["initial_fill"]:
+        report = "已自动建好共享规则「%s」，并把缺的对话补齐了（共复制 %d 份，跳过 %d 份已有的）" % (
+            circle["group_name"], fill["copied"], fill["skipped"]
+        )
+    else:
+        report = "已自动建好共享规则「%s」，圈内对话会在切号或接力时自动复制带上，也可随时一键补齐" % circle["group_name"]
+    if fill["errors"]:
+        report += "（有 %d 个账号暂未补齐成功，可稍后再试）" % len(fill["errors"])
+    if not circle["group_name"]:
+        report = report.replace("「」", "「共享圈」")
+    _ = label_map
+
+    config_patch = {"share_circle_config": circle, "share_new_account_policy": policy}
+    if mark_guide_done_version:
+        config_patch["guide_done_version"] = mark_guide_done_version
+
+    return {
+        "ok": True,
+        "config_patch": config_patch,
+        "circle": circle,
+        "group": saved_group,
+        "report": report,
+        "setup": {
+            "group_id": saved_gid,
+            "group_name": circle["group_name"],
+            "pool_total": len(pool_items),
+            "fill": fill,
+        },
+    }
+
+
+def compute_share_status(current_config, toolbox_dir, lg, active_uid=""):
+    cfg = current_config or {}
+    policy = cfg.get("share_new_account_policy")
+    if policy not in ("ask", "auto", "none"):
+        policy = "ask"
+    state = _load_state(toolbox_dir)
+    bound = _bound_accounts(toolbox_dir)
+    bound_uids = [a["uid"] for a in bound]
+    label_map = {a["uid"]: a["label"] for a in bound}
+
+    circle = normalize_circle_config(cfg.get("share_circle_config"), strict=False)
+    if circle is None:
+        return {
+            "ok": True,
+            "enabled": False,
+            "configured": False,
+            "circle_name": "",
+            "group_id": "",
+            "scope_desc": "",
+            "mode": "copy",
+            "follow_switch": True,
+            "follow_relay": True,
+            "new_account_policy": policy,
+            "pool_total": 0,
+            "pending_count": 0,
+            "missing_total": 0,
+            "missing_copies": 0,
+            "avg_pct": 0,
+            "rows": [],
+            "new_accounts": [],
+            "unjoined": [{"uid": u, "label": label_map[u]} for u in bound_uids],
+            "last_sync_text": state.get("last_fill_text") or "",
+        }
+
+    dataset = _load_dataset(lg)
+    pool_items, member_lids, member_rows, _lid_owner_sids = _build_pool(
+        dataset, circle["content_mode"], circle["spaces"], circle["session_ids"], circle["pool_owner_uids"]
+    )
+    pool_total = len(pool_items)
+    pool_lids = set(it["lid"] for it in pool_items)
+    members = circle["account_uids"]
+
+    rows = []
+    for uid in members:
+        m_lids = member_lids.get(uid, set())
+        have_lids = m_lids & pool_lids
+        have = len(have_lids)
+        target = pool_total
+        missing_items = [it for it in pool_items if it["lid"] not in have_lids]
+        missing = target - have
+        non_shared = sum(1 for l in member_rows.get(uid, []) if l not in pool_lids)
+        pct = int(round(have * 100.0 / target)) if target else 100
+        rows.append({
+            "uid": uid,
+            "label": _label_of(label_map, uid),
+            "have": have,
+            "target": target,
+            "missing": missing,
+            "missing_titles": [it["title"] for it in missing_items[:6]],
+            "non_shared": non_shared,
+            "pct": pct,
+            "is_current": (uid == active_uid),
+        })
+
+    pending_count = 0
+    for it in pool_items:
+        if any(it["lid"] not in member_lids.get(u, set()) for u in members):
+            pending_count += 1
+
+    known = set(circle.get("known_uids") or [])
+    in_circle = set(members)
+    dismissed = set(state.get("dismissed_new_uids") or [])
+    new_accounts = [
+        {"uid": u, "label": label_map[u]}
+        for u in bound_uids
+        if policy != "none" and u not in known and u not in in_circle and u not in dismissed
+    ]
+    unjoined = [{"uid": u, "label": label_map[u]} for u in bound_uids if u not in in_circle]
+
+    avg_pct = int(round(sum(r["pct"] for r in rows) / len(rows))) if rows else 0
+
+    return {
+        "ok": True,
+        "enabled": True,
+        "configured": True,
+        "circle_name": circle.get("group_name") or circle.get("group_id") or "共享圈",
+        "group_id": circle.get("group_id") or "",
+        "scope_desc": circle.get("scope_desc") or "",
+        "mode": "copy",
+        "follow_switch": circle["follow_switch"],
+        "follow_relay": circle["follow_relay"],
+        "new_account_policy": policy,
+        "pool_total": pool_total,
+        "pending_count": pending_count,
+        "missing_total": pending_count,
+        "missing_copies": sum(r["missing"] for r in rows),
+        "avg_pct": avg_pct,
+        "rows": rows,
+        "new_accounts": new_accounts,
+        "unjoined": unjoined,
+        "last_sync_text": state.get("last_fill_text") or "",
+    }
+
+
+def share_fill_now(current_config, toolbox_dir, lg, active_uid="", to_uids=None, pair_from_uid=None, pair_to_uid=None, reason_kind="share_fill"):
+    cfg = current_config or {}
+    circle = normalize_circle_config(cfg.get("share_circle_config"), strict=False)
+    if circle is None:
+        raise ShareError("NO_CIRCLE", "还没有共享圈，请先配置共享范围")
+
+    dataset = _load_dataset(lg)
+    pool_items, member_lids, _member_rows, lid_owner_sids = _build_pool(
+        dataset, circle["content_mode"], circle["spaces"], circle["session_ids"], circle["pool_owner_uids"]
+    )
+    owners = circle["pool_owner_uids"]
+
+    if pair_from_uid and pair_to_uid:
+        plan = [(pair_to_uid, pair_from_uid)]
+    else:
+        if isinstance(to_uids, list) and to_uids:
+            members = set(circle["account_uids"])
+            targets = [u for u in _uniq_str(to_uids) if u in members]
+        else:
+            targets = list(circle["account_uids"])
+        plan = [(t, None) for t in targets]
+
+    copied, skipped = 0, 0
+    errors = []
+    for t, prefer in plan:
+        try:
+            t_lids = member_lids.get(t, set())
+            src_sids = []
+            for it in pool_items:
+                if it["lid"] in t_lids:
+                    continue
+                if prefer is not None:
+                    has_src = prefer in (it.get("owners") or {}) or prefer in (lid_owner_sids.get(it["lid"]) or {})
+                    if not has_src:
+                        continue
+                s = _source_sid_for_item(it, t, owners, lid_owner_sids, prefer_uid=prefer)
+                if s:
+                    src_sids.append(s)
+            if not src_sids:
+                continue
+            r = lg.execute_transfer({
+                "mode": "copy",
+                "ids": src_sids,
+                "to_uid": t,
+                "kind": reason_kind or "share_fill",
+            }) or {}
+            copied += int(r.get("copied") or 0)
+            skipped += int(r.get("skipped") or 0)
+        except Exception as e:
+            errors.append({"to_uid": t, "message": str(e)})
+
+    state = _load_state(toolbox_dir)
+    state["last_fill_text"] = "刚刚（手动补齐）"
+    state["last_fill_at"] = _now_iso()
+    _save_state(toolbox_dir, state)
+
+    if copied or skipped:
+        report = "补齐完成：新复制 %d 份对话，跳过 %d 份已有的" % (copied, skipped)
+    else:
+        report = "已检查共享范围，当前需要的内容都已在目标账号上（本次新增复制 %d 份）" % copied
+    if errors:
+        report += "（%d 个目标补齐时遇到问题，可稍后再试）" % len(errors)
+
+    status = compute_share_status(cfg, toolbox_dir, lg, active_uid=active_uid)
+    return {
+        "ok": True,
+        "copied": copied,
+        "skipped": skipped,
+        "errors": errors,
+        "report": report,
+        "status": status,
+    }
+
+
+def share_inherit_apply(current_config, toolbox_dir, lg, target_uids, contribute_own=False, fill_now=True, active_uid=""):
+    cfg = current_config or {}
+    circle = normalize_circle_config(cfg.get("share_circle_config"), strict=False)
+    if circle is None or not circle.get("group_id"):
+        raise ShareError("NO_CIRCLE", "还没有共享圈，请先配置共享范围")
+    if not isinstance(contribute_own, bool) or not isinstance(fill_now, bool):
+        raise ShareError("BAD_REQUEST", "继承开关参数必须是布尔值")
+
+    bound = _bound_accounts(toolbox_dir)
+    bound_set = {a["uid"] for a in bound}
+    label_map = {a["uid"]: a["label"] for a in bound}
+    targets = [u for u in _uniq_str(target_uids if isinstance(target_uids, list) else []) if u in bound_set]
+    if not targets:
+        raise ShareError("BAD_REQUEST", "请选择要加入共享圈的已绑定账号")
+
+    old_members = circle["account_uids"]
+    newly_added = [u for u in targets if u not in set(old_members)]
+    new_members = _uniq_str(old_members + targets)
+    new_pool_owners = _uniq_str(circle["pool_owner_uids"] + (targets if contribute_own else []))
+
+    gid = circle["group_id"]
+    groups = _groups_list_safe(lg)
+    old_group = {}
+    for g in groups:
+        if isinstance(g, dict) and g.get("group_id") == gid:
+            old_group = g
+            break
+
+    dataset = _load_dataset(lg)
+    pool_items, _member_lids, _member_rows, _lid_owner_sids = _build_pool(
+        dataset, circle["content_mode"], circle["spaces"], circle["session_ids"], new_pool_owners
+    )
+    member_sids = [it["sid"] for it in pool_items]
+    if circle["content_mode"] == "manual":
+        member_sids = _uniq_str(member_sids + list(circle.get("session_ids") or []))
+
+    group_dict = {
+        "group_id": gid,
+        "name": old_group.get("name") or circle.get("group_name") or "共享圈",
+        "mode": old_group.get("mode") or circle.get("mode") or "copy",
+        "target_policy": old_group.get("target_policy") or "to_target",
+        "fixed_target_uid": old_group.get("fixed_target_uid") or "",
+        "member_sids": member_sids,
+        "allowed_target_uids": list(new_members),
+        "excluded_sids": list(old_group.get("excluded_sids") or []),
+        "filter": old_group.get("filter") or {
+            "space": circle["spaces"][0] if (circle["content_mode"] == "spaces" and len(circle["spaces"]) == 1) else "",
+            "keyword": "",
+        },
+        "extras": old_group.get("extras") if isinstance(old_group.get("extras"), dict) else _extras_from_config(cfg),
+        "conflict_policy": old_group.get("conflict_policy") or ("keep_both" if circle["keep_both"] else "pause"),
+        "trigger_manual": old_group.get("trigger_manual", circle["follow_switch"]),
+        "trigger_relay": old_group.get("trigger_relay", circle["follow_relay"]),
+        "cloud_policy": old_group.get("cloud_policy") or "skip",
+        "enabled": True if old_group.get("enabled", True) else True,
+    }
+    lg.groups_save(group_dict)
+
+    known_uids = _uniq_str(list(circle.get("known_uids") or []) + targets + [a["uid"] for a in bound])
+    updated_circle = dict(circle)
+    updated_circle.update({
+        "account_uids": new_members,
+        "pool_owner_uids": new_pool_owners,
+        "known_uids": known_uids,
+        "updated_at": _now_iso(),
+    })
+    updated_circle = normalize_circle_config(updated_circle, strict=True)
+
+    merged_cfg = dict(cfg)
+    merged_cfg["share_circle_config"] = updated_circle
+
+    copied, skipped, errors = 0, 0, []
+    if fill_now:
+        fill_to = new_members if contribute_own else targets
+        fr = share_fill_now(
+            merged_cfg, toolbox_dir, lg, active_uid=active_uid,
+            to_uids=fill_to, reason_kind="share_inherit_fill",
+        )
+        copied = fr.get("copied") or 0
+        skipped = fr.get("skipped") or 0
+        errors = fr.get("errors") or []
+
+    tlabels = [label_map.get(u) or u[:8] for u in (newly_added or targets)]
+    tnames = "、".join("「%s」" % x for x in tlabels)
+    if contribute_own:
+        report = "已把共享策略同步给 %s，它已有的对话也已分享进共享圈并双向补齐" % tnames
+    else:
+        report = "已把共享策略同步给 %s，圈内对话已复制给它，它的私有对话保持不外传" % tnames
+    if not fill_now:
+        report = "已把共享规则同步给 %s（按你的选择暂未立即补齐，可稍后在面板一键补齐）" % tnames
+
+    state = _load_state(toolbox_dir)
+    state["last_inherit_text"] = "刚刚 · 已同步给" + tnames
+    _save_state(toolbox_dir, state)
+
+    status = compute_share_status(merged_cfg, toolbox_dir, lg, active_uid=active_uid)
+    return {
+        "ok": True,
+        "config_patch": {"share_circle_config": updated_circle},
+        "added_uids": newly_added,
+        "added_labels": [label_map.get(u) or u[:8] for u in newly_added],
+        "copied": copied,
+        "skipped": skipped,
+        "errors": errors,
+        "status": status,
+        "report": report,
+    }
+
+
+def dismiss_new_accounts(uids, toolbox_dir):
+    state = _load_state(toolbox_dir)
+    state["dismissed_new_uids"] = _uniq_str(list(state.get("dismissed_new_uids") or []) + _uniq_str(uids if isinstance(uids, list) else []))
+    _save_state(toolbox_dir, state)
+    return {"ok": True}
+
+
+# ---------------------------------------------------------------------------
+# 临时车道（session-lane.json）
+# ---------------------------------------------------------------------------
+
+_LANE_KEYS = (
+    "active", "anchor_uid", "skipped_uids", "reason", "protect_minutes",
+    "started_at", "protect_until", "temp_sids", "origin_next_uid",
+    "last_auto_note", "last_note_at",
+)
+
+
+def _default_lane():
+    return {
+        "active": False,
+        "anchor_uid": "",
+        "skipped_uids": [],
+        "reason": "",
+        "protect_minutes": 30,
+        "started_at": 0.0,
+        "protect_until": 0.0,
+        "temp_sids": [],
+        "origin_next_uid": "",
+        "last_auto_note": "",
+        "last_note_at": 0.0,
+    }
+
+
+def _normalize_lane(raw):
+    st = _default_lane()
+    if not isinstance(raw, dict):
+        return st
+    st["active"] = bool(raw.get("active", False))
+    for k in ("anchor_uid", "reason", "origin_next_uid", "last_auto_note"):
+        if isinstance(raw.get(k), str):
+            st[k] = raw[k]
+    st["skipped_uids"] = _uniq_str(raw.get("skipped_uids") if isinstance(raw.get("skipped_uids"), list) else [])
+    st["temp_sids"] = _uniq_str(raw.get("temp_sids") if isinstance(raw.get("temp_sids"), list) else [])
+    for k, cast in (("protect_minutes", int), ("started_at", float), ("protect_until", float), ("last_note_at", float)):
+        try:
+            st[k] = cast(raw.get(k, st[k]))
+        except Exception:
+            pass
+    return st
+
+
+def lane_load(toolbox_dir, now=None):
+    st = _normalize_lane(_read_json(_lane_path(toolbox_dir), {}))
+    now_ts = time.time() if now is None else float(now)
+    if st["active"] and now_ts >= st["protect_until"]:
+        st = _default_lane()
+        _atomic_write_json(_lane_path(toolbox_dir), st)
+    return st
+
+
+def lane_compute_next_hop(lane_state, candidates, current_uid, default_next_uid):
+    lane_state = lane_state or {}
+    cands = [c for c in (candidates or []) if c]
+    if not lane_state.get("active"):
+        return default_next_uid or (cands[0] if cands else "")
+
+    anchor = lane_state.get("anchor_uid") or ""
+    skipped = set(lane_state.get("skipped_uids") or [])
+    if anchor in cands:
+        idx = cands.index(anchor) + 1
+        for c in cands[idx:]:
+            if c not in skipped and c != current_uid:
+                return c
+        return ""
+
+    for c in cands:
+        if c not in skipped and c != current_uid:
+            return c
+    return ""
+
+
+def lane_public(current_config, toolbox_dir, active_uid="", lg=None, pool_candidates=None, pool_next_uid=""):
+    st = lane_load(toolbox_dir)
+    lmap = _label_map(toolbox_dir)
+    pool_next_uid = pool_next_uid or ""
+    if st["active"]:
+        next_hop_uid = lane_compute_next_hop(st, pool_candidates or [], active_uid or "", pool_next_uid)
+        remaining = max(0, int(round(st["protect_until"] - time.time())))
+    else:
+        next_hop_uid = pool_next_uid
+        remaining = 0
+
+    default_next_label = _label_of(lmap, pool_next_uid) if pool_next_uid else ""
+    out = dict(st)
+    out.update({
+        "anchor_label": _label_of(lmap, st["anchor_uid"]) if st["anchor_uid"] else "",
+        "skipped_labels": [_label_of(lmap, u) for u in st["skipped_uids"]],
+        "reason_label": _REASON_LABELS.get(st["reason"], "手动切换"),
+        "remaining_sec": int(remaining),
+        "next_hop_uid": next_hop_uid or "",
+        "next_hop_label": _label_of(lmap, next_hop_uid) if next_hop_uid else "",
+        "stay_mode": bool(st["active"] and not next_hop_uid),
+        "temp_count": len(st["temp_sids"]),
+        "default_next_uid": pool_next_uid,
+        "default_next_label": default_next_label,
+    })
+    return out
+
+
+def lane_activate(toolbox_dir, target_uid, skipped_uids, reason="manual", protect_minutes=30, temp_sids=None, origin_next_uid=""):
+    try:
+        if isinstance(protect_minutes, bool):
+            raise ValueError("bool")
+        m = int(float(protect_minutes))
+    except Exception:
+        m = 30
+    m = max(5, min(240, m))
+    now_ts = time.time()
+    st = _default_lane()
+    st.update({
+        "active": True,
+        "anchor_uid": str(target_uid or ""),
+        "skipped_uids": _uniq_str(skipped_uids),
+        "reason": str(reason or "manual"),
+        "protect_minutes": m,
+        "started_at": now_ts,
+        "protect_until": now_ts + m * 60,
+        "temp_sids": _uniq_str(temp_sids),
+        "origin_next_uid": str(origin_next_uid or ""),
+    })
+    _atomic_write_json(_lane_path(toolbox_dir), st)
+    return st
+
+
+def lane_update_anchor(toolbox_dir, target_uid):
+    st = lane_load(toolbox_dir)
+    if st["active"]:
+        st["anchor_uid"] = str(target_uid or "")
+        st["skipped_uids"] = [u for u in st["skipped_uids"] if u != st["anchor_uid"]]
+        _atomic_write_json(_lane_path(toolbox_dir), st)
+    return st
+
+
+def lane_return_global(toolbox_dir):
+    st = _default_lane()
+    _atomic_write_json(_lane_path(toolbox_dir), st)
+    return st
+
+
+def lane_set_protect(toolbox_dir, minutes):
+    if isinstance(minutes, bool):
+        raise ShareError("BAD_REQUEST", "保护时长必须是 5 到 240 之间的数字")
+    try:
+        m = float(minutes)
+    except Exception:
+        raise ShareError("BAD_REQUEST", "保护时长必须是 5 到 240 之间的数字")
+    if m < 5 or m > 240:
+        raise ShareError("BAD_REQUEST", "保护时长需在 5 到 240 分钟之间")
+    m_int = int(m)
+    st = lane_load(toolbox_dir)
+    st["protect_minutes"] = m_int
+    if st["active"]:
+        st["protect_until"] = time.time() + m_int * 60
+    _atomic_write_json(_lane_path(toolbox_dir), st)
+    return st
+
+
+def lane_check_auto_relay(toolbox_dir, balance, threshold, now=None):
+    now_ts = time.time() if now is None else float(now)
+    st = lane_load(toolbox_dir, now=now_ts)
+    if not st["active"]:
+        return {"suppress": False, "active": False, "reason": "", "note_changed": False}
+
+    lmap = _label_map(toolbox_dir)
+    label = _label_of(lmap, st["anchor_uid"])
+    remain_min = max(1, int(round((st["protect_until"] - now_ts) / 60.0)))
+
+    note_changed = False
+    if now_ts - float(st.get("last_note_at") or 0) >= 60:
+        hm = datetime.datetime.fromtimestamp(now_ts).strftime("今天 %H:%M")
+        st["last_auto_note"] = "%s · 保护期内拦截了低余额自动切换（当前 %s / 阈值 %s），保持当前「%s」不变" % (
+            hm, balance, threshold, label
+        )
+        st["last_note_at"] = now_ts
+        _atomic_write_json(_lane_path(toolbox_dir), st)
+        note_changed = True
+
+    reason = "临时接管保护期内，自动值守已让位不切号，保持当前「%s」不变（剩余保护约 %d 分钟）" % (label, remain_min)
+    return {"suppress": True, "active": True, "reason": reason, "note_changed": note_changed}

@@ -505,6 +505,7 @@ CREATE TABLE IF NOT EXISTS tool_group (
     member_sids_json TEXT DEFAULT '[]',
     excluded_sids_json TEXT DEFAULT '[]',
     filter_json TEXT DEFAULT '{}',
+    allowed_target_uids_json TEXT DEFAULT '[]',
     created_at TEXT,
     updated_at TEXT
 );
@@ -533,6 +534,8 @@ def _open_lineage(init=True):
                 has = con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='instance'").fetchone()
                 if not has:
                     con.executescript(SCHEMA_SQL)
+            if "tool_group" in _tables(con) and "allowed_target_uids_json" not in _cols(con, "tool_group"):
+                con.execute("ALTER TABLE tool_group ADD COLUMN allowed_target_uids_json TEXT DEFAULT '[]'")
     return con
 
 
@@ -4647,6 +4650,8 @@ def link_inferred_family(sids: list[str]) -> dict:
 # ---------------------------------------------------------------------------
 
 def _group_row_to_dict(g):
+    raw_at = _loads(g.get("allowed_target_uids_json"), [])
+    at_uids = _uniq([str(x) for x in raw_at if isinstance(x, str)]) if isinstance(raw_at, list) else []
     return {
         "group_id": g.get("group_id"), "name": g.get("name"), "color": g.get("color") or "",
         "mode": g.get("mode") or "copy", "target_policy": g.get("target_policy") or "to_target",
@@ -4658,6 +4663,7 @@ def _group_row_to_dict(g):
         "member_sids": _loads(g.get("member_sids_json"), []),
         "excluded_sids": _loads(g.get("excluded_sids_json"), []),
         "filter": _loads(g.get("filter_json"), {}),
+        "allowed_target_uids": at_uids,
         "updated_at": g.get("updated_at"), "created_at": g.get("created_at"),
     }
 
@@ -4845,6 +4851,12 @@ def groups_save(group: dict):
         flt_in = group.get("filter", base.get("filter") or {})
         flt = {"space": (flt_in or {}).get("space") or "", "keyword": (flt_in or {}).get("keyword") or ""}
         color = group.get("color", base.get("color") or "")
+        at = group.get("allowed_target_uids")
+        if at is None:
+            at = base.get("allowed_target_uids") or []
+        if not isinstance(at, list):
+            _raise("INVALID_GROUP", "圈内目标限制 allowed_target_uids 必须是数组")
+        at_uids = _uniq([str(x) for x in at if x])
         rule_rev = (base.get("rule_rev") or 0) + 1 if existing else 1
         now_i = now_iso()
         if not gid:
@@ -4855,10 +4867,11 @@ def groups_save(group: dict):
             "INSERT OR REPLACE INTO tool_group"
             "(group_id, name, color, mode, target_policy, fixed_target_uid, trigger_manual, trigger_relay,"
             " conflict_policy, cloud_policy, extras_json, enabled, rule_rev, member_sids_json,"
-            " excluded_sids_json, filter_json, created_at, updated_at) VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+            " excluded_sids_json, filter_json, allowed_target_uids_json, created_at, updated_at)"
+            " VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
             (gid, name, color, mode, target_policy, fixed_uid, 1 if trigger_manual else 0,
              1 if trigger_relay else 0, cp, cloud_policy, _j(extras), 1 if enabled else 0, rule_rev,
-             _j(_uniq(member_sids)), _j(_uniq(excluded_sids)), _j(flt), created_at, now_i),
+             _j(_uniq(member_sids)), _j(_uniq(excluded_sids)), _j(flt), _j(at_uids), created_at, now_i),
         )
         con_l.execute("COMMIT")
     except Exception:
@@ -4925,6 +4938,9 @@ def plan_groups(trigger="manual", target_uid="", from_uid=None, target_name=None
         for g in raw_groups:
             gd = _group_row_to_dict(g)
             if not gd["enabled"]:
+                continue
+            at_uids = gd.get("allowed_target_uids") or []
+            if at_uids and (not resolved_t_uid or resolved_t_uid not in at_uids):
                 continue
             if gset:
                 if gd["group_id"] not in gset:

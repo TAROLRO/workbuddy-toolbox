@@ -37,7 +37,7 @@ python "<本技能目录的绝对路径>/scripts/wb_toolbox.py" <子命令> [参
 **必须遵守**（行为约束）
 
 - 绝不读取、打印、转述任何令牌与凭据内容（`~/.workbuddy/auth/*.info`、`~/.workbuddy/keyblob`、`accounts.json` 等），只通过脚本的 JSON 结果工作。唯一例外见第 2 节：切换前预检 refreshToken 成功后，脚本会用客户端本机密钥把新令牌重新封装并写回**目标账号自己的快照**，全程不产生明文落盘、不向用户展示令牌。
-- 一切写操作（`accounts switch`、`accounts login start/cancel`、`sessions migrate`、`sessions rollback`、`groups save/delete/run`、`lineage fast-forward`、`relay now`、`relay auto on/off`、`settings set`、`autostart install/uninstall`、`accounts bind/remove`、`travel depart`、`travel claim`、`travel auto on/off`）在执行前必须获得用户确认；`relay now` 与 `accounts switch` 会重启客户端、中断当前会话，确认时要说清楚。自动签到（`auto_checkin`）与自动派猫（`travel_auto_enabled`）默认都开启，可在面板左下角「设置 → 总览」或 `settings set --json` 独立开关，自动派猫还可用 `travel auto on|off` 开关；它们依赖开机自启守护进程，首次说明时告知用户即可。修改设置请用面板设置或 `settings set` / `travel auto` 命令（带白名单校验），**不要手改 `config.json`**。
+- 一切写操作（`accounts switch`、`accounts login start/cancel`、`sessions migrate`、`sessions rollback`、`groups save/delete/run`、`lineage fast-forward`、`relay now`、`relay auto on/off`、`settings set`、`share_setup_apply`、`share_fill_now`、`share_inherit_apply`、`autostart install/uninstall`、`accounts bind/remove`、`travel depart`、`travel claim`、`travel auto on/off`）在执行前必须获得用户确认；`relay now` 与 `accounts switch` 会重启客户端、中断当前会话，确认时要说清楚。自动签到（`auto_checkin`）与自动派猫（`travel_auto_enabled`）默认都开启，可在面板左下角「设置 → 总览」或 `settings set --json` 独立开关，自动派猫还可用 `travel auto on|off` 开关；它们依赖开机自启守护进程，首次说明时告知用户即可。修改设置请用面板设置或 `settings set` / `travel auto` 命令（带白名单校验），**不要手改 `config.json`**。
 - `accounts switch` 的 refreshToken 预检在**关闭客户端之前**执行（同一账号刷新锁内串行）：返回 `SNAPSHOT_EXPIRED` 时当前会话与所有文件均未改动，优先引导用户用 `accounts login start --account <账号名>`（或界面「重新登录此账号」）重新授权；返回 `PRECHECK_UNVERIFIED`（网络不可达/5xx/无法解密，刷新结果不明）时切换已暂停，**不要擅自加 `--allow-unverified` 绕过**，先确认网络或重新登录后再试；返回 `SNAPSHOT_WRITE_FAILED` 时新令牌已轮换但没写回主快照（可能已在同目录留下 `<uid>.info.rotated-*` 可恢复副本），同样不要重复切换，先告知用户原因。
 - 不要循环重复调用签到、派出、领取等接口；数字一律照脚本返回值汇报，不估算、不编造。
 - 脚本是非官方工具，依赖客户端本地凭据与官方接口；客户端大版本更新后可能失效。遇到认证/格式类错误时如实告知，不要尝试绕过。
@@ -48,17 +48,17 @@ python "<本技能目录的绝对路径>/scripts/wb_toolbox.py" <子命令> [参
   - **总览**：积分余额、今日签到（卡片右上角自绘下拉可切换到「派猫猫旅行」；旅行卡片底部按当前开关与时间显示自动签到/派猫规则与待领取时间，开关在左下角「设置 → 总览」）、7 天积分/Token 趋势、积分批次、最近对话
   - **账号与接力**：账号池（切换/移除）、绑定当前账号，以及合并为一张卡的「积分接力」（上半部「手动交接一次」+ 下半部「自动值守」开关/阈值/间隔/最近状态；手动与自动共用同一套 `_relay_handoff_core` 交接规则）
   - **上下文洞察**：含 2 个二级页签（`data-instab`）：「会话与检索」（`sessions`，默认落在此页，会话卡在第一屏直接可见）与「用量与统计图表」（`charts`）；上方账号范围与日期范围工具条常显。会话卡带「查看会话」「副本与来源」「迁移」三按钮：「查看会话」打开全文阅读器（目录跳转、关键词查找），「副本与来源」直接跳到对话迁移「来源与版本」并打开这篇的详情抽屉（`?view=migration&mtab=ledger&passport=<sid>`），「迁移」跳到「复制与移动」并自动勾选；「对话检索」按关键词跨全部账号搜聊天正文，并可「复制给 AI 检索」让本 Agent 用 `search` 命令做语义筛选汇总。在图表页点击技能/工具/命令统计行会自动切回「会话与检索」并应用筛选；支持 URL `?view=insights&itab=sessions|charts` 深链
-  - **对话迁移**（v1.5.0 起界面文案大白话化，内含 4 个二级页签；`data-mgtab` 值不变）：
+  - **对话迁移**（内含 4 个二级页签 `data-mgtab` 值不变；页面最上方二级页签之上还有 v1.6.0「共享与同步总览」挂载点 `#wbShareBannerMount`）：
     * **复制与移动**（`workbench`）：三栏（选择来源与已选 → 对话列表 → 处理前检查）；「复制副本」（默认或按 `mg_default_mode`，源账号保留，生成新会话 ID）与「移动过去」（源不再显示）显式分开；两边内容不一样时逐条选并存/跳过；空选绝不迁移；复制不碰云端同步映射与 `session_usage`。默认简洁模式（`mg_show_tech=false`）隐藏 `L-` 编号、`hash` 串与来源标签。
     * **来源与版本**（`ledger`）：看同一篇对话在各账号的副本数、不同内容版本数与相同份数，比较两份内容差异、把领先的新内容补到另一份；点「详情」（`mg_passport`）打开「对话详情」抽屉看来源与操作记录、相同版本分组与双栏内容对比，每份本地副本行都有「阅读全文」按钮直接打开全文阅读器（`mg_read_sid`，Esc 分层关闭，不影响底层抽屉）。搜索框只搜标题/编号/账号，旁边的「搜聊天正文 →」（`mg_go_body_search`）会把输入关键词带去「上下文洞察 → 会话与检索」的对话检索面板直接搜正文。
-    * **分组跟随**（`groups`）：勾选会话 + 空间/关键词条件（手动排除优先），「手动切号时带上」与「积分接力时带上」独立开关；冲突策略（`pause` / `skip` / `keep_both` / `overwrite_clone`）与每组一起带过去的数据；右侧「看看会带哪些」0 写入预览，并可「现在就同步过去（不切账号）」。
+    * **分组跟随**（`groups`）：勾选会话 + 空间/关键词条件（手动排除优先），「手动切号时带上」与「积分接力时带上」独立开关；冲突策略（`pause` / `skip` / `keep_both` / `overwrite_clone`）与每组一起带过去的数据；支持圈内目标白名单 `allowed_target_uids`（非空时切到白名单外目标整组跳过、0 项、不触发暂停冲突，便于「部分账号圈」严格隔离；编辑器里显示「圈内隔离」提示并可点「解除圈内限制」立即保存清空）；右侧「看看会带哪些」0 写入预览，并可「现在就同步过去（不切账号）」。
     * **历史与恢复**（`history`）：列出全部 v3 批次与历史 v2 清单（含已撤销记录），支持指定任意批次先 `dry_run` 预览再撤销（界面显示「撤销」，文件移入 `recycle/` 可找回）；对「数据已迁但切号失败」的批次可点「仅重试切换」。
   - **左下角「设置」与初始引导（v1.5.0 引入，v1.5.1 增「通用」）**：侧栏底部齿轮按钮 `#openSettingsBtn` 打开设置弹窗，含 5 个页签（`data-sttab`）：
     * 「通用」（`general`，默认首个页签）：主题三选一（白天 `light` / 黑夜 `dark` / 跟随系统 `system`，点选立即生效并存本机浏览器 `localStorage["wbt-theme"]`，跟随系统监听 `matchMedia('(prefers-color-scheme: dark)')` 实时联动；统一控制器在 `app.js` 的 `window.WBTTheme` 与 `WBTBridge.getThemeState/setThemeMode`，顶栏 `#themeToggle` 与之双向同步，`?theme=light|dark` 仍可预览首屏且用户手选后优先生效；`<head>` 内联脚本防刷新闪白）和「检查更新」（调 `settings_check_update` 只读查询 GitHub `TAROLRO/workbuddy-toolbox` `main` 的 `plugin.json` 版本与最新提交，语义化比较版本号；发现新版本可「复制给 AI 帮我更新」）。CLI 对应 `... wb_toolbox.py check-update`（只读，返回 `current_version`/`latest_version`/`update_available`/`local_ahead`/`commit_sha`/`commit_message`）。注意：检查更新**只查询不改文件**，私有仓库读取依赖本机 `gh` 已登录（`gh` 通过 `APPDATA\GitHub CLI\hosts.yml` 读凭据，调用时需保留真实 `APPDATA`）。
     * 「总览」（`overview`）：`auto_checkin`、`travel_auto_enabled`、`travel_time`。
     * 「账号与接力」（`accounts`）、「上下文洞察」（`insights`）：占位说明 + 跳转链接，无开关。
-    * 「对话迁移」（`migration`）：`mg_default_mode`、`mg_filter_local`、`mg_extras` 5 项、`mg_follow_switch`、`mg_follow_relay`、`mg_show_tech`、`ui_hide_client_card`、恢复默认值、重开新手引导。
-    * 引导版本标记仍为 `GUIDE_VERSION="1.5.0"`（1.5.1 新增通用页不重复弹引导）：首次使用或未完成/跳过 1.5.0 引导时自动弹 3 步引导，完成写 `guide_done_version="1.5.0"`，「稍后再说」/Esc 写 `guide_snoozed_version="1.5.0"`；URL `?guide=1` 强弹、`?guide=0`/`?noguide=1` 禁弹。
+    * 「对话迁移」（`migration`）：顶部「共享圈与临时切换」卡（一键重开共享向导、`share_new_account_policy` 新号默认策略、`lane_protect_minutes` 临时保护分钟数），下方为原 `mg_default_mode`、`mg_filter_local`、`mg_extras` 5 项、`mg_follow_switch`、`mg_follow_relay`、`mg_show_tech`、`ui_hide_client_card`、恢复默认值、重开新手引导。
+    * v1.6.0 引导标记 `GUIDE_VERSION="1.6.0"`：首次使用或从 1.5.x 升级到 1.6.0 且未完成/未跳过 1.6.0 引导时自动弹新版 3 步「共享配置引导」（第 1 步选全部/部分账号×全部/空间/手挑对话或暂不共享；第 2 步确认自动规则开关、冲突处理、新号默认策略与首次补齐预览；第 3 步日常签到/派猫/时间、显示技术细节与临时保护时长）。完成调 `share_setup_apply`（`mark_guide_done:true`）写 `guide_done_version="1.6.0"`，「稍后再说」/Esc 写 `guide_snoozed_version="1.6.0"`；URL `?guide=1` 强弹、`?guide=0`/`?noguide=1` 禁弹。
   - **当用户要求「更新 / 升级 WorkBuddy 工具箱插件」（含粘贴设置页复制的更新说明）时**：先在插件源目录 `~/.workbuddy/plugins/marketplaces/workbuddy-plugins-local/workbuddy-toolbox` 跑 `check-update` 或直接查看远端 `plugin.json` 确认有新版本 → 在源目录执行 `git pull`（绕过本机失效代理 `HTTP_PROXY/HTTPS_PROXY` 直连 GitHub、用 `gh auth git-credential`，先 `git status` 确认无冲突未提交改动，**绝不 `reset --hard` 或强推**）→ 跑官方 `validate_plugin.py` 与 `register_plugin.py` 同步 marketplace，再把 `cache/workbuddy-plugins-local/workbuddy-toolbox/<新版本>` 复制同步并更新 `installed_plugins.json` 的 `version`/`installPath`（保留旧版本目录）→ 用 PowerShell `Stop-ScheduledTask`/`Start-ScheduledTask` 平滑重启 `WorkBuddyToolbox-Web` 与 `WorkBuddyToolbox-Daemon`（不在 Bash 调 `schtasks.exe`、不重启 WorkBuddy 桌面客户端）→ 确认 `http://127.0.0.1:8765/api/health` 为新版本。**全程不得改动用户 `~/.workbuddy/toolbox/config.json`、账号快照与会话数据**。
 - 当用户要“打开工具箱 / 界面 / 面板 / 点按钮操作”时：
   1. 运行 `... wb_toolbox.py ui start`（已运行会直接返回 `url`），取 `http://127.0.0.1:8765/`。
@@ -68,6 +68,23 @@ python "<本技能目录的绝对路径>/scripts/wb_toolbox.py" <子命令> [参
 - 账号卡四态：`ok`（读取成功）/ `failed`（读取失败）/ `unauthorized`（已确认未授权）/ `unchecked`（暂未检查）；失败/未授权卡有「重试此账号」（`accounts probe`）与「重新登录此账号」（OAuth 弹窗，见第 2 节）；「上次读到」的积分与上次成功时间单独展示，不掩盖本轮失败。切换账号时提示条按阶段实时显示（排队 → 关闭客户端 → 写入登录态 → 启动客户端 → 等待确认），后台报错立刻回显；「停止等待」只停止轮询、不代表回滚；接力时「对话已迁移」与「账号已切换」分开显示。总览页「汇总口径」注明积分来自官方接口、本机用量来自本地会话日志，两者不可直接相加。
 - 维护：`ui status` 查看，`ui stop` 停止，`ui start --port 8765` 前台手动启动（仅在任务未运行时使用）；长期自启由两个计划任务负责，旧 `ui autostart on/off` 写启动文件夹 VBS 的方式已弃用，不要再执行以免重复拉起；`dashboard` 仍可生成只读单文件快照。
 - 其他回复保持**简洁明了**：关键数字用短表格或要点列出，不要直接粘贴大段 JSON。
+
+## 0.1 省心共享、状态面板与临时车道（v1.6.0）
+
+- 新增独立引擎 `scripts/wb_share.py`（只读写 `~/.workbuddy/toolbox/share-state.json` 与 `session-lane.json` 两个附属文件；`config.json` 只通过 `wb_toolbox` 合并 `config_patch` 后写入，绝不产生双写冲突）。
+- 顶栏常驻「同步状态胶囊」`#wbSyncPill`（在 `index.html` `#wbSyncPillMount` 中，任何页面可见）：绿「同步正常」/ 琥珀「差 N 篇」/ 蓝紫「临时保护中」/ 灰「未开共享」。点击滑出右侧「同步与接力中心」抽屉（`window.WBTSharePanel.openDrawer('sync'|'relay'|'rules')`）：会话同步（各成员进度、缺失标题、一键补齐、同步策略到新增账号、临时车道卡）、积分接力（只读状态与池顺序，设置跳「账号与接力」`#relayCard`）、自动生成的规则（摘要 + 跳「分组跟随」编辑）。
+- 【对话迁移】顶部「共享与同步总览」横幅（`window.WBTSharePanel` 渲染）：已配置共享圈时显示各成员覆盖进度条、一键补齐差异、「同步策略到新增账号」与「调整共享范围」；未配置时只显示一条可关闭的纤细提示条（localStorage `wbt-share-banner-closed` 记忆），不挤压工作台。
+- 同步策略到新增账号（三入口：横幅按钮、新账号提示条「同步给它/暂不处理」、账号与接力页未入圈账号卡「同步策略到它」）：
+  - 圈成员 `account_uids` 与池来源 `pool_owner_uids` 分离：`contribute_own=False`（默认）只让新号接收圈内对话，**不**把它自己的本地私有对话外传给圈；`contribute_own=True` 才把它的对话也纳入共享池。
+  - 新号默认策略 `share_new_account_policy`：`ask`（默认，面板提示条提醒，确认后一键继承）、`auto`（`accounts bind` 成功后自动把新号加入当前共享圈并按 `contribute_own=False` 补齐，绑定本身永不因继承失败而失败）、`none`（保持独立：不自动加入也不弹新号提示条，仍可随时手动「同步策略到它」）。
+- 覆盖口径按**逻辑家族（`lid_by_sid`）**而非裸会话 sid 判定：复制副本生成新会话 ID 也视为同一家族已拥有，首次补齐后 `share_status.missing_total` 真实归零；补齐用 `execute_transfer` `mode="copy"` 生成普通批次，可在「历史与恢复」里撤销，只搬数据不切登录不重启客户端。圈外（非 `pool_owner_uids`）账号的私有对话不会被抓进共享范围。
+- **临时车道（手动跳顺位保护）**：存储于 `session-lane.json`（独立于 `config.json`）。
+  - 触发：`accounts switch <非全局默认下一站账号>`（含 Web 切号弹窗勾选「开启临时接管保护」）在**切号写登录态成功后**自动激活；CLI 加 `--no-lane` 关闭本次保护、`--lane-minutes N` 指定分钟（5–240）。切到全局默认下一站或点「回到全局顺位」（`lane_return_global`）立即归位清空；到达 `protect_until`（默认 `lane_protect_minutes=30` 分钟）读取时自动过期归位。
+  - 效果（只作用于临时层，长期配置与池排序 0 改动）：
+    1. 保护期内 `_auto_relay_step` 低余额自动值守让位，只更新 `relay_auto_state` 为 `paused_by_lane` 提醒、绝不关客户端（每 60 秒节流写一次状态）。
+    2. 手动 `relay now` / `_relay_handoff_core` 未显式指定 `--to` 时下一跳以当前 `anchor_uid` 向后顺延并跳过 `skipped_uids`（剩余候选均已跳过则返回 `LANE_STAY` 驻守当前号，绝不回弹到 #1）；接力成功后 `anchor_uid` 更新为新目标、截止时间不变。显式指定 `--to` 时完全尊重用户指定。
+    3. `lane_return_global` 一键回到全局顺位；已复制的对话副本保留不撤回。若用户希望长期改变接力习惯，引导其在「设置」里显式修改，不自动把临时跳过写进全局配置。
+- 程序化操作走 `ui_action`（需用户明确确认后执行写操作）：`share_setup_apply`（`settings:{scope_mode,account_uids,content_mode,spaces,session_ids,follow_switch,follow_relay,keep_both,initial_fill,new_account_policy}`、`habits:{auto_checkin,travel_auto_enabled,travel_time,mg_show_tech,lane_protect_minutes}`、`mark_guide_done`）、`share_fill_now`（可选 `to_uids` 或 `pair_from_uid`+`pair_to_uid`）、`share_inherit_apply`（`target_uids`、`contribute_own`、`fill_now`）、`share_dismiss_hint`（`uids`）、`lane_return_global`、`lane_set_protect`（`minutes`）、只读 `share_status`。`ui_state` 在 `data.share_status` 与 `data.share_lane` 下发最新快照。设置项 `share_new_account_policy` 与 `lane_protect_minutes` 也可通过 `settings set --json` 修改。
 
 ## 1. 每日签到
 
@@ -117,6 +134,7 @@ python "<本技能目录的绝对路径>/scripts/wb_toolbox.py" <子命令> [参
 - 切换：`... accounts switch <账号名>`
   - 说明：默认走“后台分离进程”——约 1.5 秒后自动关闭 WorkBuddy、写入目标账号登录态并重新拉起客户端。**当前对话会中断**，需提前告诉用户。
   - 客户端未运行时加 `--no-launch`：只备份并写入目标登录态，不关闭/启动客户端，下次打开 WorkBuddy 即生效（Web 控制台会自动这样处理）。
+  - **临时接管保护（v1.6.0，切到非默认顺位时默认开启）**：若目标不是积分池当前默认下一站，且未加 `--no-lane`，切号写登录态成功后自动在 `session-lane.json` 开启临时车道（保护时长默认 `lane_protect_minutes=30` 分钟，可用 `--lane-minutes` 覆盖），保护期内自动值守只提醒不切号、未指定目标的默认接力按当前锚点顺延不回弹；切回默认下一站自动归位。加 `--no-lane` 则本次纯切号不开保护。详见 0.1 节。
   - **分组随切随迁**：默认读设置 `mg_follow_switch`（默认开，即跟随开启了「手动切号跟随」的分组规则；可在左下角「设置 → 对话迁移」关闭默认跟随；没有任何分组时与纯切号完全一致），`--follow-groups` / `--no-follow-groups` 显式指定时优先。执行顺序（C4 原子闸门）：① 在线预检目标令牌 + 分组预检（若分组有「暂停询问」冲突返回 `GROUP_CONFLICT_PAUSE`，客户端未关闭、0 数据改动）→ ② 关闭客户端并确认退出、取跨进程迁移锁 → ③ 分组会话原子随迁（`transferring` 阶段，按成员真实所在源分批、同事务提交；若随迁失败则**中止切号、不写入目标登录态**）→ ④ 写入目标凭据 → ⑤ 启动客户端并验证。目标本来就是当前账号（`ALREADY_ACTIVE`）时不会迁移/复制任何会话。
   - 必须先向用户确认“要切换到哪个账号、确认后客户端会自动重启”再执行。
   - 返回 `ALREADY_ACTIVE` 表示已是该账号，无需操作；`SWITCH_SCHEDULED` 表示已安排切换。

@@ -1,8 +1,8 @@
-/* WorkBuddy 工具箱 v1.5.0 设置面板与新手引导 */
+/* WorkBuddy 工具箱 v1.6.0 设置面板与新手引导 */
 (function () {
   "use strict";
 
-  var GUIDE_VERSION = "1.5.0";
+  var GUIDE_VERSION = "1.6.0";
   var TABS = [
     { key: "general", label: "通用", sub: "界面主题外观与版本更新检查" },
     { key: "overview", label: "总览", sub: "自动签到、派猫猫等后台任务的开关与时间" },
@@ -22,7 +22,9 @@
     mg_follow_switch: true,
     mg_follow_relay: true,
     mg_show_tech: false,
-    ui_hide_client_card: false
+    ui_hide_client_card: false,
+    share_new_account_policy: "ask",
+    lane_protect_minutes: 30
   };
   var EXTRAS_META = [
     { key: "spaces", title: "所在空间", desc: "目标没有同名空间时自动新建" },
@@ -43,8 +45,14 @@
   var settingsSaving = false;
   var localCfgCache = null;
   var autoCheckStarted = false;
+  var guideClosedLocally = false;
   var themeSubscribed = false;
   var updateState = { loading: false, result: null, error: "" };
+
+  /* 引导会话缓存（仅本次打开期间有效，避免重复勾选反复拉接口） */
+  var sessionCache = {};
+  var sessionInflight = {};
+  var sessionErrors = {};
 
   function bridge() { return window.WBTBridge || null; }
 
@@ -58,6 +66,15 @@
 
   function validTime(t) {
     return typeof t === "string" && /^\d{2}:\d{2}$/.test(t) ? t : DEFAULTS.travel_time;
+  }
+
+  function validPolicy(p) {
+    return (p === "ask" || p === "auto" || p === "none") ? p : "ask";
+  }
+
+  function validLaneMin(v) {
+    var n = Number(v);
+    return (isFinite(n) && n >= 5 && n <= 240) ? Math.round(n) : 30;
   }
 
   function normalizeCfg(raw) {
@@ -78,6 +95,8 @@
     Object.keys(DEFAULTS.mg_extras).forEach(function (ek) {
       out.mg_extras[ek] = ex[ek] !== undefined ? !!ex[ek] : DEFAULTS.mg_extras[ek];
     });
+    out.share_new_account_policy = validPolicy(src.share_new_account_policy);
+    out.lane_protect_minutes = validLaneMin(src.lane_protect_minutes);
     return out;
   }
 
@@ -98,19 +117,68 @@
       }
     });
     if (out.travel_time !== undefined) out.travel_time = validTime(out.travel_time);
+    if (out.share_new_account_policy !== undefined) out.share_new_account_policy = validPolicy(out.share_new_account_policy);
+    if (out.lane_protect_minutes !== undefined) out.lane_protect_minutes = validLaneMin(out.lane_protect_minutes);
     return out;
   }
 
-  function getConfig() {
+  function getRawConfig() {
     var b = bridge();
     if (b && typeof b.getState === "function") {
       try {
-        var st = b.getState();
-        if (st && st.data && st.data.config) return normalizeCfg(st.data.config);
+        var st = b.getState() || {};
+        var d = st.data || st;
+        if (d && d.config) return d.config;
       } catch (e) {}
     }
-    if (localCfgCache) return normalizeCfg(localCfgCache);
-    return normalizeCfg(null);
+    return localCfgCache || {};
+  }
+
+  function getConfig() {
+    return normalizeCfg(getRawConfig());
+  }
+
+  function getData() {
+    var b = bridge();
+    if (b && typeof b.getState === "function") {
+      try {
+        var st = b.getState() || {};
+        return st.data || st || {};
+      } catch (e) {}
+    }
+    return {};
+  }
+
+  function getAccounts() {
+    var d = getData();
+    return Array.isArray(d.accounts) ? d.accounts : [];
+  }
+
+  function allAccountUids() {
+    var seen = {}, out = [];
+    getAccounts().forEach(function (a) {
+      if (!a) return;
+      var uid = String(a.uid || a.name || "");
+      if (uid && !seen[uid]) { seen[uid] = true; out.push(uid); }
+    });
+    return out;
+  }
+
+  function accountLabel(uid) {
+    var u = String(uid);
+    var list = getAccounts();
+    for (var i = 0; i < list.length; i++) {
+      var a = list[i] || {};
+      if (String(a.uid || "") === u || String(a.name || "") === u) return String(a.name || a.uid || u);
+    }
+    return u;
+  }
+
+  function enhanceSelectsIn(el) {
+    var b = bridge();
+    if (b && typeof b.enhanceSelectsIn === "function" && el) {
+      try { b.enhanceSelectsIn(el); } catch (e) {}
+    }
   }
 
   function toast(text, kind) {
@@ -224,7 +292,7 @@
   function currentVerText() {
     var st = null, b = bridge();
     try { if (b && typeof b.getState === "function") st = b.getState(); } catch (e) {}
-    var v = (st && st.version) || (st && st.data && st.data.version) || "1.5.1";
+    var v = (st && st.version) || (st && st.data && st.data.version) || "1.6.0";
     v = String(v);
     return v.charAt(0) === "v" ? v : ("v" + v);
   }
@@ -353,7 +421,6 @@
         } else resolve(false);
       });
     }
-    // 防止个别嵌入 WebView 权限弹窗挂起导致按钮一直无反馈：1.5 秒未返回则尝试一次传统复制兜底
     var timeoutP = new Promise(function (resolve) {
       setTimeout(function () { resolve(legacyExecCopy(text)); }, 1500);
     });
@@ -452,10 +519,13 @@
       else if (act === "open-overview") { closeSettings(); goView("overview"); }
       else if (act === "open-accounts") { closeSettings(); goView("accounts"); }
       else if (act === "open-insights") { closeSettings(); goView("insights"); }
-      else if (act === "reset-migration") {
+      else if (act === "share-wizard") {
+        closeSettings();
+        openGuide(true);
+      } else if (act === "reset-migration") {
         readDomIntoDraft(draft, document.getElementById("stContent"));
         var def = clone(DEFAULTS);
-        ["mg_default_mode", "mg_filter_local", "mg_extras", "mg_follow_switch", "mg_follow_relay", "mg_show_tech", "ui_hide_client_card"].forEach(function (k) {
+        ["mg_default_mode", "mg_filter_local", "mg_extras", "mg_follow_switch", "mg_follow_relay", "mg_show_tech", "ui_hide_client_card", "share_new_account_policy", "lane_protect_minutes"].forEach(function (k) {
           draft[k] = clone(def[k]);
         });
         renderTabContent();
@@ -478,6 +548,17 @@
     currentTab = tabKey;
     lastTab = tabKey;
     renderTabContent();
+  }
+
+  function shareCircleStatusLine() {
+    var ss = getData().share_status || {};
+    if (ss && ss.enabled) {
+      var name = ss.circle_name ? "「" + ss.circle_name + "」" : "";
+      var rows = Array.isArray(ss.rows) ? ss.rows.length : 0;
+      var pool = Number(ss.pool_total) || 0;
+      return "已开启共享圈" + name + "：覆盖 " + rows + " 个账号，共享范围内约 " + pool + " 篇对话。";
+    }
+    return "当前还没开启自动共享。点「重新按意图配置共享」，选好范围后系统自动配规则并补齐。";
   }
 
   function renderTabContent() {
@@ -536,7 +617,33 @@
         '<p class="st-sec-desc">对话全文搜索、工作区对话统计和 Token 用量分布都在「上下文洞察」页面查看，这里暂时没有更多要设置的开关。</p>' +
         '<div class="st-link-row"><button type="button" class="link-btn" data-stact="open-insights">前往上下文洞察 →</button></div></div>';
     } else {
+      var policyVal = validPolicy(draft.share_new_account_policy);
+      var laneVal = validLaneMin(draft.lane_protect_minutes);
+      var laneOpts = [15, 30, 60].indexOf(laneVal) >= 0 ? [15, 30, 60] : [15, 30, 60, laneVal].sort(function (a, b) { return a - b; });
+      var laneHtml = laneOpts.map(function (m) {
+        return '<option value="' + m + '"' + (m === laneVal ? " selected" : "") + '>' + m + " 分钟" + (m === 30 ? "（默认）" : "") + "</option>";
+      }).join("");
       html =
+        '<div class="st-sec">' +
+          '<div class="st-card st-share-card">' +
+            '<div class="st-share-head"><h4 class="st-sec-title">共享圈与临时切换</h4>' +
+              '<button type="button" class="btn small primary" data-stact="share-wizard" id="stBtnShareWizard">重新按意图配置共享</button></div>' +
+            '<p class="st-share-status">' + esc(shareCircleStatusLine()) + "</p>" +
+            '<div class="st-share-grid">' +
+              '<div class="st-field"><label class="st-field-label" for="stShareNewAcctPolicy">之后新绑定的账号怎么处理</label>' +
+                '<div class="st-sel-wrap"><select class="select" data-st="share_new_account_policy" data-stkey="share_new_account_policy" id="stShareNewAcctPolicy">' +
+                  '<option value="ask"' + (policyVal === "ask" ? " selected" : "") + '>每次提醒我，一键同步策略（推荐）</option>' +
+                  '<option value="auto"' + (policyVal === "auto" ? " selected" : "") + '>新号自动加入共享圈并补齐</option>' +
+                  '<option value="none"' + (policyVal === "none" ? " selected" : "") + '>新号保持独立</option>' +
+                "</select></div></div>" +
+              '<div class="st-field"><label class="st-field-label" for="stLaneProtectMin">手动切到非默认号时的保护时长</label>' +
+                '<div class="st-sel-wrap"><select class="select" data-st="lane_protect_minutes" data-stkey="lane_protect_minutes" id="stLaneProtectMin">' +
+                  laneHtml +
+                "</select></div></div>" +
+            "</div>" +
+            '<p class="st-field-note">保护期内自动值守只提醒不切号、积分接力优先顺延到别的号，可随时在同步面板一键回到全局顺位。</p>' +
+          "</div>" +
+        "</div>" +
         '<div class="st-sec"><h4 class="st-sec-title">默认怎么搬</h4>' +
           '<p class="st-sec-desc">默认交接方式</p>' +
           modeGroupHtml("mg_default_mode", draft.mg_default_mode, ["复制副本（推荐）", "原账号保留，目标多一份"], ["移动过去", "原账号不再显示这些对话"]) +
@@ -552,7 +659,7 @@
           "</div></div>" +
         '<div class="st-sec"><h4 class="st-sec-title">界面简洁与显示</h4>' +
           '<div class="st-card">' +
-            switchHtml("mg_show_tech", "显示技术细节（编号、哈希等）", "默认关闭即简洁模式：列表里不显示 L-编号、hash 值和来源标签，只保留标题、内容和状态", !!draft.mg_show_tech) +
+            switchHtml("mg_show_tech", "显示技术细节（编号、哈希值等）", "默认关闭即简洁模式：列表里不显示 L-编号和来源标签，只保留标题、内容和状态", !!draft.mg_show_tech) +
             switchHtml("ui_hide_client_card", "隐藏左下角客户端状态小卡片", "开启后左下角只保留「设置」入口，少一块信息", !!draft.ui_hide_client_card) +
           "</div></div>" +
         '<div class="st-page-foot">' +
@@ -562,10 +669,7 @@
     }
     box.innerHTML = html;
     box.scrollTop = 0;
-    var b = bridge();
-    if (b && typeof b.enhanceSelectsIn === "function") {
-      try { b.enhanceSelectsIn(box); } catch (e) {}
-    }
+    enhanceSelectsIn(box);
   }
 
   function setPath(obj, key, val) {
@@ -583,6 +687,15 @@
       var key = el.getAttribute("data-stkey");
       if (el.type === "checkbox") setPath(target, key, !!el.checked);
       else if (el.type === "time") setPath(target, key, validTime(el.value));
+    }
+    var sels = root.querySelectorAll("select[data-st], select[data-stkey]");
+    for (var j = 0; j < sels.length; j++) {
+      var s = sels[j];
+      var sk = s.getAttribute("data-stkey") || s.getAttribute("data-st");
+      if (!sk) continue;
+      if (sk === "lane_protect_minutes") target.lane_protect_minutes = validLaneMin(s.value);
+      else if (sk === "share_new_account_policy") target.share_new_account_policy = validPolicy(s.value);
+      else setPath(target, sk, s.value);
     }
     var modes = root.querySelectorAll('.st-mode-group[data-stkey="mg_default_mode"] .st-mode-card.is-active');
     if (modes.length) target.mg_default_mode = modes[0].getAttribute("data-mode") === "move" ? "move" : "copy";
@@ -663,7 +776,7 @@
     return !!(mask && !mask.hidden);
   }
 
-  /* ---------------- 新手引导 ---------------- */
+  /* ---------------- 新手引导（3 步） ---------------- */
 
   function buildGuideDom() {
     if (guideBuilt) return;
@@ -675,109 +788,724 @@
     mask.innerHTML =
       '<div class="st-guide-modal" role="dialog" aria-modal="true" aria-label="新手引导">' +
         '<div class="st-guide-top">' +
-          '<div class="st-dots"><span class="st-dot"></span><span class="st-dot"></span><span class="st-dot"></span></div>' +
+          '<div class="g-stepper" id="gStepper" aria-label="引导步骤"></div>' +
           '<span class="st-step-lbl" id="stGuideStepLbl"></span>' +
         "</div>" +
         '<div class="st-guide-body" id="stGuideBody"></div>' +
         '<div class="st-guide-foot">' +
-          '<button type="button" class="link-btn st-snooze-btn" data-gact="snooze">稍后再说</button>' +
+          '<div class="g-foot-left" id="gFootLeft"></div>' +
           '<div class="st-guide-nav" id="stGuideNav"></div>' +
         "</div>" +
       "</div>";
     document.body.appendChild(mask);
 
-    mask.addEventListener("click", function (e) {
-      if (guideBusy || !e.target || !e.target.closest) return;
-      var btn = e.target.closest("[data-gact]");
-      if (btn) {
-        var act = btn.getAttribute("data-gact");
-        if (act === "next") {
-          readDomIntoDraft(gDraft, document.getElementById("stGuideBody"));
-          guideStep = Math.min(3, guideStep + 1);
-          renderGuideStep();
-        } else if (act === "prev") {
-          readDomIntoDraft(gDraft, document.getElementById("stGuideBody"));
-          guideStep = Math.max(1, guideStep - 1);
-          renderGuideStep();
-        } else if (act === "snooze") {
-          snoozeGuide();
-        } else if (act === "finish") {
-          finishGuide();
-        }
-        return;
+    mask.addEventListener("click", onGuideClick);
+    mask.addEventListener("input", onGuideInput);
+    mask.addEventListener("change", onGuideChange);
+  }
+
+  function initGuideDraft() {
+    var cfg = getRawConfig();
+    var norm = normalizeCfg(cfg);
+    var allUids = allAccountUids();
+    var circle = (cfg && cfg.share_circle_config && typeof cfg.share_circle_config === "object") ? cfg.share_circle_config : null;
+    var g;
+    if (circle) {
+      var uids = Array.isArray(circle.account_uids) ? circle.account_uids.map(String) : [];
+      g = {
+        scopeMode: circle.scope_mode === "all" ? "all" : (circle.scope_mode === "none" ? "none" : "custom"),
+        acctUids: uids.length || circle.scope_mode !== "all" ? uids : allUids.slice(),
+        contentMode: (circle.content_mode === "spaces" || circle.content_mode === "manual") ? circle.content_mode : "all",
+        spaces: Array.isArray(circle.spaces) ? circle.spaces.map(String) : [],
+        sessionIds: Array.isArray(circle.session_ids) ? circle.session_ids.map(String) : [],
+        followSwitch: circle.follow_switch !== false,
+        followRelay: circle.follow_relay !== false,
+        keepBoth: circle.keep_both !== false,
+        initialFill: circle.initial_fill !== false,
+        newAccountPolicy: validPolicy(circle.new_account_policy || cfg.share_new_account_policy)
+      };
+    } else {
+      g = {
+        scopeMode: "all",
+        acctUids: allUids.slice(),
+        contentMode: "all",
+        spaces: [],
+        sessionIds: [],
+        followSwitch: true,
+        followRelay: true,
+        keepBoth: true,
+        initialFill: true,
+        newAccountPolicy: validPolicy(cfg && cfg.share_new_account_policy)
+      };
+    }
+    g.auto_checkin = norm.auto_checkin;
+    g.travel_auto_enabled = norm.travel_auto_enabled;
+    g.travel_time = norm.travel_time;
+    g.mg_show_tech = norm.mg_show_tech;
+    g.lane_protect_minutes = norm.lane_protect_minutes;
+    return g;
+  }
+
+  /* -------- 会话拉取与缓存 -------- */
+
+  function fetchSessionsOne(uid) {
+    if (Object.prototype.hasOwnProperty.call(sessionCache, uid) && !sessionErrors[uid]) {
+      return Promise.resolve(sessionCache[uid]);
+    }
+    if (sessionInflight[uid]) return sessionInflight[uid];
+    var url = "/api/sessions?uid=" + encodeURIComponent(uid) + "&limit=500&include_cloud=0";
+    var p = fetch(url, { headers: { "X-WBT-Token": (window.WBT_TOKEN || "") } })
+      .then(function (resp) {
+        if (!resp || !resp.ok) throw new Error("HTTP " + (resp && resp.status));
+        return resp.json();
+      })
+      .then(function (j) {
+        var arr = (j && Array.isArray(j.sessions)) ? j.sessions : [];
+        var clean = [];
+        arr.forEach(function (s) {
+          if (!s || s.transport === "cloud" || !s.id) return;
+          var item = {};
+          for (var k in s) if (Object.prototype.hasOwnProperty.call(s, k)) item[k] = s[k];
+          item._uid = uid;
+          clean.push(item);
+        });
+        sessionCache[uid] = clean;
+        delete sessionErrors[uid];
+        return clean;
+      })
+      .catch(function () {
+        sessionErrors[uid] = true;
+        return null;
+      })
+      .then(function (res) {
+        delete sessionInflight[uid];
+        return res;
+      });
+    sessionInflight[uid] = p;
+    return p;
+  }
+
+  function sessionsLoading() { return Object.keys(sessionInflight).length > 0; }
+
+  function hasSessionErrors() {
+    for (var k in sessionErrors) if (sessionErrors[k]) return true;
+    return false;
+  }
+
+  function ensureSessionsLoaded(uids, force) {
+    var seen = {}, targets = [];
+    (uids || []).forEach(function (u) {
+      u = String(u || "");
+      if (u && !seen[u]) { seen[u] = true; targets.push(u); }
+    });
+    var jobs = [];
+    targets.forEach(function (uid) {
+      if (force || !Object.prototype.hasOwnProperty.call(sessionCache, uid) || sessionErrors[uid]) {
+        jobs.push(fetchSessionsOne(uid));
       }
-      var card = e.target.closest(".st-mode-card");
-      if (card) handleGuideModeCard(card);
+    });
+    if (!jobs.length) return Promise.resolve(true);
+    return Promise.all(jobs).then(function () {
+      if (isGuideOpen()) onSessionsReady();
+      return true;
     });
   }
 
-  function handleGuideModeCard(card) {
-    if (!gDraft) return;
-    var grp = card.parentNode;
-    var mode = card.getAttribute("data-mode");
-    if (grp.getAttribute("data-stkey") === "mg_default_mode") gDraft.mg_default_mode = mode === "move" ? "move" : "copy";
-    var cards = grp.querySelectorAll(".st-mode-card");
-    for (var i = 0; i < cards.length; i++) {
-      var on = cards[i] === card;
-      cards[i].classList.toggle("is-active", on);
-      cards[i].setAttribute("aria-checked", on ? "true" : "false");
+  function onSessionsReady() {
+    if (!isGuideOpen() || !gDraft) return;
+    if (guideStep === 1) {
+      if (gDraft.scopeMode === "custom" && gDraft.contentMode === "spaces") refreshSpaceArea();
+      else if (gDraft.scopeMode === "custom" && gDraft.contentMode === "manual") refreshManualListArea();
+      updateSummaryText();
+    } else if (guideStep === 2) {
+      renderPreviewOnly();
     }
+  }
+
+  function getMergedSessions(uids) {
+    var list = uids || gDraft.acctUids || [];
+    var allowed = {};
+    list.forEach(function (u) { allowed[String(u)] = true; });
+    var seenSid = {}, out = [];
+    (uids || gDraft.acctUids || []).forEach(function (uid) {
+      uid = String(uid);
+      var arr = sessionCache[uid];
+      if (!Array.isArray(arr)) return;
+      arr.forEach(function (s) {
+        if (!s || s.transport === "cloud") return;
+        if (s._uid && !allowed[String(s._uid)]) return;
+        var sid = String(s.id);
+        if (seenSid[sid]) return;
+        seenSid[sid] = true;
+        out.push(s);
+      });
+    });
+    return out;
+  }
+
+  function spaceStats() {
+    var counts = {}, order = [];
+    getMergedSessions().forEach(function (s) {
+      var sp = (s.space && String(s.space).trim()) ? String(s.space) : "未归入空间";
+      if (!counts[sp]) { counts[sp] = 0; order.push(sp); }
+      counts[sp]++;
+    });
+    order.sort(function (a, b) { return counts[b] - counts[a]; });
+    return order.map(function (name) { return { name: name, count: counts[name] }; });
+  }
+
+  /* -------- 引导渲染 -------- */
+
+  function stepperHtml() {
+    var labels = ["选共享范围", "看自动方案", "日常小开关"];
+    var h = "";
+    for (var i = 1; i <= 3; i++) {
+      var cls = i === guideStep ? " is-now" : (i < guideStep ? " is-done" : "");
+      h += '<div class="g-step-item' + cls + '"><span class="g-step-num">' + (i < guideStep ? "✓" : i) + '</span><span class="g-step-name">' + labels[i - 1] + "</span></div>";
+      if (i < 3) h += '<span class="g-step-line' + (i < guideStep ? " is-done" : "") + '"></span>';
+    }
+    return h;
   }
 
   function renderGuideStep() {
     var dots = document.querySelectorAll("#stGuideMask .st-dot");
     for (var i = 0; i < dots.length; i++) dots[i].classList.toggle("is-on", (i + 1) === guideStep);
+    var stepper = document.getElementById("gStepper");
+    if (stepper) stepper.innerHTML = stepperHtml();
     document.getElementById("stGuideStepLbl").textContent = "第 " + guideStep + " 步 / 共 3 步";
 
     var body = document.getElementById("stGuideBody");
-    var html = "";
-    if (guideStep === 1) {
-      html = '<h3 class="st-g-title">欢迎使用工具箱</h3>' +
-        '<p class="st-g-sub">花 30 秒按你的习惯简单配置一下，之后界面会自动隐藏你用不到的信息。以后随时可以点左下角「设置」修改。</p>' +
-        '<div class="st-guide-tags">' +
-          '<span class="chip">自动签到攒积分</span><span class="chip">派猫猫领奖励</span><span class="chip">对话在账号间复制/移动</span>' +
-        "</div>" +
-        '<div class="st-sec"><h4 class="st-sec-title">你希望每天自动做什么？</h4>' +
-          '<div class="st-card">' +
-            switchHtml("auto_checkin", "每天自动签到（一键签到）", "每天自动帮你签到领积分，不影响手动签到", gDraft.auto_checkin !== false) +
-            switchHtml("travel_auto_enabled", "每天自动派猫猫旅行", "自动派猫猫出门并在到期后领取奖励", gDraft.travel_auto_enabled !== false) +
-            '<div class="st-row"><div class="st-row-txt"><div class="st-row-title">默认执行时间</div></div>' +
-              '<div class="st-time-wrap"><input type="time" class="input st-time-input" data-stkey="travel_time" value="' + esc(validTime(gDraft.travel_time)) + '" aria-label="默认执行时间">' +
-              '<span class="st-time-note">每天这个点自动做上面开启的任务</span></div></div>' +
-          "</div></div>";
-    } else if (guideStep === 2) {
-      html = '<h3 class="st-g-title">对话怎么搬、怎么跟随</h3>' +
-        '<div class="st-sec"><h4 class="st-sec-title">平时搬对话更常用哪种方式？</h4>' +
-          modeGroupHtml("mg_default_mode", gDraft.mg_default_mode, ["复制副本（推荐）", "原账号保留，最不容易弄丢对话"], ["移动过去", "把对话挪到另一个账号，原账号不再显示"]) +
-          '<div class="st-card">' +
-            switchHtml("mg_filter_local", "列表里默认只看本地对话（隐藏云端会话）", "云端对话本来就不能复制或移动，隐藏后列表更清爽", !!gDraft.mg_filter_local) +
-            switchHtml("mg_follow_switch", "手动切号时，默认带上分组", "切号时自动带上开启了「切号跟随」的分组，弹窗里仍可临时取消", gDraft.mg_follow_switch !== false) +
-            switchHtml("mg_follow_relay", "积分接力时，默认带上跟随分组", "积分接力时自动带上开启了「接力跟随」的分组", gDraft.mg_follow_relay !== false) +
-          "</div>" +
-          '<p class="st-sec-desc" style="margin:10px 0 0">这只是默认值，每次操作前都还能临时改。</p></div>';
-    } else {
-      html = '<h3 class="st-g-title">最后一点细节，保存就完成了</h3>' +
-        '<div class="st-sec"><div class="st-card">' +
-          switchHtml("mg_show_tech", "显示技术细节（编号、哈希值等）", "关闭时自动隐藏列表里的 L-编号、hash 值和来源标签，只留好懂的信息", !!gDraft.mg_show_tech) +
-          switchHtml("ui_hide_client_card", "隐藏左下角客户端状态小卡片", "开启后左下角只保留「设置」入口，界面更清爽", !!gDraft.ui_hide_client_card) +
-        "</div></div>" +
-        '<div class="st-sec"><h4 class="st-sec-title">搬对话时默认一起带过去的其他数据</h4>' +
-          '<div class="st-card">' + extrasHtml(gDraft.mg_extras) + "</div></div>";
-    }
-    body.innerHTML = html;
-
+    var footLeft = document.getElementById("gFootLeft");
     var nav = document.getElementById("stGuideNav");
-    var navHtml = "";
-    if (guideStep > 1) navHtml += '<button type="button" class="btn" data-gact="prev">上一步</button>';
-    if (guideStep < 3) navHtml += '<button type="button" class="btn primary" data-gact="next">下一步</button>';
-    else navHtml += '<button type="button" class="btn primary" data-gact="finish" id="stGuideFinishBtn">完成设置，开始使用</button>';
-    nav.innerHTML = navHtml;
+
+    if (guideStep === 1) {
+      body.innerHTML = step1Html();
+      footLeft.innerHTML = '<button type="button" class="link-btn st-snooze-btn" id="gBtnSnooze" data-gact="snooze">稍后再说</button>';
+      nav.innerHTML = '<button type="button" class="btn primary" id="gBtnNext" data-gact="next">' +
+        (gDraft.scopeMode === "none" ? "下一步" : "下一步：看自动配置方案 →") + "</button>";
+      if (gDraft.scopeMode === "custom" && (gDraft.contentMode === "spaces" || gDraft.contentMode === "manual")) {
+        ensureSessionsLoaded(gDraft.acctUids);
+      }
+    } else if (guideStep === 2) {
+      body.innerHTML = step2Html();
+      footLeft.innerHTML = '<button type="button" class="btn ghost" id="gBtnPrev" data-gact="prev">← 上一步</button>';
+      nav.innerHTML = '<button type="button" class="btn primary" id="gBtnNext" data-gact="next">下一步：日常小开关 →</button>';
+      renderPreviewOnly();
+      ensureSessionsLoaded(gDraft.scopeMode === "none" ? [] : gDraft.acctUids);
+    } else {
+      body.innerHTML = step3Html();
+      footLeft.innerHTML = '<button type="button" class="btn ghost" id="gBtnPrev" data-gact="prev">← 上一步</button>';
+      nav.innerHTML = '<button type="button" class="btn primary" id="gBtnFinish" data-gact="finish">完成，帮我自动配好</button>';
+    }
+    enhanceSelectsIn(body);
+    enhanceSelectsIn(footLeft);
+    enhanceSelectsIn(nav);
+  }
+
+  function gSwitchRow(id, title, desc, checked, disabled) {
+    return '<div class="st-row g-opt-row">' +
+      '<div class="st-row-txt"><div class="st-row-title">' + esc(title) + '</div>' +
+      (desc ? '<div class="st-row-desc">' + esc(desc) + "</div>" : "") + "</div>" +
+      '<label class="switch st-switch"><input type="checkbox" id="' + id + '"' + (checked ? " checked" : "") +
+      (disabled ? " disabled" : "") + ' aria-label="' + esc(title) + '"><span></span></label></div>';
+  }
+
+  function accountChipsHtml(uidList, clickable) {
+    if (!uidList.length) return '<span class="g-muted">还没有已绑定账号，可先去「账号与接力」绑定</span>';
+    return uidList.map(function (uid) {
+      var nm = accountLabel(uid);
+      if (clickable) {
+        return '<button type="button" class="g-pill" data-gremoveacct="' + esc(uid) + '" title="点一下移出共享圈">' +
+          '<span class="g-pill-dot"></span>' + esc(nm) + '<span class="g-pill-x">×</span></button>';
+      }
+      return '<span class="g-pill is-static"><span class="g-pill-dot"></span>' + esc(nm) + "</span>";
+    }).join("");
+  }
+
+  function intentCardHtml(mode, title, desc) {
+    var on = gDraft.scopeMode === mode;
+    return '<button type="button" class="g-intent-card' + (on ? " on" : "") + '" data-gintent="' + mode + '" aria-pressed="' + (on ? "true" : "false") + '">' +
+      '<span class="g-intent-title">' + esc(title) + '</span><span class="g-intent-desc">' + esc(desc) + "</span></button>";
+  }
+
+  function step1Html() {
+    var h = '<div class="g-root" data-gstep="1">' +
+      '<h3 class="st-g-title">你想让对话怎么共享？</h3>' +
+      '<p class="st-g-sub">选一个最顺手的范围，后面的规则、补齐和切号跟随都由系统自动配好，随时可以改。</p>' +
+      '<div class="g-intent-grid">' +
+        intentCardHtml("all", "全部账号共享全部对话", "所有已绑定账号放进一个共享圈，最省心") +
+        intentCardHtml("custom", "只共享一部分", "自己勾选账号，按空间或手动挑对话") +
+        intentCardHtml("none", "先不自动共享", "各号对话保持独立，只设日常小开关") +
+      "</div>";
+
+    if (gDraft.scopeMode === "all") {
+      h += '<div class="g-panel">' +
+        '<div class="g-panel-head"><span class="g-panel-title">共享圈成员（' + gDraft.acctUids.length + ' 个账号）</span>' +
+          '<span class="g-muted">全部本地对话一起共享</span></div>' +
+        '<div class="g-pill-wrap">' + accountChipsHtml(gDraft.acctUids, true) + "</div>" +
+        '<p class="g-panel-note">点某个账号胶囊可把它移出去（会自动切到「只共享一部分」）；想按空间或单篇挑选，切「只共享一部分」即可。</p>' +
+      "</div>";
+    } else if (gDraft.scopeMode === "custom") {
+      h += '<div class="g-panel">' +
+        '<div class="g-panel-head"><span class="g-panel-title">1. 选参与共享的账号</span>' +
+          '<span class="g-muted" id="gAcctCount">已选 ' + gDraft.acctUids.length + ' 个（至少 2 个）</span></div>' +
+        '<div class="g-acct-grid" id="gAcctGrid">' + customAcctCardsHtml() + "</div>" +
+        '<div class="g-panel-head g-mt16"><span class="g-panel-title">2. 选共享哪些对话</span></div>' +
+        '<div class="g-seg" id="gContentSeg">' + contentSegHtml() + "</div>" +
+        '<div class="g-content-detail" id="gContentDetail">' + contentDetailHtml() + "</div>" +
+      "</div>";
+    } else {
+      h += '<div class="g-panel g-none-box">' +
+        '<div class="g-none-title">保持各账号独立，暂不自动共享对话</div>' +
+        '<p class="g-panel-note">不会新建自动跟随规则，也不会改动现有分组；接下来仍可顺手设置签到、派猫和临时切号保护。</p>' +
+      "</div>";
+    }
+
+    h += '<div class="g-summary-bar" id="gSummaryText">' + esc(summaryText()) + "</div></div>";
+    return h;
+  }
+
+  function customAcctCardsHtml() {
+    var list = getAccounts();
+    if (!list.length) return '<div class="g-muted">还没有读到已绑定账号</div>';
+    var sel = {};
+    gDraft.acctUids.forEach(function (u) { sel[String(u)] = true; });
+    return list.map(function (a) {
+      var uid = String((a && (a.uid || a.name)) || "");
+      if (!uid) return "";
+      var on = !!sel[uid];
+      return '<button type="button" class="g-acct-card' + (on ? " on" : "") + '" data-gacct="' + esc(uid) + '" aria-pressed="' + (on ? "true" : "false") + '">' +
+        '<span class="g-acct-check">' + (on ? "✓" : "") + '</span><span class="g-acct-name">' + esc(a.name || uid) + "</span></button>";
+    }).join("");
+  }
+
+  function contentSegHtml() {
+    var opts = [
+      ["all", "全部本地对话"],
+      ["spaces", "按空间挑选"],
+      ["manual", "手动挑选对话"]
+    ];
+    return opts.map(function (o) {
+      var on = gDraft.contentMode === o[0];
+      return '<button type="button" class="g-seg-btn' + (on ? " on" : "") + '" data-gcontent="' + o[0] + '" aria-pressed="' + (on ? "true" : "false") + '">' + o[1] + "</button>";
+    }).join("");
+  }
+
+  function contentDetailHtml() {
+    if (gDraft.contentMode === "all") {
+      return '<p class="g-panel-note" style="margin-top:10px">所选账号名下的全部本地对话都会纳入共享（云端会话不参与自动复制）。</p>';
+    }
+    if (gDraft.contentMode === "spaces") {
+      return '<div id="gSpaceArea">' + spaceAreaInnerHtml() + "</div>";
+    }
+    return '<div class="g-sess-toolbar">' +
+        '<input type="search" class="input" id="gSessSearch" placeholder="搜索对话标题或空间名…" value="' + esc(gSessQuery) + '" autocomplete="off">' +
+        '<span class="g-sess-count" id="gSessPickedCount">已选 ' + gDraft.sessionIds.length + ' 篇</span>' +
+      "</div>" +
+      '<div id="gSessStatus">' + sessStatusHtml() + "</div>" +
+      '<div class="g-sess-list" id="gSessList">' + sessListInnerHtml() + "</div>";
+  }
+
+  function spaceAreaInnerHtml() {
+    var needLoad = gDraft.acctUids.some(function (u) { return !Object.prototype.hasOwnProperty.call(sessionCache, String(u)); });
+    if (!gDraft.acctUids.length) return '<p class="g-panel-note">先选账号后加载空间列表</p>';
+    if (sessionsLoading() || needLoad) {
+      if (hasSessionErrors() && !sessionsLoading()) {
+        return '<div class="g-load-err">部分账号的对话列表没读出来 <button type="button" class="link-btn" data-gact="retry-sessions">重试</button></div>';
+      }
+      if (hasSessionErrors()) {
+        return '<div class="g-load-err">部分账号读取失败 <button type="button" class="link-btn" data-gact="retry-sessions">重试</button></div>';
+      }
+      return '<div class="g-loading"><span class="st-spin"></span>正在读取对话列表…</div>';
+    }
+    if (hasSessionErrors()) {
+      return '<div class="g-load-err">部分账号的对话列表读取失败 <button type="button" class="link-btn" data-gact="retry-sessions">重试</button></div>';
+    }
+    var stats = spaceStats();
+    if (!stats.length) return '<p class="g-panel-note">这几个账号下暂时没有本地对话，可换「全部本地对话」。</p>';
+    var sel = {};
+    gDraft.spaces.forEach(function (s) { sel[s] = true; });
+    return '<div class="g-space-wrap">' + stats.map(function (st) {
+      var on = !!sel[st.name];
+      return '<button type="button" class="g-space-chip' + (on ? " on" : "") + '" data-gspace="' + esc(st.name) + '" aria-pressed="' + (on ? "true" : "false") + '">' +
+        esc(st.name) + '<span class="g-space-n">' + st.count + "</span></button>";
+    }).join("") + "</div>" +
+      '<p class="g-panel-note">已选 ' + gDraft.spaces.length + ' 个空间（之后空间里的新对话也会按规则自动带上）</p>';
+  }
+
+  var gSessQuery = "";
+
+  function filteredSessions() {
+    var q = gSessQuery.trim().toLowerCase();
+    var all = getMergedSessions();
+    if (!q) return all;
+    return all.filter(function (s) {
+      var t = String(s.title || "").toLowerCase();
+      var sp = String(s.space || "").toLowerCase();
+      return t.indexOf(q) >= 0 || sp.indexOf(q) >= 0;
+    });
+  }
+
+  function sessStatusHtml() {
+    if (sessionsLoading()) return '<div class="g-loading"><span class="st-spin"></span>正在读取对话列表…</div>';
+    if (hasSessionErrors()) return '<div class="g-load-err">部分账号的对话列表读取失败 <button type="button" class="link-btn" data-gact="retry-sessions">重试</button></div>';
+    return "";
+  }
+
+  function sessListInnerHtml() {
+    var needLoad = gDraft.acctUids.some(function (u) { return !Object.prototype.hasOwnProperty.call(sessionCache, String(u)); });
+    if (needLoad && sessionsLoading()) return "";
+    var rows = filteredSessions();
+    if (!rows.length) {
+      return '<div class="g-empty">' + (gSessQuery.trim() ? "没有找到匹配的本地对话，换个关键词试试" : "所选账号下暂时没有本地对话") + "</div>";
+    }
+    var sel = {};
+    gDraft.sessionIds.forEach(function (id) { sel[String(id)] = true; });
+    var max = 200;
+    return rows.slice(0, max).map(function (s) {
+      var sid = String(s.id);
+      var on = !!sel[sid];
+      return '<button type="button" class="g-sess-row' + (on ? " on" : "") + '" data-gsess="' + esc(sid) + '" aria-pressed="' + (on ? "true" : "false") + '">' +
+        '<span class="g-sess-check">' + (on ? "✓" : "") + "</span>" +
+        '<span class="g-sess-main"><span class="g-sess-title">' + esc(s.title || "未命名对话") + "</span>" +
+          '<span class="g-sess-meta">' + esc(s.space || "未归入空间") + " · 来自 " + esc(accountLabel(s._uid)) + "</span></span>" +
+      "</button>";
+    }).join("") + (rows.length > max ? '<div class="g-empty">匹配较多，仅显示前 ' + max + ' 条，输入关键词可精确查找</div>' : "");
+  }
+
+  function refreshSpaceArea() {
+    var el = document.getElementById("gSpaceArea");
+    if (el) el.innerHTML = spaceAreaInnerHtml();
+    updateSummaryText();
+  }
+
+  function refreshManualListArea() {
+    var st = document.getElementById("gSessStatus");
+    if (st) st.innerHTML = sessStatusHtml();
+    var list = document.getElementById("gSessList");
+    if (list) list.innerHTML = sessListInnerHtml();
+    var cnt = document.getElementById("gSessPickedCount");
+    if (cnt) cnt.textContent = "已选 " + gDraft.sessionIds.length + " 篇";
+    updateSummaryText();
+  }
+
+  function summaryText() {
+    if (!gDraft) return "";
+    var n = gDraft.acctUids.length;
+    if (gDraft.scopeMode === "none") return "小结：暂不自动共享，各账号对话保持独立；只保存下面的日常小开关。";
+    if (gDraft.scopeMode === "all") {
+      return "小结：全部 " + n + " 个账号一起共享全部本地对话；内容一样的自动跳过，不会重复。";
+    }
+    var cm = gDraft.contentMode;
+    var scopeTxt = "全部本地对话";
+    if (cm === "spaces") scopeTxt = gDraft.spaces.length ? ("空间：" + gDraft.spaces.join("、")) : ("按空间挑选（还没勾选空间）");
+    else if (cm === "manual") scopeTxt = "手动挑选了 " + gDraft.sessionIds.length + " 篇对话";
+    return "小结：已选 " + n + " 个账号 · " + scopeTxt;
+  }
+
+  function updateSummaryText() {
+    var el = document.getElementById("gSummaryText");
+    if (el) el.textContent = summaryText();
+    var ac = document.getElementById("gAcctCount");
+    if (ac) ac.textContent = "已选 " + gDraft.acctUids.length + " 个（至少 2 个）";
+    var navBtn = document.getElementById("gBtnNext");
+    if (navBtn && guideStep === 1) navBtn.textContent = gDraft.scopeMode === "none" ? "下一步" : "下一步：看自动配置方案 →";
+  }
+
+  function step2Html() {
+    var none = gDraft.scopeMode === "none";
+    var g = gDraft;
+    return '<div class="g-root" data-gstep="2">' +
+      '<h3 class="st-g-title">系统帮你自动配好这些</h3>' +
+      '<p class="st-g-sub">下面都会自动建规则并执行，不用你自己去分组页一项项填。复制副本方式：原对话保留，目标多一份。</p>' +
+      (none ? '<div class="g-note-banner">保持各号独立，仅设默认复制副本与简洁模式（下方选项不会打扰你的现有账号）。</div>' : "") +
+      '<div class="g-two-col">' +
+        '<div class="g-col-left">' +
+          '<div class="g-card-sec"><h4 class="g-card-title">自动跟随方式</h4><div class="st-card g-opt-card">' +
+            gSwitchRow("gOptFollowSwitch", "切号时自动带上", "手动切换到圈里的账号时，自动把共享对话带过去", g.followSwitch) +
+            gSwitchRow("gOptFollowRelay", "积分接力时带上", "积分不够自动接力换号时，也保持对话连续", g.followRelay) +
+            gSwitchRow("gOptInitialFill", "现在先补齐一次差异", "把共享范围内各号缺少的对话先复制补齐", g.initialFill) +
+          "</div></div>" +
+          '<div class="g-card-sec"><h4 class="g-card-title">遇到细节怎么处理</h4><div class="g-sel-list">' +
+            '<div class="g-field"><div class="g-field-label">两边对话内容不同时</div><div class="g-sel-wrap">' +
+              '<select class="select" id="gConflictSel">' +
+                '<option value="keep_both"' + (g.keepBoth ? " selected" : "") + '>内容一样自动跳过，不一样两边保留（省心推荐）</option>' +
+                '<option value="pause"' + (!g.keepBoth ? " selected" : "") + '>先暂停问我，切号前提示</option>' +
+              "</select></div></div>" +
+            '<div class="g-field"><div class="g-field-label">以后新绑定的账号</div><div class="g-sel-wrap">' +
+              '<select class="select" id="gNewAcctPolicySel">' +
+                '<option value="ask"' + (g.newAccountPolicy === "ask" ? " selected" : "") + '>每次提醒我，一键同步策略（推荐）</option>' +
+                '<option value="auto"' + (g.newAccountPolicy === "auto" ? " selected" : "") + '>新号自动加入共享圈并补齐</option>' +
+                '<option value="none"' + (g.newAccountPolicy === "none" ? " selected" : "") + '>新号保持独立</option>' +
+              "</select></div></div>" +
+          "</div></div>" +
+        "</div>" +
+        '<div class="g-col-right">' +
+          '<div class="g-card-sec"><h4 class="g-card-title">补齐后各号变化预览</h4>' +
+          '<div class="g-preview-card">' +
+            '<div class="g-preview-total" id="gPreviewTotal">正在估算补齐数量…</div>' +
+            '<div class="g-preview-list" id="gPreviewList"></div>' +
+            '<p class="g-preview-note">复制副本（原对话保留）、圈外账号不带也不抓。完成后顶部会显示实际补齐篇数。</p>' +
+          "</div></div>" +
+        "</div>" +
+      "</div></div>";
+  }
+
+  function previewScopeItems() {
+    var pool = getMergedSessions(gDraft.acctUids);
+    if (gDraft.scopeMode === "custom") {
+      if (gDraft.contentMode === "spaces") {
+        var spSel = {};
+        gDraft.spaces.forEach(function (s) { spSel[s] = true; });
+        pool = pool.filter(function (s) { return spSel[String(s.space || "未归入空间")]; });
+      } else if (gDraft.contentMode === "manual") {
+        var sidSel = {};
+        gDraft.sessionIds.forEach(function (id) { sidSel[String(id)] = true; });
+        pool = pool.filter(function (s) { return sidSel[String(s.id)]; });
+      }
+    }
+    return pool;
+  }
+
+  function renderPreviewOnly() {
+    var totalEl = document.getElementById("gPreviewTotal");
+    var listEl = document.getElementById("gPreviewList");
+    if (!totalEl || !listEl) return;
+    if (gDraft.scopeMode === "none") {
+      totalEl.textContent = "本次保持各号独立，不复制对话";
+      listEl.innerHTML = '<div class="g-preview-row"><span>各账号原有对话保持原样</span></div>';
+      return;
+    }
+    var needLoad = gDraft.acctUids.some(function (u) { return !Object.prototype.hasOwnProperty.call(sessionCache, String(u)); });
+    var items = previewScopeItems();
+    var target = items.length;
+    var sumMiss = 0;
+    var html = gDraft.acctUids.map(function (uid) {
+      var have = 0;
+      items.forEach(function (s) { if (String(s._uid) === String(uid)) have++; });
+      var miss = Math.max(0, target - have);
+      sumMiss += miss;
+      return '<div class="g-preview-row"><span class="g-preview-name">' + esc(accountLabel(uid)) + '</span>' +
+        '<span class="g-preview-nums">当前范围 ' + have + ' 篇 / 预计新补 <b>' + miss + '</b> 篇</span></div>';
+    }).join("");
+    if (!html) html = '<div class="g-preview-row"><span>还没有选中账号</span></div>';
+    if (needLoad || sessionsLoading()) {
+      totalEl.textContent = "正在读取各号对话，估算补齐数量…";
+    } else {
+      totalEl.textContent = "共享范围约 " + target + " 篇 · 预计共新补 " + sumMiss + " 篇副本";
+    }
+    listEl.innerHTML = html;
+  }
+
+  function step3Html() {
+    var g = gDraft;
+    var presets = ["06:30", "08:00", "08:30", "09:00", "09:30", "12:00"];
+    var t = validTime(g.travel_time);
+    if (presets.indexOf(t) < 0) presets.push(t);
+    var timeOpts = presets.map(function (p) {
+      return '<option value="' + p + '"' + (p === t ? " selected" : "") + '>' + p + "</option>";
+    }).join("");
+    var laneVal = validLaneMin(g.lane_protect_minutes);
+    var lanePresets = [15, 30, 60];
+    if (lanePresets.indexOf(laneVal) < 0) { lanePresets.push(laneVal); lanePresets.sort(function (a, b) { return a - b; }); }
+    var laneOpts = lanePresets.map(function (m) {
+      return '<option value="' + m + '"' + (m === laneVal ? " selected" : "") + '>' + m + " 分钟" + (m === 30 ? "（默认）" : "") + "</option>";
+    }).join("");
+    return '<div class="g-root" data-gstep="3">' +
+      '<h3 class="st-g-title">日常小开关（可保持默认）</h3>' +
+      '<p class="st-g-sub">顺手把每天自动签到、派猫和切号保护一起设好，点「完成」后一次性生效。</p>' +
+      '<div class="st-card">' +
+        gSwitchRow("gHabitCheckin", "每天自动签到", "后台自动帮你签到领积分，仍可随时手动签到", g.auto_checkin) +
+        gSwitchRow("gHabitTravel", "每天自动派猫猫旅行", "自动派猫出门并在到期后帮你领回奖励", g.travel_auto_enabled) +
+        '<div class="st-row"><div class="st-row-txt"><div class="st-row-title">每天执行时间</div>' +
+          '<div class="st-row-desc">签到与派猫的默认执行时间</div></div>' +
+          '<div class="g-sel-fixed"><select class="select" id="gHabitTime">' + timeOpts + "</select></div></div>" +
+        gSwitchRow("gHabitTech", "显示技术细节（L-编号 / 哈希值）", "不勾选就是简洁模式，只看标题、内容和状态", g.mg_show_tech) +
+        '<div class="st-row"><div class="st-row-txt"><div class="st-row-title">临时切号保护时长</div>' +
+          '<div class="st-row-desc">手动切到非默认顺位的账号后，这段时间内自动值守不抢切、积分接力顺延到别的号</div></div>' +
+          '<div class="g-sel-fixed"><select class="select" id="gLaneMin">' + laneOpts + "</select></div></div>" +
+      "</div>" +
+      '<div class="g-finish-tip">点「完成」后会自动配好共享规则并跳到「对话迁移」页，你能直接看到共享结果。</div>' +
+    "</div>";
+  }
+
+  function onGuideClick(e) {
+    if (!e.target || !e.target.closest) return;
+    var t = e.target;
+
+    if (t.closest("#gBtnSnooze")) { snoozeGuide(); return; }
+    if (guideBusy) return;
+
+    var intent = t.closest("[data-gintent]");
+    if (intent) {
+      var mode = intent.getAttribute("data-gintent");
+      gDraft.scopeMode = mode;
+      if (mode === "all") {
+        gDraft.acctUids = allAccountUids();
+        if (!gDraft.acctUids.length) gDraft.acctUids = gDraft.acctUids.slice();
+        gDraft.contentMode = "all";
+      }
+      renderGuideStep();
+      return;
+    }
+
+    var rem = t.closest("[data-gremoveacct]");
+    if (rem) {
+      var ru = rem.getAttribute("data-gremoveacct");
+      gDraft.acctUids = gDraft.acctUids.filter(function (u) { return String(u) !== String(ru); });
+      gDraft.scopeMode = "custom";
+      renderGuideStep();
+      return;
+    }
+
+    var acct = t.closest("[data-gacct]");
+    if (acct) {
+      var uid = acct.getAttribute("data-gacct");
+      var idx = gDraft.acctUids.indexOf(uid);
+      if (idx >= 0) gDraft.acctUids.splice(idx, 1);
+      else gDraft.acctUids.push(uid);
+      acct.classList.toggle("on", idx < 0);
+      acct.setAttribute("aria-pressed", idx < 0 ? "true" : "false");
+      var ck = acct.querySelector(".g-acct-check");
+      if (ck) ck.textContent = idx < 0 ? "✓" : "";
+      updateSummaryText();
+      if (gDraft.contentMode !== "all") {
+        ensureSessionsLoaded(gDraft.acctUids);
+        if (gDraft.contentMode === "spaces") refreshSpaceArea();
+        else refreshManualListArea();
+      }
+      return;
+    }
+
+    var cm = t.closest("[data-gcontent]");
+    if (cm) {
+      gDraft.contentMode = cm.getAttribute("data-gcontent");
+      var segBtns = document.querySelectorAll("#gContentSeg [data-gcontent]");
+      for (var i = 0; i < segBtns.length; i++) {
+        var on = segBtns[i] === cm;
+        segBtns[i].classList.toggle("on", on);
+        segBtns[i].setAttribute("aria-pressed", on ? "true" : "false");
+      }
+      var det = document.getElementById("gContentDetail");
+      if (det) det.innerHTML = contentDetailHtml();
+      updateSummaryText();
+      if (gDraft.contentMode !== "all") ensureSessionsLoaded(gDraft.acctUids);
+      return;
+    }
+
+    var sp = t.closest("[data-gspace]");
+    if (sp) {
+      var spName = sp.getAttribute("data-gspace");
+      var si = gDraft.spaces.indexOf(spName);
+      if (si >= 0) gDraft.spaces.splice(si, 1);
+      else gDraft.spaces.push(spName);
+      sp.classList.toggle("on", si < 0);
+      sp.setAttribute("aria-pressed", si < 0 ? "true" : "false");
+      updateSummaryText();
+      return;
+    }
+
+    var row = t.closest("[data-gsess]");
+    if (row) {
+      var sid = row.getAttribute("data-gsess");
+      var ri = gDraft.sessionIds.indexOf(sid);
+      if (ri >= 0) gDraft.sessionIds.splice(ri, 1);
+      else gDraft.sessionIds.push(sid);
+      row.classList.toggle("on", ri < 0);
+      row.setAttribute("aria-pressed", ri < 0 ? "true" : "false");
+      var rck = row.querySelector(".g-sess-check");
+      if (rck) rck.textContent = ri < 0 ? "✓" : "";
+      var cnt = document.getElementById("gSessPickedCount");
+      if (cnt) cnt.textContent = "已选 " + gDraft.sessionIds.length + " 篇";
+      updateSummaryText();
+      return;
+    }
+
+    var actEl = t.closest("[data-gact]");
+    if (!actEl) return;
+    var act = actEl.getAttribute("data-gact");
+    if (act === "next") {
+      if (guideStep === 1) {
+        if (gDraft.scopeMode !== "none" && gDraft.acctUids.length < 2) {
+          toast("至少选 2 个账号才能自动共享；也可以选「先不自动共享」", "warn");
+          return;
+        }
+        readGuideStepDom();
+        guideStep = 2;
+        renderGuideStep();
+      } else if (guideStep === 2) {
+        readGuideStepDom();
+        guideStep = 3;
+        renderGuideStep();
+      }
+    } else if (act === "prev") {
+      readGuideStepDom();
+      guideStep = Math.max(1, guideStep - 1);
+      renderGuideStep();
+    } else if (act === "snooze") {
+      snoozeGuide();
+    } else if (act === "retry-sessions") {
+      var failed = [];
+      for (var k in sessionErrors) if (sessionErrors[k]) failed.push(k);
+      sessionErrors = {};
+      ensureSessionsLoaded(failed.length ? failed : gDraft.acctUids, true).then(function () {
+        onSessionsReady();
+      });
+      if (guideStep === 1) {
+        if (gDraft.contentMode === "spaces") refreshSpaceArea();
+        else refreshManualListArea();
+      }
+    } else if (act === "finish") {
+      finishGuide();
+    }
+  }
+
+  function onGuideInput(e) {
+    var t = e.target;
+    if (t && t.id === "gSessSearch") {
+      gSessQuery = t.value || "";
+      refreshManualListArea();
+    }
+  }
+
+  function readGuideStepDom() {
+    if (!gDraft) return;
+    function checked(id, cur) { var el = document.getElementById(id); return el ? !!el.checked : cur; }
+    function val(id, cur) { var el = document.getElementById(id); return el ? el.value : cur; }
+    if (guideStep === 2 || document.getElementById("gConflictSel")) {
+      gDraft.followSwitch = checked("gOptFollowSwitch", gDraft.followSwitch);
+      gDraft.followRelay = checked("gOptFollowRelay", gDraft.followRelay);
+      gDraft.initialFill = checked("gOptInitialFill", gDraft.initialFill);
+      gDraft.keepBoth = val("gConflictSel", gDraft.keepBoth ? "keep_both" : "pause") === "keep_both";
+      gDraft.newAccountPolicy = validPolicy(val("gNewAcctPolicySel", gDraft.newAccountPolicy));
+    }
+    if (guideStep === 3 || document.getElementById("gHabitTime")) {
+      gDraft.auto_checkin = checked("gHabitCheckin", gDraft.auto_checkin);
+      gDraft.travel_auto_enabled = checked("gHabitTravel", gDraft.travel_auto_enabled);
+      gDraft.travel_time = validTime(val("gHabitTime", gDraft.travel_time));
+      gDraft.mg_show_tech = checked("gHabitTech", gDraft.mg_show_tech);
+      gDraft.lane_protect_minutes = validLaneMin(val("gLaneMin", gDraft.lane_protect_minutes));
+    }
+  }
+
+  function onGuideChange(e) {
+    if (!gDraft || !e.target) return;
+    var id = e.target.id;
+    readGuideStepDom();
+    if (id === "gOptInitialFill" || id === "gOptFollowSwitch" || id === "gOptFollowRelay" || id === "gConflictSel") {
+      renderPreviewOnly();
+    }
   }
 
   function openGuide(force) {
     buildGuideDom();
     closeSettings();
-    gDraft = clone(getConfig());
+    sessionCache = {};
+    sessionInflight = {};
+    sessionErrors = {};
+    gSessQuery = "";
+    guideClosedLocally = false;
+    gDraft = initGuideDraft();
     guideStep = 1;
     guideBusy = false;
     renderGuideStep();
@@ -786,6 +1514,7 @@
 
   function closeGuide() {
     if (!guideBuilt) return;
+    guideClosedLocally = true;
     document.getElementById("stGuideMask").hidden = true;
     guideBusy = false;
   }
@@ -796,37 +1525,118 @@
     return !!(m && !m.hidden);
   }
 
+  function rememberCfgFlag(key, val) {
+    var cur = getRawConfig() || {};
+    var merged = {};
+    for (var k in cur) if (Object.prototype.hasOwnProperty.call(cur, k)) merged[k] = cur[k];
+    merged[key] = val;
+    localCfgCache = merged;
+    try {
+      var b = bridge();
+      if (b && typeof b.getState === "function") {
+        var st = b.getState();
+        if (st && st.data && st.data.config) st.data.config[key] = val;
+      }
+    } catch (e) {}
+  }
+
   function snoozeGuide() {
-    if (guideBusy) return;
-    readDomIntoDraft(gDraft, document.getElementById("stGuideBody"));
+    if (guideBusy || !isGuideOpen()) return;
     guideBusy = true;
-    saveSettings(gDraft || {}, { snooze_guide: true }).then(function (res) {
+    var btn = document.getElementById("gBtnSnooze");
+    if (btn) btn.disabled = true;
+    var b = bridge();
+    function finishLocal(ok) {
+      rememberCfgFlag("guide_snoozed_version", GUIDE_VERSION);
       closeGuide();
-      if (res && res.ok) toast("好的，需要时可点左下角「设置」随时配置", "ok");
+      if (ok) toast("好的，这次升级不再自动弹出；需要时可点左下角「设置」重新打开", "ok");
+      else toast("已关闭引导（稍后提醒状态暂未同步成功）", "warn");
+    }
+    if (!b || typeof b.postAction !== "function") {
+      finishLocal(false);
+      return;
+    }
+    Promise.resolve(b.postAction({ action: "settings_save", snooze_guide: true })).then(function (r) {
+      finishLocal(!!(r && r.ok));
+    }, function () {
+      finishLocal(false);
     });
   }
 
   function finishGuide() {
-    if (guideBusy) return;
-    readDomIntoDraft(gDraft, document.getElementById("stGuideBody"));
+    if (guideBusy || !gDraft) return;
+    readGuideStepDom();
     guideBusy = true;
-    var btn = document.getElementById("stGuideFinishBtn");
-    if (btn) { btn.disabled = true; btn.textContent = "正在保存…"; }
-    saveSettings(gDraft || {}, { mark_guide_done: true }).then(function (res) {
-      if (res && res.ok) {
+    var btn = document.getElementById("gBtnFinish");
+    if (btn) { btn.disabled = true; btn.textContent = "正在自动配置…"; }
+    var payload = {
+      action: "share_setup_apply",
+      settings: {
+        scope_mode: gDraft.scopeMode,
+        account_uids: gDraft.acctUids.slice(),
+        content_mode: gDraft.contentMode,
+        spaces: gDraft.spaces.slice(),
+        session_ids: gDraft.sessionIds.slice(),
+        follow_switch: !!gDraft.followSwitch,
+        follow_relay: !!gDraft.followRelay,
+        keep_both: !!gDraft.keepBoth,
+        initial_fill: !!gDraft.initialFill,
+        new_account_policy: validPolicy(gDraft.newAccountPolicy)
+      },
+      habits: {
+        auto_checkin: !!gDraft.auto_checkin,
+        travel_auto_enabled: !!gDraft.travel_auto_enabled,
+        travel_time: validTime(gDraft.travel_time),
+        mg_show_tech: !!gDraft.mg_show_tech,
+        lane_protect_minutes: validLaneMin(gDraft.lane_protect_minutes)
+      },
+      mark_guide_done: true
+    };
+    var b = bridge();
+    function fail(msg) {
+      guideBusy = false;
+      if (btn && document.contains(btn)) { btn.disabled = false; btn.textContent = "完成，帮我自动配好"; }
+      toast(msg || "配置未保存，请稍后再试", "err");
+    }
+    if (!b || typeof b.postAction !== "function") {
+      fail("本地服务连接未就绪，请稍后再试");
+      return;
+    }
+    Promise.resolve(b.postAction(payload)).then(function (d) {
+      if (d && d.ok) {
         closeGuide();
-        toast("已按你的偏好配置完成，左下角「设置」可随时修改", "ok");
-      } else {
-        guideBusy = false;
-        if (btn) { btn.disabled = false; btn.textContent = "完成设置，开始使用"; }
+        if (d.config && typeof b.applyMigrationPrefs === "function") {
+          try { b.applyMigrationPrefs(d.config, true); } catch (e) {}
+        }
+        rememberCfgFlag("guide_done_version", GUIDE_VERSION);
+        var p = (typeof b.loadState === "function") ? b.loadState({ force: true }) : Promise.resolve();
+        return Promise.resolve(p).catch(function () {}).then(function () {
+          if (typeof b.setView === "function") { try { b.setView("migration"); } catch (e2) {} }
+          toast(d.report || "已按你的共享偏好自动配置完成", "ok");
+          if (window.WBTSharePanel && typeof window.WBTSharePanel.refresh === "function") {
+            try { window.WBTSharePanel.refresh(); } catch (e3) {}
+          }
+        });
       }
+      fail((d && d.error && d.error.message) || "配置未保存，请稍后再试");
+    }, function (err) {
+      fail("保存请求没发出去，请稍后再试" + (err && err.message ? "（" + err.message + "）" : ""));
     });
   }
 
   /* ---------------- 键盘与自动弹出 ---------------- */
 
+  function cselPopOpen() {
+    var pops = document.querySelectorAll(".csel-pop");
+    for (var i = 0; i < pops.length; i++) {
+      if (!pops[i].hidden) return true;
+    }
+    return false;
+  }
+
   document.addEventListener("keydown", function (e) {
     if (e.key !== "Escape" && e.key !== "Esc") return;
+    if (cselPopOpen()) return;
     if (isGuideOpen()) {
       e.preventDefault();
       e.stopImmediatePropagation();
@@ -843,9 +1653,18 @@
       var el = document.getElementById(id);
       return !!(el && el.classList.contains("show"));
     }
-    if (shown("mgModal") || shown("modalMask") || shown("loginMask") || shown("sessMask")) return true;
+    if (shown("mgModal") || shown("modalMask") || shown("loginMask") || shown("sessMask") || shown("mgModalMask")) return true;
+    if (document.querySelector(".modal-mask.show")) return true;
+    if (document.querySelector("#mgModalMask.show")) return true;
     var drawer = document.getElementById("mgDrawerMask");
     if (drawer && !drawer.hidden) return true;
+    var sp = document.getElementById("spDrawer");
+    if (sp && sp.classList.contains("open")) {
+      var cs = window.getComputedStyle ? window.getComputedStyle(sp) : null;
+      if (!cs || cs.display !== "none") return true;
+    }
+    var st = document.getElementById("stMask");
+    if (st && !st.hidden) return true;
     if (isSettingsOpen() || isGuideOpen()) return true;
     return false;
   }
@@ -860,28 +1679,26 @@
 
     var timer = setInterval(function () {
       waited += 300;
-      var cfg = null;
-      var b = bridge();
-      if (b && typeof b.getState === "function") {
-        try {
-          var st = b.getState();
-          if (st && st.data && st.data.config) cfg = st.data.config;
-        } catch (e) {}
-      }
-      if (!cfg) {
+      var cfg = getRawConfig();
+      if (!cfg || !Object.keys(cfg).length) {
         if (waited >= 15000) clearInterval(timer);
         return;
       }
       clearInterval(timer);
       if (forceParam) {
-        setTimeout(function () { openGuide(true); }, 500);
+        setTimeout(function () {
+          if (!otherModalOpen()) openGuide(true);
+        }, 500);
         return;
       }
       if (cfg.guide_done_version === GUIDE_VERSION || cfg.guide_snoozed_version === GUIDE_VERSION) return;
 
       var retries = 0;
       function tryOpen() {
-        if (cfg.guide_done_version === GUIDE_VERSION) return;
+        if (guideClosedLocally || isGuideOpen()) return;
+        var nowCfg = getRawConfig();
+        if (nowCfg && nowCfg.guide_done_version === GUIDE_VERSION) return;
+        if (nowCfg && nowCfg.guide_snoozed_version === GUIDE_VERSION) return;
         if (!otherModalOpen()) {
           openGuide(false);
           return;

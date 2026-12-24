@@ -1,8 +1,8 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "workbuddy-toolbox",
-  "version": "1.5.2",
-  "description": "WorkBuddy 本地工具箱：一键签到与自动签到开关、派猫猫旅行与定时领取、多账号切换与分组跟随、对话复制/移动与版本对比、批次撤销、统一规则的手动/自动积分接力、上下文洞察全文检索与副本互跳，支持主题切换、更新检查、个性化设置与新手引导",
+  "version": "1.6.0",
+  "description": "WorkBuddy 本地工具箱：省心共享配置引导与自动补齐、共享同步状态面板与顶栏同步胶囊、新账号一键套用策略、临时切换车道保护、一键签到与派猫定时、多账号切换与分组跟随、对话复制/移动与撤销、统一规则积分接力、主题与更新检查",
   "author": {
     "name": "local"
   },
@@ -26,7 +26,7 @@
           "en": "WorkBuddy Toolbox"
         },
         "description": {
-          "zh": "交互式面板：一键签到与自动签到开关、派猫猫旅行与默认时间设置、账号切换与分组跟随、对话复制/移动与来源版本查看、历史撤销恢复、手动与自动统一规则的积分接力（自动值守带 1 分钟宽限与冲突保护）、上下文洞察会话检索与副本互跳；左下角「设置」含通用（主题、检查更新）与个性化配置、新手引导。",
+          "zh": "交互式面板：新手/升级共享向导一键自动配好规则与首次同步；对话迁移顶部共享总览横幅、顶栏同步状态胶囊与同步中心抽屉；新账号一键或自动套用策略；手动切到非默认顺位自动开启临时接管保护（不回弹、值守让位、自动归位）；积分接力、签到派猫、主题与 GitHub 更新检查。",
           "en": "WorkBuddy local toolbox with an interactive local UI: one-click check-in, account bind/switch with group session follow, safe migration workbench (copy/move, lineage passport, content fingerprint states, guarded rollback), credit pool & relay, and usage insights."
         }
       }

@@ -8,6 +8,7 @@
 <link rel="icon" href="/assets/favicon.svg" type="image/svg+xml">
 <link rel="stylesheet" href="/assets/app.css">
 <link rel="stylesheet" href="/assets/settings.css">
+<link rel="stylesheet" href="/assets/share_panel.css">
 </head>
 <body>
 <div class="app">
@@ -76,6 +77,7 @@
         <p id="viewSub">积分、签到与用量一览</p>
       </div>
       <div class="topbar-actions">
+        <span id="wbSyncPillMount"></span>
         <span class="sync-lbl" id="syncLbl" title="最近一次成功读取数据的时间">—</span>
         <button class="icon-btn" id="refreshBtn" data-act="refresh" title="刷新数据" aria-label="刷新数据">
           <svg viewBox="0 0 24 24" width="17" height="17" fill="none" stroke="currentColor" stroke-width="1.8" stroke-linecap="round" stroke-linejoin="round"><path d="M20 12a8 8 0 1 1-2.4-5.7"/><path d="M20 4.8V9h-4.2"/></svg>
@@ -459,6 +461,7 @@
 
       <!-- 对话迁移 -->
       <section class="view" id="view-migration" hidden>
+        <div id="wbShareBannerMount"></div>
         <div class="seg mg-subnav" role="tablist" aria-label="对话迁移二级页签">
           <button type="button" class="seg-btn active" role="tab" data-mgtab="workbench">复制与移动</button>
           <button type="button" class="seg-btn" role="tab" data-mgtab="ledger">来源与版本</button>
@@ -757,5 +760,6 @@
 <script>window.WBT_TOKEN = "%%TOKEN%%";</script>
 <script src="/assets/app.js"></script>
 <script src="/assets/settings.js"></script>
+<script src="/assets/share_panel.js"></script>
 </body>
 </html>

@@ -38,9 +38,9 @@ from datetime import datetime
 from string import Template
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "1.5.2"
-# 引导完成标记仍沿用 1.5.0：后续小版本不重复弹已完成/已跳过的 1.5.0 引导
-GUIDE_VERSION = "1.5.0"
+VERSION = "1.6.0"
+# v1.6.0 省心共享配置向导：升级自 1.5.x 的用户引导完成/跳过后写 1.6.0，本版本不再重复弹
+GUIDE_VERSION = "1.6.0"
 
 _HELPER_LOCK = threading.Lock()
 _STATE_LOCK = threading.Lock()
@@ -55,6 +55,7 @@ _TOKEN_FILE_LOCK = threading.Lock()
 _TOKEN_REDACT_RE = re.compile(r"[A-Za-z0-9._~+/-]{40,}={0,2}")
 _INSIGHTS_MOD = None
 _LINEAGE_MOD = None
+_SHARE_MOD = None
 
 
 class _NamedMutex:
@@ -162,6 +163,18 @@ def _lineage():
         "transcript_brief": _transcript_brief,
     })
     return _LINEAGE_MOD
+
+def _share():
+    """按需加载同目录的共享圈/临时车道模块 wb_share（wb_share 严禁反向 import wb_toolbox）。"""
+    global _SHARE_MOD
+    here = os.path.dirname(os.path.abspath(__file__))
+    if here not in sys.path:
+        sys.path.insert(0, here)
+    if _SHARE_MOD is None:
+        import wb_share  # noqa: WPS433
+        _SHARE_MOD = wb_share
+    return _SHARE_MOD
+
 
 DEFAULT_ENDPOINT = "https://copilot.tencent.com"
 AI_ENDPOINT = "https://www.workbuddy.ai"
@@ -4033,12 +4046,29 @@ def cmd_accounts_bind(args):
     write_bytes_atomic(snapshot_path(uid), raw)
     reg["accounts"].append(entry)
     save_registry(reg)
-    return emit({
+    res = {
         "ok": True,
         "result": "BOUND",
         "report": "已将当前登录账号绑定为「%s」%s" % (name, "（昵称：%s）" % nickname if nickname else ""),
         "account": {"name": name, "uid": uid, "nickname": nickname, "bound_at": entry["bound_at"]},
-    })
+    }
+    try:
+        cfg_b = load_config()
+        circle_b = cfg_b.get("share_circle_config")
+        if (cfg_b.get("share_new_account_policy") == "auto"
+                and isinstance(circle_b, dict)
+                and uid not in (circle_b.get("account_uids") or [])):
+            out_b = _share().share_inherit_apply(
+                cfg_b, _toolbox_dir(), _lineage(), [uid],
+                contribute_own=False, fill_now=True, active_uid=current_uid() or uid)
+            cfg2 = load_config()
+            cfg2.update(out_b.get("config_patch") or {})
+            save_config(cfg2)
+            res["report"] = str(res.get("report") or "") + "；已按默认策略自动加入共享圈并补齐"
+            _invalidate_state_cache()
+    except Exception as e:  # noqa: BLE001
+        _ui_log("share auto inherit on bind failed: %s: %s" % (type(e).__name__, short(e)))
+    return emit(res)
 
 
 def _external_backend_script():
@@ -4084,7 +4114,7 @@ def _backend_command(argv):
     return [sys.executable, os.path.abspath(__file__)] + argv
 
 
-def _spawn_switch_worker(name, delay, launch=True, op_id=None, allow_unverified=False, follow_groups=False, follow_group_ids=None):
+def _spawn_switch_worker(name, delay, launch=True, op_id=None, allow_unverified=False, follow_groups=False, follow_group_ids=None, lane_plan=None):
     """拉起独立的切换 worker 进程。
 
     在 DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP 之外优先追加
@@ -4105,6 +4135,8 @@ def _spawn_switch_worker(name, delay, launch=True, op_id=None, allow_unverified=
         argv.append("--follow-groups")
         if follow_group_ids:
             argv += ["--follow-group-ids", ",".join(str(x) for x in follow_group_ids if str(x))]
+    if isinstance(lane_plan, dict) and lane_plan:
+        argv += ["--lane-plan", json.dumps(lane_plan, ensure_ascii=False)]
     kwargs = {
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.DEVNULL,
@@ -4955,7 +4987,56 @@ def _run_group_follow_stage(target_uid, target_name, follow_group_ids, op_id=Non
     }
 
 
-def _switch_worker(name, delay, launch=True, op_id=None, allow_unverified=False, follow_groups=False, follow_group_ids=None):
+def _apply_lane_plan(lane_plan):
+    """切号登录态确认写入成功后落地临时车道计划；失败只记日志返回空串，绝不影响切号结果。"""
+    if not isinstance(lane_plan, dict):
+        return ""
+    mode = lane_plan.get("mode")
+    try:
+        sh = _share()
+        tdir = _toolbox_dir()
+        if mode == "clear":
+            sh.lane_return_global(tdir)
+            return "已回到全局默认顺位，临时车道自动归位"
+        if mode == "activate":
+            target_uid = str(lane_plan.get("target_uid") or "")
+            if not target_uid:
+                return ""
+            sh.lane_activate(
+                tdir,
+                target_uid=target_uid,
+                skipped_uids=list(lane_plan.get("skipped_uids") or []),
+                reason=lane_plan.get("reason") or "manual",
+                protect_minutes=lane_plan.get("protect_minutes") or 30,
+                temp_sids=list(lane_plan.get("temp_sids") or []),
+                origin_next_uid=lane_plan.get("origin_next_uid") or "",
+            )
+            return "已开启临时接管保护（保护期内自动值守让位、接力不回弹）"
+    except Exception as e:  # noqa: BLE001
+        try:
+            _switch_log("apply lane plan failed (%s): %s: %s" % (mode, type(e).__name__, short(e)))
+        except Exception:  # noqa: BLE001
+            pass
+    return ""
+
+
+def _apply_lane_plan_in_worker(lane_plan, target_uid, op_id=None):
+    """worker 内包装：补齐目标 uid、执行车道计划并尽力写入 lane_note 到切号进度状态。"""
+    note = ""
+    if isinstance(lane_plan, dict) and lane_plan.get("mode"):
+        lp = dict(lane_plan)
+        if not lp.get("target_uid"):
+            lp["target_uid"] = target_uid
+        note = _apply_lane_plan(lp)
+    if note and op_id:
+        try:
+            switch_state_set(op_id, None, lane_note=note)
+        except Exception:  # noqa: BLE001
+            pass
+    return note
+
+
+def _switch_worker(name, delay, launch=True, op_id=None, allow_unverified=False, follow_groups=False, follow_group_ids=None, lane_plan=None):
     """独立进程执行切换：关闭客户端 →（可选）分组会话原子随迁 → 写入目标账号登录态 → 重新拉起客户端。
 
     C4 原子闸门：分组随迁严格放在「在线令牌预检通过、确认客户端退出、拿到迁移写锁之后」，
@@ -4963,6 +5044,13 @@ def _switch_worker(name, delay, launch=True, op_id=None, allow_unverified=False,
     follow_groups=False / group_transfer_done 保证不重复执行。
     """
     log = _switch_log
+    if lane_plan is None and op_id:
+        try:
+            st_lp = read_switch_state() or {}
+            if st_lp.get("id") == op_id and isinstance(st_lp.get("lane_plan"), dict):
+                lane_plan = st_lp.get("lane_plan")
+        except Exception:  # noqa: BLE001
+            pass
 
     def fail(code, message):
         log("switch failed: %s (%s)" % (code, message))
@@ -5033,10 +5121,12 @@ def _switch_worker(name, delay, launch=True, op_id=None, allow_unverified=False,
                 fail(code or "SWITCH_FAILED", detail or "")
                 return 1
             log("step: after write credentials")
+            lane_note = _apply_lane_plan_in_worker(lane_plan, entry["uid"], op_id=op_id)
             _ensure_ui_service()
             log("switch done -> %s; credentials switched, WorkBuddy not launched" % name)
             if op_id:
-                switch_state_set(op_id, "done", ok=True, code=None, message=None)
+                switch_state_set(op_id, "done", ok=True, code=None, message=None,
+                                 **({"lane_note": lane_note} if lane_note else {}))
             return 0
         log("step: before kill client")
         if op_id:
@@ -5069,6 +5159,7 @@ def _switch_worker(name, delay, launch=True, op_id=None, allow_unverified=False,
             fail(code or "SWITCH_FAILED", detail or "")
             return 1
         log("step: after write credentials")
+        lane_note = _apply_lane_plan_in_worker(lane_plan, entry["uid"], op_id=op_id)
         _ensure_ui_service()
         log("step: before launch client")
         if op_id:
@@ -5077,7 +5168,8 @@ def _switch_worker(name, delay, launch=True, op_id=None, allow_unverified=False,
             log("switch done -> %s; WARNING: runtime not found, relaunch client manually" % name)
             if op_id:
                 switch_state_set(op_id, "done", ok=True, code="RUNTIME_NOT_FOUND",
-                                 message="已写入登录态，但没找到 WorkBuddy 启动器，请手动打开客户端")
+                                 message="已写入登录态，但没找到 WorkBuddy 启动器，请手动打开客户端",
+                                 **({"lane_note": lane_note} if lane_note else {}))
             return 0
         log("step: client launched; verifying login state")
         if op_id:
@@ -5085,7 +5177,8 @@ def _switch_worker(name, delay, launch=True, op_id=None, allow_unverified=False,
         if _verify_client_login_state(entry["uid"], name, log):
             log("switch done -> %s; client relaunched and verified" % name)
             if op_id:
-                switch_state_set(op_id, "done", ok=True, code=None, message=None)
+                switch_state_set(op_id, "done", ok=True, code=None, message=None,
+                                 **({"lane_note": lane_note} if lane_note else {}))
             return 0
         log("switch FAILED -> %s: client rejected the session; "
             "re-login this account in WorkBuddy then run accounts bind --force" % name)
@@ -5233,6 +5326,36 @@ def cmd_accounts_switch(args):
         if not _plan_summary_has_transfer(fg_plan):
             follow_groups = False
 
+    lane_plan = None
+    try:
+        cfg_lane = load_config()
+        pool_next_uid, pool_cands = _pool_next_and_candidates(cur_uid)
+        target_uid_l = entry["uid"]
+        if target_uid_l != cur_uid:
+            if pool_next_uid and target_uid_l == pool_next_uid:
+                lane_plan = {"mode": "clear", "target_uid": target_uid_l}
+            elif not getattr(args, "no_lane", False):
+                skipped = []
+                for u in pool_cands:
+                    if str(u) == str(target_uid_l):
+                        break
+                    if str(u) not in skipped:
+                        skipped.append(str(u))
+                lm = getattr(args, "lane_minutes", None)
+                if not (isinstance(lm, (int, float)) and not isinstance(lm, bool) and lm > 0):
+                    lm = cfg_lane.get("lane_protect_minutes") or 30
+                lane_plan = {
+                    "mode": "activate",
+                    "target_uid": target_uid_l,
+                    "skipped_uids": skipped,
+                    "reason": "manual",
+                    "protect_minutes": lm,
+                    "origin_next_uid": pool_next_uid or "",
+                }
+    except Exception as e:  # noqa: BLE001
+        _switch_log("lane_plan compute failed, continue switch without lane: %s" % short(e))
+        lane_plan = None
+
     fg_summary = None
     if not launch and not _client_running():
         if follow_groups:
@@ -5245,6 +5368,7 @@ def cmd_accounts_switch(args):
         ok, code, detail = _apply_switch(raw, entry["uid"], name=entry["name"], allow_unverified=allow_unverified)
         if not ok:
             raise ToolError(code or "SWITCH_FAILED", _switch_error(code, detail, entry["name"]))
+        lane_note = _apply_lane_plan(lane_plan)
         report = "已切换到「%s」：WorkBuddy 当前未运行，登录态已就绪，下次打开即以此账号登录" % entry["name"]
         if fg_summary:
             report += "；分组随迁：%s" % fg_summary["report"]
@@ -5253,20 +5377,22 @@ def cmd_accounts_switch(args):
             "result": "SWITCHED",
             "report": report,
             "group_follow": fg_summary,
+            "lane_note": lane_note,
             "account": {"name": entry["name"], "uid": entry["uid"], "nickname": entry.get("nickname")},
             "allow_unverified": allow_unverified,
         })
 
     delay = max(0.5, float(args.delay))
     op_id = "sw_" + _uuid.uuid4().hex[:12]
-    extra = {"follow_groups": bool(follow_groups)}
+    extra = {"follow_groups": bool(follow_groups), "lane_plan": lane_plan}
     if follow_groups:
         extra["group_transfer_done"] = False
     switch_state_begin(op_id, entry["name"], entry["uid"], launch, extra=extra)
     try:
         _spawn_switch_worker(entry["name"], delay, launch=launch, op_id=op_id,
                              allow_unverified=allow_unverified,
-                             follow_groups=follow_groups, follow_group_ids=follow_group_ids)
+                             follow_groups=follow_groups, follow_group_ids=follow_group_ids,
+                             lane_plan=lane_plan)
     except Exception as e:  # noqa: BLE001
         _switch_log("switch failed: worker spawn failed: %s: %s" % (type(e).__name__, short(e)))
         switch_state_set(op_id, "failed", ok=False, code="SWITCH_SPAWN_FAILED",
@@ -6453,11 +6579,20 @@ DEFAULT_CONFIG = {
     "mg_follow_relay": True,         # 积分接力默认跟随开启接力规则的分组（未显式指定时生效）
     "ui_hide_client_card": False,    # 隐藏左下角客户端运行状态卡
     "mg_extras": dict(DEFAULT_MG_EXTRAS),
+    # v1.6.0 共享圈与临时车道
+    "share_new_account_policy": "ask",   # 新绑定账号共享策略：ask / auto / none
+    "lane_protect_minutes": 30,          # 临时接管保护默认时长（5..240 分钟）
+    "share_circle_config": None,         # 规范化共享圈 dict；未配置/暂不自动共享为 None
 }
 
 
 def config_path():
     return os.path.join(data_dir(), "config.json")
+
+
+def _toolbox_dir():
+    """toolbox 数据目录（config.json 所在目录），与 save_config/load_config 保持一致。"""
+    return os.path.dirname(config_path())
 
 
 def norm_hhmm(value, default="08:00"):
@@ -6498,6 +6633,15 @@ def load_config():
             for ek in DEFAULT_MG_EXTRAS:
                 if isinstance(ex.get(ek), bool):
                     cfg["mg_extras"][ek] = ex[ek]
+        if raw.get("share_new_account_policy") in ("ask", "auto", "none"):
+            cfg["share_new_account_policy"] = raw["share_new_account_policy"]
+        lpm = raw.get("lane_protect_minutes")
+        if isinstance(lpm, (int, float)) and not isinstance(lpm, bool) and 5 <= lpm <= 240:
+            cfg["lane_protect_minutes"] = lpm
+        try:
+            cfg["share_circle_config"] = _share().normalize_circle_config(raw.get("share_circle_config"))
+        except Exception:  # noqa: BLE001
+            cfg["share_circle_config"] = None
     return cfg
 
 
@@ -6538,6 +6682,15 @@ def save_settings_payload(payload):
                         raise ToolError("BAD_REQUEST", "随附项 %s 需要开/关值" % ek)
                     cur_ex[ek] = ex[ek]
             cfg["mg_extras"] = cur_ex
+        if "share_new_account_policy" in src:
+            if src["share_new_account_policy"] not in ("ask", "auto", "none"):
+                raise ToolError("BAD_REQUEST", "新绑定账号共享策略只能是 ask（提醒我）、auto（自动加入）或 none（保持独立）")
+            cfg["share_new_account_policy"] = src["share_new_account_policy"]
+        if "lane_protect_minutes" in src:
+            lpm = src["lane_protect_minutes"]
+            if not (isinstance(lpm, (int, float)) and not isinstance(lpm, bool) and 5 <= lpm <= 240):
+                raise ToolError("BAD_REQUEST", "临时保护时长需为 5~240 之间的数字（分钟）")
+            cfg["lane_protect_minutes"] = lpm
         for k in ("guide_done_version", "guide_snoozed_version"):
             if k in src and isinstance(src[k], str) and src[k]:
                 cfg[k] = src[k][:32]
@@ -7122,6 +7275,78 @@ def _pool_public(pool):
     return out
 
 
+def _sorted_pool_accounts(accounts):
+    """按 rank 升序稳定排序（未带 rank 的保持原列表顺序排后）。"""
+    accts = list(accounts or [])
+    if all(isinstance(a.get("rank"), (int, float)) and not isinstance(a.get("rank"), bool) for a in accts):
+        return sorted(accts, key=lambda a: a.get("rank"))
+    return sorted(accts, key=lambda a: (0, a.get("rank")) if isinstance(a.get("rank"), (int, float)) and not isinstance(a.get("rank"), bool) else (1, 0))
+
+
+def _pool_accounts_local(cur_uid):
+    """零网络请求的本地账号池顺序：优先 4 秒 ui_state 缓存池，否则用 accounts.json 本地缓存的 last_credits 排序。
+
+    切号路径绝不为此调用 _compute_pool / fetch_credits_snapshot（避免多发在线拉积分请求）；
+    无 last_credits 的账号落入 unusable 尾段，仅按注册表原顺序排列。
+    """
+    data = _STATE_CACHE.get("data")
+    pool = data.get("pool") if isinstance(data, dict) else None
+    if isinstance(pool, dict) and isinstance(pool.get("accounts"), list) and pool["accounts"]:
+        return list(pool["accounts"])
+    cfg = load_config()
+    threshold = float(cfg.get("relay_threshold") or 0)
+    reg = load_registry()
+    entries = []
+    seen = set()
+    for e in reg.get("accounts", []):
+        uid = e.get("uid")
+        if not uid or uid in seen:
+            continue
+        seen.add(uid)
+        lc = e.get("last_credits") if isinstance(e.get("last_credits"), dict) else {}
+        total = lc.get("total")
+        entries.append({
+            "name": e.get("name"), "uid": uid, "nickname": e.get("nickname"),
+            "active": str(uid) == str(cur_uid or ""), "bound": True,
+            "total": total, "earliest_expiry": lc.get("earliest_expiry") or "",
+            "ok": total is not None, "state": e.get("state") or ACCOUNT_STATE_UNCHECKED,
+        })
+    pool = _pool_finalize(entries, threshold, cur_uid or "")
+    return list(pool.get("accounts") or [])
+
+
+def _pool_candidates_from_accounts(accounts, cur_uid):
+    ordered = _sorted_pool_accounts(accounts)
+    cands = []
+    for a in ordered:
+        u = a.get("uid")
+        if u and not a.get("active") and str(u) != str(cur_uid or "") and str(u) not in cands:
+            cands.append(str(u))
+    nxt = next((str(a["uid"]) for a in ordered if a.get("next") and a.get("uid")), cands[0] if cands else "")
+    return nxt or "", cands
+
+
+def _pool_next_and_candidates(cur_uid):
+    """返回 (pool_next_uid, 不含当前号的有序候选 uid 列表)；纯本地读取，异常时安全返回空。"""
+    try:
+        accounts = _pool_accounts_local(cur_uid)
+        return _pool_candidates_from_accounts(accounts, cur_uid)
+    except Exception:  # noqa: BLE001
+        return "", []
+
+
+def _lane_public_now(cfg=None, active_uid=None):
+    """供 _build_ui_state 与各 ui_action 复用的 lane_public 组装（带本地池候选）。"""
+    if cfg is None:
+        cfg = load_config()
+    if active_uid is None:
+        active_uid = current_uid() or ""
+    pool_next_uid, pool_cands = _pool_next_and_candidates(active_uid)
+    return _share().lane_public(
+        cfg, _toolbox_dir(), active_uid=active_uid or "", lg=_lineage(),
+        pool_candidates=pool_cands, pool_next_uid=pool_next_uid or "")
+
+
 def _pool_report(pool, prefix="接力顺序"):
     parts = []
     for e in pool["accounts"]:
@@ -7303,7 +7528,14 @@ def _relay_handoff_core(args, auto=False):
         raise ToolError("BAD_MODE", "接力模式仅支持 move 或 copy")
 
     extra_warnings = []
-    target_name = str(getattr(args, "to", None) or "").strip() or None
+    lane_was_active = False
+    try:
+        st_lane0 = _share().lane_load(_toolbox_dir())
+        lane_was_active = bool(isinstance(st_lane0, dict) and st_lane0.get("active"))
+    except Exception:  # noqa: BLE001
+        lane_was_active = False
+    explicit_to_name = str(getattr(args, "to", None) or "").strip() or None
+    target_name = explicit_to_name
     if target_name:
         entry = _target_uid_for_account(target_name)
         target_ctx = resolve_account(target_name)
@@ -7323,17 +7555,54 @@ def _relay_handoff_core(args, auto=False):
                 % (target_name, _fmt_credit(ttotal), threshold)
             )
     else:
-        pool = _compute_pool(threshold)
-        nxt = pool.get("next_entry")
-        if not nxt:
-            raise ToolError(
-                "NO_TARGET",
-                "没有可接力的账号：请先用 accounts bind 绑定至少一个其他账号，并确保其余额高于阈值 %g" % threshold,
-            )
-        target_name = nxt["name"]
-        target_uid = nxt["uid"]
-        target_nick = nxt.get("nickname")
-        ttotal = nxt.get("total")
+        # 未显式 --to 时：若临时车道激活，优先按临时车道顺延（或驻守）决定目标，且早于在线令牌预检与全局池扫描
+        try:
+            lane_pub = _lane_public_now(load_config(), active_uid=current_uid() or source_uid)
+            lane_active_now = bool(isinstance(lane_pub, dict) and lane_pub.get("active"))
+            lane_was_active = lane_active_now or lane_was_active
+            if lane_active_now:
+                nh_uid = lane_pub.get("next_hop_uid")
+                if not nh_uid and (lane_pub.get("stay_mode") or lane_was_active):
+                    raise ToolError(
+                        "LANE_STAY",
+                        "临时车道保护中：其余候选本次均已跳过，驻守当前号，不自动回弹（可去同步面板点「回到全局顺位」）",
+                    )
+                if nh_uid:
+                    reg_l = load_registry()
+                    n_entry = next((e for e in reg_l.get("accounts", []) if str(e.get("uid")) == str(nh_uid)), None)
+                    if n_entry:
+                        target_uid = n_entry["uid"]
+                        target_name = n_entry["name"]
+                        target_nick = n_entry.get("nickname")
+                        try:
+                            target_ctx = resolve_account(target_name)
+                            ttotal = fetch_credits_snapshot(target_ctx).get("total")
+                        except Exception:  # noqa: BLE001
+                            lc = n_entry.get("last_credits")
+                            ttotal = lc.get("total") if isinstance(lc, dict) else None
+                        if float(ttotal or 0) <= threshold:
+                            if auto:
+                                raise ToolError("TARGET_LOW", "临时车道目标账号「%s」余额 %s ≤ 阈值 %g" % (target_name, _fmt_credit(ttotal), threshold))
+                            extra_warnings.append(
+                                "提示：临时车道顺延目标「%s」当前余额 %s 不高于自动接力阈值 %g，本次按车道顺延继续"
+                                % (target_name, _fmt_credit(ttotal), threshold)
+                            )
+        except ToolError:
+            raise
+        except Exception as e:  # noqa: BLE001
+            _switch_log("lane next-hop override check failed, keep default target: %s: %s" % (type(e).__name__, short(e)))
+        if not target_name:
+            pool = _compute_pool(threshold)
+            nxt = pool.get("next_entry")
+            if not nxt:
+                raise ToolError(
+                    "NO_TARGET",
+                    "没有可接力的账号：请先用 accounts bind 绑定至少一个其他账号，并确保其余额高于阈值 %g" % threshold,
+                )
+            target_name = nxt["name"]
+            target_uid = nxt["uid"]
+            target_nick = nxt.get("nickname")
+            ttotal = nxt.get("total")
 
     if target_uid == source_uid:
         raise ToolError("SAME_ACCOUNT", "目标账号与当前账号是同一个登录身份，无需接力")
@@ -7509,6 +7778,11 @@ def _relay_handoff_core(args, auto=False):
     )
     if warnings:
         report += "；注意：" + "；".join(warnings)
+    if lane_was_active:
+        try:
+            _share().lane_update_anchor(_toolbox_dir(), target_uid)
+        except Exception as e:  # noqa: BLE001
+            _switch_log("lane_update_anchor failed: %s: %s" % (type(e).__name__, short(e)))
     return {
         "ok": True, "result": "RELAY_SCHEDULED", "mode": mode, "report": report,
         "op_id": op_id, "migration": migration,
@@ -7591,6 +7865,23 @@ def _auto_relay_step(threshold):
     if total > threshold:
         return None
 
+    # 临时接管保护期：自动值守让位不切号；检查异常时保守跳过本次（绝不误切号）
+    try:
+        chk = _share().lane_check_auto_relay(_toolbox_dir(), total, threshold)
+        if isinstance(chk, dict) and chk.get("suppress"):
+            msg = chk.get("reason") or "临时接管保护期内，自动值守让位不切号"
+            if chk.get("note_changed"):
+                _save_relay_auto_state("paused_by_lane", msg, {"balance": total, "by_lane": True})
+            return msg
+    except Exception as e:  # noqa: BLE001
+        msg = "临时车道状态检查异常，本次自动值守保守跳过：%s: %s" % (type(e).__name__, short(e))
+        _ui_log(msg)
+        try:
+            _save_relay_auto_state("skipped", msg, {"balance": total, "by_lane": True})
+        except Exception:  # noqa: BLE001
+            pass
+        return msg
+
     ns = argparse.Namespace(
         to=None, ids=None, all=True, session_id=None, mode="move",
         threshold=threshold, delay=2.0, follow_groups=None, allow_unverified=False,
@@ -7599,7 +7890,7 @@ def _auto_relay_step(threshold):
         out = _relay_handoff_core(ns, auto=True)
     except ToolError as e:
         msg = "自动接力已安全跳过：%s" % e.message
-        st_code = "paused" if e.code == "GROUP_CONFLICT_PAUSE" else "skipped"
+        st_code = "paused" if e.code in ("GROUP_CONFLICT_PAUSE", "LANE_STAY") else "skipped"
         _save_relay_auto_state(st_code, msg, {"code": e.code, "balance": total})
         return msg
     except Exception as e:  # noqa: BLE001
@@ -8770,6 +9061,31 @@ def _build_ui_state(days=7):
         data["login_requests"] = [r for r in (_oauth_public(x) for x in _oauth_load()["logins"].values()) if r][-6:]
     except Exception:  # noqa: BLE001
         data["login_requests"] = []
+    # v1.6.0 共享圈状态与临时车道（各自独立兜底，绝不影响 ui_state 主流程）
+    try:
+        active_uid_s = current_uid() or (data.get("account") or {}).get("uid") or ""
+    except Exception:  # noqa: BLE001
+        active_uid_s = (data.get("account") or {}).get("uid") or ""
+    pool_candidate_uids_ordered = []
+    pool_next_uid_default = ""
+    pool_pub = data.get("pool")
+    if isinstance(pool_pub, dict) and isinstance(pool_pub.get("accounts"), list):
+        pool_next_uid_default, pool_candidate_uids_ordered = _pool_candidates_from_accounts(pool_pub["accounts"], active_uid_s)
+    if not pool_candidate_uids_ordered:
+        pool_next_uid_default, pool_candidate_uids_ordered = _pool_next_and_candidates(active_uid_s)
+    try:
+        data["share_status"] = _share().compute_share_status(
+            load_config(), _toolbox_dir(), _lineage(), active_uid=active_uid_s or "")
+    except Exception as e:  # noqa: BLE001
+        _ui_log("compute_share_status in ui_state failed: %s" % short(e))
+        data["share_status"] = {"ok": False, "enabled": False, "error": short(e, 120)}
+    try:
+        data["share_lane"] = _share().lane_public(
+            load_config(), _toolbox_dir(), active_uid=active_uid_s or "", lg=_lineage(),
+            pool_candidates=pool_candidate_uids_ordered, pool_next_uid=pool_next_uid_default or "")
+    except Exception as e:  # noqa: BLE001
+        _ui_log("lane_public in ui_state failed: %s" % short(e))
+        data["share_lane"] = {"active": False, "error": short(e, 120)}
     data["ok"] = True
     return data
 
@@ -8848,6 +9164,11 @@ def ui_action(payload):
             argv.append("--follow-groups")
         elif payload.get("follow_groups") is False:
             argv.append("--no-follow-groups")
+        if payload.get("lane_protect") is False:
+            argv.append("--no-lane")
+        lm_sw = payload.get("lane_minutes")
+        if isinstance(lm_sw, (int, float)) and not isinstance(lm_sw, bool) and lm_sw > 0:
+            argv += ["--lane-minutes", str(lm_sw)]
         return _run_cli_json(argv)
     if action == "switch_cancel":
         op_id = str(payload.get("op_id") or "").strip() or None
@@ -9045,6 +9366,9 @@ def ui_action(payload):
         return _run_cli_json(argv)
     if action == "settings_save":
         return save_settings_payload(payload)
+    if action in ("share_setup_apply", "share_fill_now", "share_inherit_apply",
+                  "share_dismiss_hint", "lane_return_global", "lane_set_protect", "share_status"):
+        return _ui_share_lane_action(action, payload)
     if action in ("settings_check_update", "check_update"):
         return check_update_payload(payload)
     if action == "relay_auto":
@@ -9076,6 +9400,150 @@ def ui_action(payload):
     return {"ok": False, "error": {"code": "BAD_ACTION", "message": "不支持的操作：%s" % short(action, 40)}}
 
 
+def _share_action_error(e):
+    """ShareError / ToolError 统一转 {ok:False,error:{code,message}}，其它异常兜底 SHARE_ERROR。"""
+    share_err_cls = None
+    try:
+        share_err_cls = getattr(_share(), "ShareError", None)
+    except Exception:  # noqa: BLE001
+        share_err_cls = None
+    if share_err_cls is not None and isinstance(e, share_err_cls):
+        return e.to_dict()
+    if isinstance(e, ToolError):
+        return e.to_dict()
+    if hasattr(e, "code") and hasattr(e, "to_dict"):
+        try:
+            d = e.to_dict()
+            if isinstance(d, dict):
+                return d
+        except Exception:  # noqa: BLE001
+            pass
+    try:
+        _ui_log("share/lane ui_action error: %s: %s" % (type(e).__name__, e))
+    except Exception:  # noqa: BLE001
+        pass
+    return {"ok": False, "error": {"code": "SHARE_ERROR", "message": "共享圈或临时车道操作未完成：%s" % short(e)}}
+
+
+def _ui_share_lane_action(action, payload):
+    try:
+        sh = _share()
+        tdir = _toolbox_dir()
+        active_uid = current_uid() or ""
+        if action == "share_status":
+            return {
+                "ok": True,
+                "status": sh.compute_share_status(load_config(), tdir, _lineage(), active_uid=active_uid),
+                "lane": _lane_public_now(load_config(), active_uid=active_uid),
+            }
+        if action == "share_setup_apply":
+            if payload.get("snooze_guide") is True:
+                save_settings_payload({"snooze_guide": True})
+            habits = payload.get("habits")
+            if isinstance(habits, dict):
+                hs = {}
+                for hk in ("auto_checkin", "travel_auto_enabled", "mg_show_tech"):
+                    if isinstance(habits.get(hk), bool):
+                        hs[hk] = habits[hk]
+                if isinstance(habits.get("travel_time"), str) and habits.get("travel_time").strip():
+                    hs["travel_time"] = habits["travel_time"]
+                hlpm = habits.get("lane_protect_minutes")
+                if isinstance(hlpm, (int, float)) and not isinstance(hlpm, bool):
+                    hs["lane_protect_minutes"] = hlpm
+                if hs:
+                    hr = save_settings_payload({"settings": hs})
+                    if not isinstance(hr, dict) or not hr.get("ok"):
+                        return hr
+            settings = payload.get("settings") if isinstance(payload.get("settings"), dict) else {}
+            mark_ver = GUIDE_VERSION if (payload.get("mark_guide_done") is True or settings.get("mark_guide_done") is True) else None
+            out = sh.apply_share_setup(
+                settings, tdir, _lineage(), load_config(), mark_guide_done_version=mark_ver)
+            cfg = load_config()
+            patch = out.get("config_patch") if isinstance(out.get("config_patch"), dict) else {}
+            cfg.update(patch)
+            save_config(cfg)
+            _invalidate_state_cache()
+            cfg_now = load_config()
+            return {
+                "ok": True,
+                "config": cfg_now,
+                "circle": out.get("circle"),
+                "setup": out.get("setup"),
+                "status": sh.compute_share_status(cfg_now, tdir, _lineage(), active_uid=active_uid),
+                "lane": _lane_public_now(cfg_now, active_uid=active_uid),
+                "report": out.get("report") or "",
+            }
+        if action == "share_fill_now":
+            to_uids = payload.get("to_uids") if isinstance(payload.get("to_uids"), list) else None
+            out = sh.share_fill_now(
+                load_config(), tdir, _lineage(), active_uid=active_uid,
+                to_uids=to_uids,
+                pair_from_uid=payload.get("pair_from_uid") or None,
+                pair_to_uid=payload.get("pair_to_uid") or None)
+            _invalidate_state_cache()
+            return out
+        if action == "share_inherit_apply":
+            target_uids = payload.get("target_uids")
+            if target_uids is None:
+                target_uids = payload.get("uids")
+            target_uids = list(target_uids) if isinstance(target_uids, list) else target_uids
+            contribute_own = payload.get("contribute_own", False)
+            if not isinstance(contribute_own, bool):
+                raise ToolError("BAD_REQUEST", "contribute_own 需要布尔值（开/关）")
+            fill_now = payload.get("fill_now", True)
+            if not isinstance(fill_now, bool):
+                raise ToolError("BAD_REQUEST", "fill_now 需要布尔值（开/关）")
+            out = sh.share_inherit_apply(
+                load_config(), tdir, _lineage(), target_uids,
+                contribute_own=contribute_own, fill_now=fill_now, active_uid=active_uid)
+            cfg = load_config()
+            if isinstance(out.get("config_patch"), dict):
+                cfg.update(out["config_patch"])
+            save_config(cfg)
+            _invalidate_state_cache()
+            cfg_now = load_config()
+            status = out.get("status") or sh.compute_share_status(cfg_now, tdir, _lineage(), active_uid=active_uid)
+            return {
+                "ok": True,
+                "report": out.get("report") or "",
+                "added_uids": out.get("added_uids") or [],
+                "copied": out.get("copied", 0),
+                "skipped": out.get("skipped", 0),
+                "status": status,
+                "config": cfg_now,
+            }
+        if action == "share_dismiss_hint":
+            uids = payload.get("uids")
+            if not isinstance(uids, list):
+                st_pre = sh.compute_share_status(load_config(), tdir, _lineage(), active_uid=active_uid)
+                uids = [x.get("uid") for x in (st_pre.get("new_accounts") or []) if isinstance(x, dict) and x.get("uid")]
+            sh.dismiss_new_accounts(uids, tdir)
+            _invalidate_state_cache()
+            return {
+                "ok": True,
+                "status": sh.compute_share_status(load_config(), tdir, _lineage(), active_uid=active_uid),
+            }
+        if action == "lane_return_global":
+            sh.lane_return_global(tdir)
+            _invalidate_state_cache()
+            return {
+                "ok": True,
+                "lane": _lane_public_now(load_config(), active_uid=active_uid),
+                "report": "已回到全局顺位：临时接管保护已结束，后续按全局积分池顺序执行。",
+            }
+        if action == "lane_set_protect":
+            sh.lane_set_protect(tdir, payload.get("minutes"))
+            _invalidate_state_cache()
+            return {
+                "ok": True,
+                "lane": _lane_public_now(load_config(), active_uid=active_uid),
+                "report": "临时保护时长已更新",
+            }
+    except Exception as e:  # noqa: BLE001
+        return _share_action_error(e)
+    return {"ok": False, "error": {"code": "BAD_ACTION", "message": "不支持的共享操作"}}
+
+
 def _ui_url(port):
     return "http://127.0.0.1:%d/" % int(port)
 
@@ -9098,6 +9566,8 @@ WEB_ASSETS = {
     "/assets/app.js": ("assets/app.js", "application/javascript; charset=utf-8"),
     "/assets/settings.css": ("assets/settings.css", "text/css; charset=utf-8"),
     "/assets/settings.js": ("assets/settings.js", "application/javascript; charset=utf-8"),
+    "/assets/share_panel.css": ("assets/share_panel.css", "text/css; charset=utf-8"),
+    "/assets/share_panel.js": ("assets/share_panel.js", "application/javascript; charset=utf-8"),
     "/assets/favicon.svg": ("assets/favicon.svg", "image/svg+xml"),
 }
 
@@ -10027,6 +10497,8 @@ def build_parser():
                    help="预检结果不明（网络不可达/无法解密）时仍按原快照继续；默认暂停切换")
     s.add_argument("--follow-groups", dest="follow_groups", action="store_true", default=None, help="切号时自动随迁开启「手动切号跟随」的会话分组")
     s.add_argument("--no-follow-groups", dest="follow_groups", action="store_false", help="本次切号不随迁任何分组会话")
+    s.add_argument("--no-lane", dest="no_lane", action="store_true", help="本次切号不开启临时接管保护")
+    s.add_argument("--lane-minutes", dest="lane_minutes", type=float, default=None, help="临时接管保护时长（分钟，5~240）")
     pr = asub.add_parser("probe", help="只重新检查某个绑定账号的登录态（单账号重试，不切换）")
     pr.add_argument("name")
     lg = asub.add_parser("login", help="OAuth 重新登录绑定账号（浏览器授权，可恢复的登录请求）")
@@ -10150,6 +10622,7 @@ def build_parser():
     w.add_argument("--allow-unverified", action="store_true")
     w.add_argument("--follow-groups", action="store_true")
     w.add_argument("--follow-group-ids", default="")
+    w.add_argument("--lane-plan", dest="lane_plan_json", default="")
     _dw = sub.add_parser("_decrypt-worker", help=argparse.SUPPRESS)
     _dw.add_argument("out", nargs="?")
     return parser
@@ -10189,10 +10662,20 @@ def main(argv=None):
         return 0
     if args.command == "_switch-worker":
         launch = not getattr(args, "no_launch", False) if not getattr(args, "launch", False) else True
+        lane_plan = None
+        raw_lp = getattr(args, "lane_plan_json", "") or ""
+        if raw_lp:
+            try:
+                parsed_lp = json.loads(raw_lp)
+                if isinstance(parsed_lp, dict):
+                    lane_plan = parsed_lp
+            except ValueError:
+                lane_plan = None
         return _switch_worker(args.name, args.delay, launch=launch, op_id=getattr(args, "op", "") or None,
                               allow_unverified=bool(getattr(args, "allow_unverified", False)),
                               follow_groups=bool(getattr(args, "follow_groups", False)),
-                              follow_group_ids=([x for x in (getattr(args, "follow_group_ids", "") or "").split(",") if x] or None))
+                              follow_group_ids=([x for x in (getattr(args, "follow_group_ids", "") or "").split(",") if x] or None),
+                              lane_plan=lane_plan)
     try:
         if args.command == "doctor":
             return cmd_doctor(args)

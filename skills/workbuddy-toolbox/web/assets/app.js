@@ -203,13 +203,21 @@
     return new Promise(function (resolve) {
       var danger = !!(opts && opts.danger);
       var mask = $("#modalMask"), ok = $("#modalOk"), cancel = $("#modalCancel");
+      var extraEl = null;
       $("#modalMsg").textContent = text;
+      if (opts && opts.extraHtml) {
+        extraEl = document.createElement("div");
+        extraEl.innerHTML = opts.extraHtml;
+        $("#modalMsg").parentNode.insertBefore(extraEl, $("#modalMsg").nextSibling);
+      }
       ok.textContent = okText || "确认";
       mask.setAttribute("data-danger", danger ? "1" : "0");
       mask.style.zIndex = "95";
       mask.classList.add("show");
       function done(v) {
+        if (opts && typeof opts.beforeClose === "function") opts.beforeClose();
         mask.classList.remove("show");
+        if (extraEl && extraEl.parentNode) extraEl.parentNode.removeChild(extraEl);
         ok.removeEventListener("click", onOk);
         cancel.removeEventListener("click", onNo);
         mask.removeEventListener("click", onMask);
@@ -229,11 +237,18 @@
   }
 
   // 带可勾选项的确认框：返回 Promise<{ok:boolean, checked:boolean}>
-  function uiConfirmCheck(text, okText, checkboxLabel, defaultChecked, danger) {
+  function uiConfirmCheck(text, okText, checkboxLabel, defaultChecked, danger, extraOpts) {
     return new Promise(function (resolve) {
       var mask = $("#modalMask"), ok = $("#modalOk"), cancel = $("#modalCancel");
       var old = $("#modalExtraCheck"); if (old) old.remove();
+      var oldWrap = $("#switchLaneWrap"); if (oldWrap && oldWrap.parentNode) oldWrap.parentNode.removeChild(oldWrap.parentNode);
+      var extraEl = null;
       $("#modalMsg").textContent = text;
+      if (extraOpts && extraOpts.extraHtml) {
+        extraEl = document.createElement("div");
+        extraEl.innerHTML = extraOpts.extraHtml;
+        $("#modalMsg").parentNode.insertBefore(extraEl, $("#modalMsg").nextSibling);
+      }
       ok.textContent = okText || "确认";
       var wrap = document.createElement("label");
       wrap.className = "check-label mg-modal-check";
@@ -246,12 +261,15 @@
       var sp = document.createElement("span");
       sp.textContent = checkboxLabel || "本次同时按规则随迁分组会话";
       wrap.appendChild(sp);
-      $("#modalMsg").parentNode.insertBefore(wrap, $("#modalMsg").nextSibling);
+      if (extraEl) $("#modalMsg").parentNode.insertBefore(wrap, extraEl.nextSibling);
+      else $("#modalMsg").parentNode.insertBefore(wrap, $("#modalMsg").nextSibling);
       mask.setAttribute("data-danger", danger ? "1" : "0");
       mask.style.zIndex = "95";
       mask.classList.add("show");
       function done(v) {
+        if (extraOpts && typeof extraOpts.beforeClose === "function") extraOpts.beforeClose();
         mask.classList.remove("show");
+        if (extraEl && extraEl.parentNode) extraEl.parentNode.removeChild(extraEl);
         if (wrap.parentNode) wrap.parentNode.removeChild(wrap);
         ok.removeEventListener("click", onOk);
         cancel.removeEventListener("click", onNo);
@@ -1351,6 +1369,16 @@
       }
       if (a.bound && st === "unauthorized") {
         acts.push('<button class="btn small ghost" data-act="probe_account" data-name="' + esc(a.name) + '">重试此账号</button>');
+      }
+      var sh = (d && d.share_status) || (state.data && state.data.share_status) || {};
+      if (sh && sh.enabled && a.uid != null) {
+        var inCircle;
+        if (Array.isArray(sh.unjoined)) {
+          inCircle = !sh.unjoined.some(function (u) { return u && String(u.uid) === String(a.uid); });
+        } else {
+          inCircle = (sh.rows || []).some(function (r) { return r && String(r.uid) === String(a.uid); });
+        }
+        if (!inCircle) acts.push('<button type="button" class="btn small" data-act="share_inherit_for" data-uid="' + esc(a.uid) + '">同步策略到它</button>');
       }
       if (a.bound) acts.push('<button class="btn small danger-ghost" data-act="remove" data-name="' + esc(a.name) + '">移除</button>');
       return '<article class="pool-card' + (a.active ? " is-active" : "") + (st === "unauthorized" ? " is-bad" : "") + '" data-state="' + esc(st) + '">' +
@@ -2802,6 +2830,9 @@
         '<option value="skip_identical"' + (g.conflict_policy === "skip_identical" ? " selected" : "") + ">内容一样就跳过，不一样再问</option>" +
         '<option value="keep_both"' + (g.conflict_policy === "keep_both" ? " selected" : "") + ">两边都保留</option>" +
         '<option value="overwrite_clone"' + (g.conflict_policy === "overwrite_clone" ? " selected" : "") + ">只覆盖本工具复制的副本</option></select></label>" +
+      (g.allowed_target_uids && g.allowed_target_uids.length
+        ? '<div class="mg-card-sub mg-mt10" style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap"><span>圈内隔离：只允许跟随到指定 ' + g.allowed_target_uids.length + ' 个账号，切到圈外账号不会带这组对话</span><button type="button" class="link-btn" data-act="mg_grp_clear_at">解除圈内限制</button></div>'
+        : "") +
       '<div class="mg-sec-title">一起带过去的其他数据</div>' +
       '<div class="mg-ge-switches">' +
         geExtraSw("spaces", "所在空间", "目标没有同名空间时自动新建", g.extras.spaces) +
@@ -2857,6 +2888,7 @@
     g.extras = defaultGroupExtras(g.extras);
     g.member_sids = (g.member_sids || []).slice();
     g.excluded_sids = (g.excluded_sids || []).slice();
+    g.allowed_target_uids = Array.isArray(g.allowed_target_uids) ? g.allowed_target_uids.slice() : [];
     return g;
   }
 
@@ -3456,11 +3488,33 @@
 
   function switchAccountFlow(name) {
     var running = !!(state.data && state.data.client_running);
+    var d0 = state.data || {};
+    var poolAccountsList = (d0.pool && d0.pool.accounts) || poolAccounts(d0) || [];
+    var poolNext = poolAccountsList.filter(function (a) { return a && a.next; })[0] ||
+      poolAccountsList.filter(function (a) { return a && !a.active; })[0] || null;
+    var poolNextUid = poolNext ? String(poolNext.uid) : "";
+    var curAcc = poolAccountsList.filter(function (a) { return a && a.active; })[0];
+    var curUid = String((d0.account && d0.account.uid) || (curAcc && curAcc.uid) || activeLocalUid() || "");
+    var targetAcc0 = poolAccounts(d0).filter(function (a) { return a.name === name; })[0] ||
+      accountItems(d0).filter(function (a) { return a.name === name; })[0] || null;
+    var targetUid = targetAcc0 && targetAcc0.uid != null ? String(targetAcc0.uid) : "";
+    var needLaneProtect = !!(targetUid && targetUid !== poolNextUid && targetUid !== curUid);
+    var laneMin = (d0.config && d0.config.lane_protect_minutes) || 30;
+    var laneExtraHtml = needLaneProtect
+      ? '<label class="check-label mg-mt10" id="switchLaneWrap" style="display:flex;align-items:flex-start;gap:8px;line-height:1.55;margin-top:10px"><input type="checkbox" id="switchLaneProtect" checked style="margin-top:3px"><span>开启临时接管保护（推荐）：切到非默认顺位账号后约 ' + laneMin + ' 分钟内自动值守只提醒不切号、接力不回弹，可随时在同步面板一键回到全局顺位。</span></label>'
+      : "";
+    var laneProtectVal;
+    var beforeCloseLane = needLaneProtect ? function () {
+      var laneProtectEl = document.getElementById("switchLaneProtect");
+      laneProtectVal = laneProtectEl ? !!laneProtectEl.checked : undefined;
+    } : null;
     var qs = running
       ? "确认切换到「" + name + "」？\n\nWorkBuddy 将关闭并自动重启，当前对话会中断。"
       : "确认切换到「" + name + "」？\n\nWorkBuddy 当前未运行：会直接改用该账号的登录态。";
     var launchSwitch = function (follow) {
-      doAction({ action: "switch", name: name, launch: running, follow_groups: !!follow }, running ? "正在安排切换到「" + name + "」…" : "正在切换登录态…", function (d) {
+      var payload = { action: "switch", name: name, launch: running, follow_groups: !!follow };
+      if (laneProtectVal !== undefined) payload.lane_protect = laneProtectVal;
+      doAction(payload, running ? "正在安排切换到「" + name + "」…" : "正在切换登录态…", function (d) {
         if (d && (d.result === "ALREADY_ACTIVE" || d.result === "SWITCHED")) return;
         var target = poolAccounts(state.data || {}).filter(function (a) { return a.name === name; })[0] ||
           accountItems(state.data || {}).filter(function (a) { return a.name === name; })[0];
@@ -3478,17 +3532,17 @@
           (s.copy || 0) + " 个复制、" + (s.move || 0) + " 个移动、" + (s.skip || s.skip_identical || 0) + " 个内容相同跳过") +
           "。\n命中分组 " + s.groups_matched + " 个。";
         if (!canExec || pauseN > 0) gText += "\n\n注意：有 " + pauseN + " 项分组冲突设为暂停询问，直接带组切换会在关客户端前被拦截；已默认不勾选本次随迁。可先去分组页调整，或取消勾选本次不随组。";
-        uiConfirmCheck(gText, "切换", "本次同时按规则随迁分组会话", canExec, true).then(function (r) {
+        uiConfirmCheck(gText, "切换", "本次同时按规则随迁分组会话", canExec, true, { extraHtml: laneExtraHtml, beforeClose: beforeCloseLane }).then(function (r) {
           if (r.ok) launchSwitch(r.checked);
         });
       } else {
-        uiConfirm(qs + "\n（本次无跟随切号的分组，仅切换登录态）", "切换", { danger: true }).then(function (ok) {
+        uiConfirm(qs + "\n（本次无跟随切号的分组，仅切换登录态）", "切换", { danger: true, extraHtml: laneExtraHtml, beforeClose: beforeCloseLane }).then(function (ok) {
           if (ok) launchSwitch(false);
         });
       }
     }).catch(function () {
       removeToast(t);
-      uiConfirm(qs, "切换", { danger: true }).then(function (ok) { if (ok) launchSwitch(false); });
+      uiConfirm(qs, "切换", { danger: true, extraHtml: laneExtraHtml, beforeClose: beforeCloseLane }).then(function (ok) { if (ok) launchSwitch(false); });
     });
   }
 
@@ -3582,6 +3636,9 @@
       case "mg_grp_new": newGroupDraft(); return true;
       case "mg_grp_select": selectGroup(btn.getAttribute("data-gid")); return true;
       case "mg_grp_save": saveGroupDraft(false); return true;
+      case "mg_grp_clear_at":
+        if (MG.gDraft) { MG.gDraft.allowed_target_uids = []; saveGroupDraft(false); }
+        return true;
       case "mg_grp_reload":
         if (MG.gDraft && MG.gDraft.group_id) selectGroup(MG.gDraft.group_id); else newGroupDraft();
         return true;
@@ -3789,6 +3846,7 @@
       note.textContent = "汇总口径：积分余额来自各账号的官方接口实时查询（数据时间 " + (d.generated_at ? fmtWhen(d.generated_at) : "—") +
         "）；本机 Token / 对话用量来自本地会话日志（近 " + (d.days || state.days) + " 天）。两者来源不同，不可直接相加。";
     }
+    try { if (window.WBTSharePanel && typeof window.WBTSharePanel.onState === "function") window.WBTSharePanel.onState(state); } catch (e0) {}
   }
 
   var reloading = false;
@@ -5693,6 +5751,11 @@
           if (e && e.unauthorized) return handleUnauthorized();
           showToast("无法连接本地服务：" + e, "err");
         });
+      return;
+    }
+    if (act === "share_inherit_for") {
+      var inhUid = btn.getAttribute("data-uid") || "";
+      if (window.WBTSharePanel && typeof window.WBTSharePanel.openInherit === "function") window.WBTSharePanel.openInherit([inhUid]);
       return;
     }
     if (act === "switch") {
