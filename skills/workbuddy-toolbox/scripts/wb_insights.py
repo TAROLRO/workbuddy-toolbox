@@ -65,7 +65,8 @@ _INDEX_STATE = {"running": False, "done": 0, "total": 0, "error": None, "last": 
 # 待索引扫描结果短缓存 + 查询结果缓存（索引数据变更时 _QUERY_EPOCH 递增自动失效）
 _PENDING_CACHE = {"t": 0.0, "has_work": False}
 _PENDING_CACHE_LOCK = threading.Lock()
-_PENDING_TTL = 5.0
+_PENDING_TTL = 15.0
+_INDEX_MIN_INTERVAL = 20.0
 _QUERY_CACHE = {}
 _QUERY_CACHE_LOCK = threading.Lock()
 _QUERY_EPOCH = [0]
@@ -728,8 +729,14 @@ def _has_pending_cached():
 
 
 def ensure_index_async(force=False):
-    """若索引过期且没有任务在跑，就起一个后台线程重建（5 秒内复用待索引扫描结论，避免反复全量扫盘）。"""
+    """若索引过期且没有任务在跑，就起一个后台线程重建。
+
+    活跃会话 JSONL 在对话中持续增长：非强制重建最小间隔 20 秒（待索引扫描结论缓存 15 秒），
+    避免每 5 秒全量重解析活跃大文件并递增 epoch 导致查询结果缓存被频繁作废。
+    """
     if _INDEX_STATE["running"]:
+        return False
+    if not force and (time.time() - float(_INDEX_STATE.get("last") or 0.0)) < _INDEX_MIN_INTERVAL:
         return False
     has_work = force or _has_pending_cached()
     if not has_work and not force:
