@@ -575,7 +575,7 @@
     var s = String(stage || "");
     if (!s) return "";
     if (s === "precheck") return "正在在线核对 GitHub 最新版本…";
-    if (s === "download_zip") return "正在从 GitHub 下载更新压缩包（无需 GitHub 账号；网络慢时约需 20~60 秒）…";
+    if (s === "download_zip") return "正在从 GitHub 下载更新压缩包（无需 GitHub 账号；视网络约需 20~120 秒）…";
     if (s === "fallback_gh" || s === "fetch_tree") return "正在切换 GitHub CLI 通道读取更新文件清单…";
     if (s === "download_blobs" || s.indexOf("download:") === 0) return "正在通过 GitHub CLI 下载更新文件…";
     if (s === "verify") return "正在校验更新包完整性、编译与版本号…";
@@ -623,7 +623,7 @@
     updateState.confirmOpen = false;
     updateState.applyError = "";
     updateState.phase = "downloading";
-    updateState.progressText = "正在从 GitHub 下载更新包（无需 GitHub 账号，视网络约 10~60 秒）…";
+    updateState.progressText = "正在从 GitHub 下载更新包（无需 GitHub 账号，视网络约 20~120 秒）…";
     updateState.targetVersion = targetVer;
     refreshUpdateBoxOnly();
     startDownloadStagePoll();
