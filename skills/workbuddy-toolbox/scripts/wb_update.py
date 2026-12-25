@@ -118,7 +118,9 @@ def _atomic_write_json(path, obj):
 
 
 def _read_old_version(src_dir):
-    pj = os.path.join(os.path.abspath(src_dir), ".codebuddy-plugin", "plugin.json")
+    """读取当前安装目录的旧版本号：兼容 plugin（.codebuddy-plugin/plugin.json）与 standalone（scripts/wb_toolbox.py）。"""
+    root = os.path.abspath(src_dir)
+    pj = os.path.join(root, ".codebuddy-plugin", "plugin.json")
     try:
         with open(pj, "r", encoding="utf-8") as f:
             obj = json.loads(f.read() or "{}")
@@ -127,7 +129,36 @@ def _read_old_version(src_dir):
             return re.sub(r"[^0-9A-Za-z._-]", "_", ver)[:64]
     except Exception:  # noqa: BLE001
         pass
+    for cand in (os.path.join(root, ".toolbox-version"),
+                 os.path.join(root, "scripts", "wb_toolbox.py"),
+                 os.path.join(root, _SCRIPTS_REL_DIR, "wb_toolbox.py")):
+        try:
+            with open(cand, "r", encoding="utf-8", errors="replace") as f:
+                txt = f.read(40000)
+            m = re.search(r'VERSION\s*=\s*["\']([^"\']+)["\']', txt)
+            ver = (m.group(1) if m else txt.strip()).strip()
+            if ver and re.match(r"^\d+\.\d+\.\d+", ver):
+                return re.sub(r"[^0-9A-Za-z._-]", "_", ver)[:64]
+        except Exception:  # noqa: BLE001
+            continue
     return "unknown"
+
+
+def _target_rel(rel, layout="plugin"):
+    """把仓库内相对路径映射到目标安装目录内相对路径。
+
+    plugin 布局：仓库原样（.codebuddy-plugin / skills/workbuddy-toolbox/...）。
+    standalone 布局：skills/workbuddy-toolbox/* 直接铺在安装根目录下（scripts/ web/ SKILL.md references/）。
+    返回 None 表示该文件不写入目标目录（避免把依赖仓库目录结构的 install.ps1 误放进独立工具根目录）。
+    """
+    if layout != "standalone":
+        return rel
+    if rel.startswith(_WHITELIST_PREFIX):
+        sub = rel[len(_WHITELIST_PREFIX):]
+        return sub if sub else None
+    if rel == "install.ps1":
+        return None
+    return rel
 
 
 def _prune_old_backups(backup_root, keep=5):
@@ -228,7 +259,7 @@ def _verify_staging(staging_dir, target_version, tmp_root):
         raise UpdateError("UPDATE_VERIFY_FAILED", "下载包缺少 scripts/wb_toolbox.py")
     pyc_dir = os.path.join(tmp_root, "pyc")
     os.makedirs(pyc_dir, exist_ok=True)
-    for fname in ("wb_toolbox.py", "wb_share.py", "wb_lineage.py", "wb_update.py"):
+    for fname in ("wb_toolbox.py", "wb_share.py", "wb_lineage.py", "wb_update.py", "wb_insights.py"):
         fp = os.path.join(scripts_dir, fname)
         if os.path.isfile(fp):
             try:
@@ -240,7 +271,7 @@ def _verify_staging(staging_dir, target_version, tmp_root):
         raise UpdateError("UPDATE_VERIFY_FAILED", "下载包的 web/index.html 缺失或内容异常（过小）")
 
 
-def _backup_existing(src_dir, staged_files, backup_root, old_version, target_version):
+def _backup_existing(src_dir, staged_files, backup_root, old_version, target_version, layout="plugin"):
     base_name = "%s_%s" % (old_version, datetime.datetime.now().strftime("%Y%m%d_%H%M%S"))
     backup_dir = os.path.join(os.path.abspath(backup_root), base_name)
     n = 0
@@ -251,15 +282,19 @@ def _backup_existing(src_dir, staged_files, backup_root, old_version, target_ver
     os.makedirs(files_root, exist_ok=True)
     backed = {}
     for rel in staged_files:
-        dst = _safe_join(src_dir, rel)
+        trel = _target_rel(rel, layout)
+        if not trel:
+            continue
+        dst = _safe_join(src_dir, trel)
         if os.path.isfile(dst):
-            bpath = _safe_join(files_root, rel)
+            bpath = _safe_join(files_root, trel)
             os.makedirs(os.path.dirname(bpath), exist_ok=True)
             shutil.copy2(dst, bpath)
-            backed[rel] = bpath
+            backed[trel] = bpath
     manifest = {
         "old_version": old_version,
         "new_version": target_version,
+        "layout": layout,
         "created_at": _utc_iso_z(),
         "files": sorted(backed.keys()),
     }
@@ -268,11 +303,12 @@ def _backup_existing(src_dir, staged_files, backup_root, old_version, target_ver
 
 
 def _rollback_source(src_dir, applied, backed):
-    for rel in reversed(applied):
-        dst = _safe_join(src_dir, rel)
+    for item in reversed(applied):
+        trel = item[1] if isinstance(item, (tuple, list)) else item
+        dst = _safe_join(src_dir, trel)
         try:
-            if rel in backed:
-                with open(backed[rel], "rb") as bf:
+            if trel in backed:
+                with open(backed[trel], "rb") as bf:
                     data = bf.read()
                 with open(dst, "wb") as tf:
                     tf.write(data)
@@ -283,20 +319,41 @@ def _rollback_source(src_dir, applied, backed):
             pass
 
 
-def _install_to_source(src_dir, staged_files, staging_dir, backed):
+def _clear_scripts_pycache(root, layout="plugin"):
+    rel_scripts = "scripts" if layout == "standalone" else _SCRIPTS_REL_DIR
+    pyc = os.path.join(os.path.abspath(root), *rel_scripts.split("/"), "__pycache__")
+    real_root = os.path.realpath(os.path.abspath(root))
+    real_pyc = os.path.realpath(pyc)
+    if os.path.basename(real_pyc) == "__pycache__" and real_pyc.startswith(real_root + os.sep):
+        shutil.rmtree(real_pyc, ignore_errors=True)
+
+
+def _install_to_source(src_dir, staged_files, staging_dir, backed, layout="plugin"):
     applied = []
     try:
         for rel in staged_files:
-            dst = _safe_join(src_dir, rel)
+            trel = _target_rel(rel, layout)
+            if not trel:
+                continue
+            dst = _safe_join(src_dir, trel)
             os.makedirs(os.path.dirname(dst), exist_ok=True)
             with open(_safe_join(staging_dir, rel), "rb") as f:
                 data = f.read()
             _atomic_write_bytes(dst, data)
-            applied.append(rel)
+            applied.append((rel, trel))
+        if layout == "standalone":
+            _atomic_write_bytes(os.path.join(os.path.abspath(src_dir), ".toolbox-version"),
+                                (_read_staged_version(staging_dir) + "\n").encode("utf-8"))
+        _clear_scripts_pycache(src_dir, layout)
     except Exception as e:  # noqa: BLE001
         _rollback_source(src_dir, applied, backed)
         raise UpdateError("UPDATE_WRITE_FAILED", "写入插件源目录失败，已回滚到更新前文件：%s" % e)
     return applied
+
+
+def _read_staged_version(staging_dir):
+    with open(_safe_join(staging_dir, _PLUGIN_JSON_REL), "r", encoding="utf-8") as f:
+        return str((json.loads(f.read() or "{}")).get("version") or "").strip()
 
 
 def _sync_cache_and_meta(src_dir, cache_dir, staged_files, staging_dir, plugins_root, marketplace_dir, new_version):
@@ -304,7 +361,8 @@ def _sync_cache_and_meta(src_dir, cache_dir, staged_files, staging_dir, plugins_
         os.makedirs(cache_dir, exist_ok=True)
         shutil.copytree(
             src_dir, cache_dir, dirs_exist_ok=True,
-            ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc", "*.pyo", "docs", "update-tmp*"),
+            ignore=shutil.ignore_patterns(".git", "__pycache__", "*.pyc", "*.pyo", "docs", "prototype",
+                                          ".workbuddy", "update-tmp*", "*.updtmp-*"),
         )
     for rel in staged_files:
         dst = _safe_join(cache_dir, rel)
@@ -361,11 +419,12 @@ def _http_get_bytes(url, token=None, max_bytes=_ZIP_MAX_BYTES, timeout=45):
     if token:
         headers["Authorization"] = "Bearer " + token
     last_exc = None
-    for opener in (urllib.request.build_opener(urllib.request.ProxyHandler({})),
-                   urllib.request.build_opener()):
+    openers = ((urllib.request.build_opener(urllib.request.ProxyHandler({})), min(timeout, 18)),
+               (urllib.request.build_opener(), timeout))
+    for opener, tout in openers:
         try:
             req = urllib.request.Request(url, headers=headers)
-            with opener.open(req, timeout=timeout) as resp:
+            with opener.open(req, timeout=tout) as resp:
                 chunks = []
                 total = 0
                 while True:
@@ -388,27 +447,28 @@ def _http_get_bytes(url, token=None, max_bytes=_ZIP_MAX_BYTES, timeout=45):
 
 
 def download_repo_zip(owner, repo, ref, token=None, max_bytes=_ZIP_MAX_BYTES):
-    """无需 gh 的整包 zip 下载：优先 GitHub API zipball（可带 Token 读私有仓库），匿名兜底 codeload。"""
-    urls = ["https://api.github.com/repos/%s/%s/zipball/%s" % (owner, repo, ref)]
-    if not token:
-        urls.append("https://codeload.github.com/%s/%s/zip/%s" % (owner, repo, ref))
+    """无需 gh 的整包 zip 下载。
+
+    匿名（无 GitHub 账号）时优先 codeload（不占 api.github.com 每小时 60 次匿名限额），再试匿名 zipball；
+    有 Token 时优先带 Token 的 zipball（支持私有仓库/避免限额），失败再回退匿名 codeload。
+    任一地址返回 401/403/404 都继续尝试剩余地址，不提前中断。
+    """
+    codeload_url = "https://codeload.github.com/%s/%s/zip/%s" % (owner, repo, ref)
+    zipball_url = "https://api.github.com/repos/%s/%s/zipball/%s" % (owner, repo, ref)
+    urls = [(zipball_url, token), (codeload_url, None)] if token else [(codeload_url, None), (zipball_url, None)]
     last_err = None
-    for url in urls:
+    for url, tok in urls:
         try:
-            return _http_get_bytes(url, token=token, max_bytes=max_bytes, timeout=60)
-        except urllib.error.HTTPError as e:
-            last_err = e
-            # 401/403/404 说明无权限或 ref 不存在，换 codeload 同样无权；直接给出明确错误
-            if e.code in (401, 403, 404):
-                break
+            return _http_get_bytes(url, token=tok, max_bytes=max_bytes, timeout=50)
         except UpdateError:
             raise
         except Exception as e:  # noqa: BLE001
             last_err = e
+            continue
     detail = ("HTTP %d" % last_err.code) if isinstance(last_err, urllib.error.HTTPError) else short_err(last_err)
     raise UpdateError(
         "UPDATE_DOWNLOAD_FAILED",
-        "从 GitHub 下载更新压缩包失败（%s）。若仓库为私有，请确保本机已登录 GitHub CLI 或配置 GH_TOKEN 环境变量后重试。" % detail,
+        "从 GitHub 下载更新压缩包失败（%s）。公开仓库无需 GitHub 账号即可更新，请检查网络或代理后重试；若仓库已改为私有，请登录 GitHub CLI 或配置 GH_TOKEN。" % detail,
     )
 
 
@@ -465,27 +525,64 @@ def _extract_zip_to_staging(zip_bytes, staging_dir):
     return sorted(seen.keys())
 
 
-def install_from_github(owner, repo, branch, target_version, expected_sha, src_dir, plugins_root,
-                        marketplace_dir, backup_root, gh_runner=None, progress_cb=None, token=None):
-    """从 GitHub 拉取指定版本插件并安全覆盖到 src_dir，同步缓存与安装记录。
+def _valid_plugin_meta_dirs(plugins_root, marketplace_dir):
+    if not plugins_root or not marketplace_dir:
+        return False
+    pr = os.path.abspath(plugins_root)
+    md = os.path.abspath(marketplace_dir)
+    return (os.path.basename(pr).lower() == "plugins"
+            and os.path.basename(md).lower() == "workbuddy-plugins-local"
+            and os.path.basename(os.path.dirname(md)).lower() == "marketplaces")
 
-    有 gh_runner 时走 gh blob 逐文件拉取（适合私有仓库）；gh_runner 为 None 时改走 zip 整包下载（无需 gh）。
-    返回 {version, files_written, backup_dir}；失败抛 UpdateError（源码目录自动回滚或保持原样）。
+
+def install_from_github(owner, repo, branch, target_version, expected_sha, src_dir, plugins_root,
+                        marketplace_dir, backup_root, gh_runner=None, progress_cb=None, token=None,
+                        layout="plugin", extra_dirs=None):
+    """从 GitHub 拉取指定版本并安全覆盖到本地安装目录。
+
+    - 一视同仁：无论是否安装/登录 gh、有无 GitHub 账号，都优先下载 zip 整包（公开仓库匿名即可）；
+      仅当 zip 下载/解压失败且本机有可用 gh_runner 时，才回退 gh tree+blobs 逐文件通道（兼容私有仓库）。
+    - layout="plugin"：覆盖插件源目录（仓库目录结构），并同步插件缓存与 installed_plugins.json；
+      layout="standalone"：把 skills/workbuddy-toolbox/* 映射到独立工具根目录（scripts/ web/ ...），不碰插件缓存。
+    - extra_dirs：额外需要一并同步的安装根目录（如计划任务仍在引用的旧 cache 目录），同样先备份、失败回滚。
+    返回 {version, files_written, backup_dir, synced_dirs}；失败抛 UpdateError（已写入目录自动回滚）。
     """
     if not re.match(r"^\d+\.\d+\.\d+$", str(target_version or "")):
         raise UpdateError("BAD_REQUEST", "目标版本号格式不正确：%s" % target_version)
+    if layout not in ("plugin", "standalone"):
+        raise UpdateError("BAD_REQUEST", "未知安装布局：%s" % layout)
     src_dir = os.path.abspath(src_dir)
     if not os.path.isdir(src_dir):
-        raise UpdateError("UPDATE_WRITE_FAILED", "插件源目录不存在：%s" % src_dir)
+        raise UpdateError("UPDATE_WRITE_FAILED", "安装目录不存在：%s" % src_dir)
     ref = (expected_sha or "").strip() or branch
     if not ref:
         ref = "main"
 
+    targets = []
+    seen_t = set()
+    for entry in [src_dir] + list(extra_dirs or []):
+        if not entry:
+            continue
+        if isinstance(entry, (tuple, list)):
+            raw_p, raw_l = str(entry[0] or ""), str(entry[1] or layout)
+        else:
+            raw_p, raw_l = str(entry), layout
+        if not raw_p:
+            continue
+        d = os.path.abspath(raw_p)
+        l = raw_l if raw_l in ("plugin", "standalone") else layout
+        key = os.path.realpath(d)
+        if os.path.isdir(d) and key not in seen_t:
+            seen_t.add(key)
+            targets.append((d, l))
+
     tmp_root = tempfile.mkdtemp(prefix="update-tmp-%d-" % os.getpid(), dir=src_dir)
+    done_roots = []
     try:
         staging_dir = os.path.join(tmp_root, "staging")
         os.makedirs(staging_dir, exist_ok=True)
-        if gh_runner is not None:
+
+        def _fetch_via_gh():
             _notify(progress_cb, "fetch_tree")
             tree = _fetch_tree(owner, repo, ref, gh_runner)
             seen = {}
@@ -503,43 +600,76 @@ def install_from_github(owner, repo, branch, target_version, expected_sha, src_d
                     seen[rel] = sha.lower()
             if _PLUGIN_JSON_REL not in seen:
                 raise UpdateError("UPDATE_DOWNLOAD_FAILED", "远端仓库缺少 .codebuddy-plugin/plugin.json，已中止更新")
-            staged_files = sorted(seen.keys())
             _notify(progress_cb, "download_blobs")
-            _download_blobs(owner, repo, [(r, seen[r]) for r in staged_files], staging_dir, gh_runner, progress_cb)
-        else:
+            _download_blobs(owner, repo, [(r, seen[r]) for r in sorted(seen)], staging_dir, gh_runner, progress_cb)
+            return sorted(seen.keys())
+
+        staged_files = None
+        zip_err = None
+        try:
             _notify(progress_cb, "download_zip")
             zip_bytes = download_repo_zip(owner, repo, ref, token=token)
             staged_files = _extract_zip_to_staging(zip_bytes, staging_dir)
+        except UpdateError as e:
+            zip_err = e
+        except Exception as e:  # noqa: BLE001
+            zip_err = UpdateError("UPDATE_DOWNLOAD_FAILED", short_err(e))
+
+        if staged_files is None and gh_runner is not None:
+            _notify(progress_cb, "fallback_gh")
+            staged_files = _fetch_via_gh()
+        elif staged_files is None:
+            raise zip_err if isinstance(zip_err, UpdateError) else UpdateError("UPDATE_DOWNLOAD_FAILED", short_err(zip_err))
+
         _notify(progress_cb, "verify")
         _verify_staging(staging_dir, target_version, tmp_root)
 
-        old_version = _read_old_version(src_dir)
-        _notify(progress_cb, "backup")
-        try:
-            backup_dir, backed = _backup_existing(
-                src_dir, staged_files, backup_root, old_version, target_version)
-        except Exception as e:  # noqa: BLE001
-            raise UpdateError("UPDATE_WRITE_FAILED", "创建更新前备份失败，未改动源文件：%s" % e)
-
-        _notify(progress_cb, "install")
-        applied = _install_to_source(src_dir, staged_files, staging_dir, backed)
-
-        _notify(progress_cb, "sync_cache")
-        cache_dir = os.path.join(os.path.abspath(plugins_root), *_CACHE_SUBDIR, target_version)
-        try:
-            _sync_cache_and_meta(
-                src_dir, cache_dir, staged_files, staging_dir, plugins_root, marketplace_dir, target_version)
-        except UpdateError:
-            raise
-        except Exception as e:  # noqa: BLE001
-            raise UpdateError("UPDATE_WRITE_FAILED", "同步版本缓存或安装记录失败：%s" % e)
+        applied_counts = []
+        backups = []
+        for idx, (root, root_layout) in enumerate(targets):
+            old_version = _read_old_version(root)
+            _notify(progress_cb, "backup" if idx == 0 else "backup_extra:%d/%d" % (idx + 1, len(targets)))
+            try:
+                backup_dir, backed = _backup_existing(
+                    root, staged_files, backup_root, old_version, target_version, layout=root_layout)
+            except Exception as e:  # noqa: BLE001
+                raise UpdateError("UPDATE_WRITE_FAILED", "创建更新前备份失败，未改动源文件：%s" % e)
+            _notify(progress_cb, "install" if idx == 0 else "install_extra:%d/%d" % (idx + 1, len(targets)))
+            # _install_to_source 自身失败会先回滚本目录未完成的写入；外层 except 再统一回滚之前已完成的其它目录。
+            applied = _install_to_source(root, staged_files, staging_dir, backed, layout=root_layout)
+            done_roots.append((root, backed, backup_dir, applied))
+            backups.append(backup_dir)
+            applied_counts.append(len(applied))
+        plugin_src = next((r for r, l in targets if l == "plugin"), None)
+        if plugin_src and _valid_plugin_meta_dirs(plugins_root, marketplace_dir):
+            _notify(progress_cb, "sync_cache")
+            cache_dir = os.path.join(os.path.abspath(plugins_root), *_CACHE_SUBDIR, target_version)
+            # 用已更新的插件源目录复制一份干净的新版本缓存
+            try:
+                _sync_cache_and_meta(
+                    plugin_src, cache_dir, staged_files, staging_dir, plugins_root, marketplace_dir, target_version)
+            except UpdateError:
+                raise
+            except Exception as e:  # noqa: BLE001
+                raise UpdateError("UPDATE_WRITE_FAILED", "同步版本缓存或安装记录失败：%s" % e)
 
         _prune_old_backups(backup_root, keep=5)
         _notify(progress_cb, "done")
         return {
             "version": target_version,
-            "files_written": len(applied),
-            "backup_dir": os.path.abspath(backup_dir),
+            "files_written": sum(applied_counts) if len(applied_counts) == 1 else applied_counts[0],
+            "backup_dir": os.path.abspath(backups[0]),
+            "backups": [os.path.abspath(b) for b in backups],
+            "synced_dirs": [os.path.abspath(d) for d, _l in targets],
         }
+    except Exception:
+        # 兜底回滚所有已完成写入的目录，保证绝不留下半新半旧的安装
+        for item in reversed(done_roots):
+            root, backed, _bdir, applied_pairs = item
+            try:
+                _rollback_source(root, applied_pairs, backed)
+            except Exception:  # noqa: BLE001
+                pass
+        raise
     finally:
         shutil.rmtree(tmp_root, ignore_errors=True)

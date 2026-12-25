@@ -39,7 +39,7 @@ from datetime import datetime
 from string import Template
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "1.6.4"
+VERSION = "1.6.5"
 # v1.6.0 省心共享配置向导：升级自 1.5.x 的用户引导完成/跳过后写 1.6.0，本版本不再重复弹
 GUIDE_VERSION = "1.6.0"
 
@@ -2361,7 +2361,7 @@ def cmd_search(args):
         role=getattr(args, "role", None), limit=getattr(args, "limit", 40) or 40,
         per_session=getattr(args, "per_session", 3) or 3,
         any_term=bool(getattr(args, "any_term", False)), sid=getattr(args, "sid", None),
-        account_labels=labels,
+        account_labels=labels, merge_dup=bool(getattr(args, "merge_dup", False)),
     )
     res["command"] = "search"
     res["index"] = mod.index_status()
@@ -6950,6 +6950,15 @@ def _update_badge_cached():
                 _UPDATE_BADGE["running"] = False
         return snap
 _UPDATE_APPLY_LOCK = threading.Lock()
+_UPDATE_STAGE = {"stage": "", "t": 0.0}
+
+
+def _set_update_stage(stage):
+    try:
+        _UPDATE_STAGE["stage"] = str(stage or "")
+        _UPDATE_STAGE["t"] = time.time()
+    except Exception:  # noqa: BLE001
+        pass
 _AUTOSTART_CACHE_LOCK = threading.Lock()
 _AUTOSTART_CACHE = {"t": 0.0, "data": None}
 _AUTOSTART_CACHE_TTL = 120.0
@@ -7065,7 +7074,27 @@ def _fetch_remote_update_info():
         pj = json.loads(body_bytes.decode("utf-8", "replace"))
         ver = str(pj.get("version") or "").strip()
         if ver:
-            return {"version": ver, "sha": "", "date": "", "message": ""}
+            sha, date_s, msg_s = "", "", ""
+            # 匿名补一次提交元数据（受匿名限额约束时静默跳过，不影响版本号检查）
+            api_url = "https://api.github.com/repos/%s/%s/commits/%s" % (
+                UPDATE_REPO_OWNER, UPDATE_REPO_NAME, UPDATE_BRANCH)
+            for opener in (urllib.request.build_opener(urllib.request.ProxyHandler({})),
+                           urllib.request.build_opener()):
+                try:
+                    req2 = urllib.request.Request(api_url, headers={
+                        "User-Agent": "workbuddy-toolbox-update-check",
+                        "Accept": "application/vnd.github+json",
+                    })
+                    with opener.open(req2, timeout=8) as resp2:
+                        cj = json.loads(resp2.read().decode("utf-8", "replace") or "{}")
+                    sha = str(cj.get("sha") or "")
+                    cobj = cj.get("commit") or {}
+                    date_s = str((cobj.get("committer") or {}).get("date") or "")
+                    msg_s = str(cobj.get("message") or "").splitlines()[0] if cobj.get("message") else ""
+                    break
+                except Exception:  # noqa: BLE001
+                    continue
+            return {"version": ver, "sha": sha, "date": date_s, "message": msg_s}
     except urllib.error.HTTPError as e:
         if e.code in (401, 403, 404) and gh_err:
             raise ToolError(
@@ -9384,6 +9413,172 @@ def ui_state(days=7, force_refresh=False, skip_cache=False):
             ev.set()
 
 
+def _overview_conv_pool(labels, recent_limit=500, top_per_uid=60):
+    """构建总览「对话」卡跨账号候选池，并附带血缘家族信息供前端源本优先聚合。
+
+    - labels: {uid: 显示名（昵称优先）}，与 usage_all.top_sessions_by_credits 的 account 口径一致。
+    - 时间口径：优先用索引库 messages 的最大消息时间（源本与纯拷贝完全一致），避免副本的
+      workbuddy.db updated_at 被复制批次时间刷新后虚增「最近活动」排在源本前面。
+    - 家族口径：把 recent 与 top 候选合到一起计算 _attach_family_info，确保即使 top 池里只有源本
+      一张卡，也能拿到非空 merge_key / merge_owner_label / fam_size。
+    """
+    mod = _insights()
+    labels = dict(labels or {})
+    uids = [str(u) for u in labels.keys() if u]
+    meta = mod._session_meta() if hasattr(mod, "_session_meta") else {}
+    for sid, m in (meta or {}).items():
+        u = str(m.get("uid") or "")
+        if u and u not in labels and not m.get("deleted"):
+            labels[u] = "账号 " + u[:8]
+            uids.append(u)
+    uid_set = set(uids)
+
+    msg_last_ts = {}
+    try:
+        icon = mod.open_db()
+        try:
+            for r in icon.execute("SELECT session_id, MAX(COALESCE(ts,0)) FROM messages GROUP BY session_id").fetchall():
+                ts = int(r[1] or 0)
+                if ts > 0:
+                    msg_last_ts[str(r[0])] = ts
+        finally:
+            icon.close()
+    except Exception:  # noqa: BLE001
+        pass
+
+    sid_credits = {}
+    top_by_uid = {}
+    uid_by_sid = {}
+    try:
+        con = _open_db_readonly()
+        try:
+            if uids:
+                for i in range(0, len(uids), 500):
+                    chunk = uids[i:i + 500]
+                    ph = ",".join("?" * len(chunk))
+                    for r in con.execute(
+                            "SELECT id, user_id FROM sessions WHERE user_id IN (%s)" % ph, chunk).fetchall():
+                        uid_by_sid[str(r[0])] = str(r[1] or "")
+            usage_rows = con.execute("SELECT session_id, credit_json FROM session_usage").fetchall()
+        finally:
+            con.close()
+    except Exception:  # noqa: BLE001
+        usage_rows = []
+
+    for sid, cj in usage_rows:
+        sid = str(sid)
+        if not sid:
+            continue
+        try:
+            obj = json.loads(cj) if cj else {}
+        except (ValueError, TypeError):
+            obj = {}
+        total = 0.0
+        if isinstance(obj, dict):
+            for v in obj.values():
+                if isinstance(v, (int, float)) and not isinstance(v, bool) and v > 0:
+                    total += float(v)
+        val = round(total, 2)
+        sid_credits[sid] = val
+        u = uid_by_sid.get(sid) or (str((meta.get(sid) or {}).get("uid") or ""))
+        if val > 0 and u and (not uids or u in uids):
+            top_by_uid.setdefault(u, []).append((val, sid))
+
+    top_sids = []
+    for u, arr in top_by_uid.items():
+        arr.sort(key=lambda x: (-x[0], x[1]))
+        top_sids.extend(sid for _v, sid in arr[:top_per_uid])
+
+    recent_sids = []
+    for sid, m in (meta or {}).items():
+        u = str(m.get("uid") or "")
+        if (not uids or u in uid_set) and not m.get("deleted"):
+            act = msg_last_ts.get(sid) or int(m.get("updated_at") or 0)
+            recent_sids.append((act, sid))
+    recent_sids.sort(key=lambda x: (-x[0], x[1]))
+    recent_sids = [sid for _ts, sid in recent_sids[:recent_limit]]
+
+    def _mk_card(sid):
+        m = (meta or {}).get(sid) or {}
+        u = str(m.get("uid") or "")
+        upd = int(m.get("updated_at") or 0)
+        cre = int(m.get("created_at") or 0)
+        act = msg_last_ts.get(sid) or upd
+        cwd = m.get("cwd") or ""
+        return {
+            "id": sid,
+            "title": m.get("title") or "(无标题)",
+            "space": m.get("space") or "",
+            "workspace": os.path.basename(cwd.replace("\\", "/")) if cwd else "",
+            "uid": u,
+            "account": labels.get(u, "") or ("账号 " + u[:8] if u else ""),
+            "updated_at": upd,
+            "sort_ts": act,
+            "created_at": cre,
+            "updated": fmt_ms(act) if act else "",
+            "credits_used": float(sid_credits.get(sid) or 0.0),
+        }
+
+    recent_cards = [_mk_card(s) for s in recent_sids]
+    seen_top = set()
+    top_cards = []
+    for sid in top_sids:
+        if sid in seen_top:
+            continue
+        seen_top.add(sid)
+        c = _mk_card(sid)
+        if c["credits_used"] > 0:
+            top_cards.append(c)
+    top_cards.sort(key=lambda c: -float(c.get("credits_used") or 0))
+
+    # 合并候选求并集后统一附加家族信息，并补齐缺失的源本（用于代表卡选择与家族计数）
+    union_map = {}
+    for c in recent_cards + top_cards:
+        union_map.setdefault(str(c["id"]), c)
+    union_list = list(union_map.values())
+    try:
+        mod._attach_family_info(union_list, meta or {})
+    except Exception:  # noqa: BLE001
+        pass
+    missing = []
+    for c in union_list:
+        for cand in (c.get("origin_sid"), c.get("merge_rep_sid")):
+            cs = str(cand or "")
+            if cs and cs not in union_map and cs in (meta or {}):
+                mc = _mk_card(cs)
+                union_map[cs] = mc
+                missing.append(mc)
+    if missing:
+        union_list.extend(missing)
+        try:
+            mod._attach_family_info(union_list, meta or {})
+        except Exception:  # noqa: BLE001
+            pass
+
+    fam_size_by_mk = {}
+    for c in union_list:
+        mk = str(c.get("merge_key") or "")
+        if mk:
+            fam_size_by_mk[mk] = fam_size_by_mk.get(mk, 0) + 1
+
+    keep = ("id", "title", "space", "workspace", "uid", "account", "updated_at", "sort_ts", "created_at",
+            "updated", "credits_used", "lid", "is_clone", "origin_sid", "is_owner",
+            "merge_key", "merge_rep_sid", "merge_owner_label", "copy_state")
+
+    def _clean(c):
+        d = {k: c.get(k) for k in keep}
+        mk = str(c.get("merge_key") or "")
+        d["fam_size"] = int(fam_size_by_mk.get(mk, 1)) if mk else 1
+        return d
+
+    recent_ids = [str(c["id"]) for c in recent_cards]
+    top_ids = [str(c["id"]) for c in top_cards]
+    return {
+        "recent": [_clean(union_map[sid]) for sid in recent_ids if sid in union_map],
+        "top": [_clean(union_map[sid]) for sid in top_ids if sid in union_map],
+    }
+
+
 def _build_ui_state(days=7, force_remote=False):
     # 总览要覆盖全部账号：这里一次性采集所有账号的积分 / 签到 / 本机用量，
     # 既给前端做合计与按账号筛选，也顺带构造账号池，避免重复请求接口。
@@ -9428,6 +9623,15 @@ def _build_ui_state(days=7, force_remote=False):
             data["sessions"] = _list_sessions(uid, 100)
         except ToolError as e:
             data["errors"].append(e.message)
+    try:
+        _ov_labels = {}
+        for _it in (data.get("accounts_full") or []):
+            if _it.get("uid"):
+                _ov_labels[str(_it["uid"])] = _it.get("nickname") or _it.get("name") or "未知账号"
+        data["conv_pool"] = _overview_conv_pool(_ov_labels)
+    except Exception as e:  # noqa: BLE001
+        data["conv_pool"] = None
+        _ui_log("overview conv_pool build failed: %s: %s" % (type(e).__name__, e))
     # 本机所有留有会话的账号（含未绑定的），供迁移页选择来源
     try:
         data["local_accounts"] = _discover_local_accounts()
@@ -9730,51 +9934,221 @@ def _wb_update_mod():
 
 
 def _app_update_paths():
-    """推导插件源目录、plugins 根目录、marketplace 根目录与备份目录。
+    """推导当前安装根目录、布局类型（plugin / standalone）、额外需同步目录与备份目录。
 
-    __file__ = <src>/skills/workbuddy-toolbox/scripts/wb_toolbox.py
-      dirname 1 -> scripts；2 -> skills/workbuddy-toolbox；3 -> skills；4 -> <src>（插件源根目录）。
-    src_dir = <plugins_root>/marketplaces/workbuddy-plugins-local/workbuddy-toolbox
-      src_dir 上溯 3 级 dirname = <plugins_root>；dirname(src_dir) = marketplace 根目录（含 .codebuddy-plugin）。
+    同时兼容三种真实运行路径：
+      1. 插件市场源目录：<plugins>/marketplaces/workbuddy-plugins-local/workbuddy-toolbox/skills/workbuddy-toolbox/scripts/wb_toolbox.py
+      2. 插件缓存目录：  <plugins>/cache/workbuddy-plugins-local/workbuddy-toolbox/<ver>/skills/workbuddy-toolbox/scripts/wb_toolbox.py
+      3. 独立工具目录：  %LOCALAPPDATA%/WorkBuddyToolbox/scripts/wb_toolbox.py（install.ps1 默认 Mode=standalone）
     """
     here = os.path.abspath(__file__)
-    p1 = os.path.dirname(here)
-    p2 = os.path.dirname(p1)
-    p3 = os.path.dirname(p2)
-    src_dir = os.path.abspath(os.path.dirname(p3))
-    marketplace_dir = os.path.abspath(os.path.dirname(src_dir))
-    plugins_root = os.path.abspath(os.path.dirname(os.path.dirname(marketplace_dir)))
+    scripts_dir = os.path.dirname(here)
+    skill_dir = os.path.dirname(scripts_dir)
+    skills_dir = os.path.dirname(skill_dir)
+    src_root = os.path.abspath(os.path.dirname(skills_dir))
+    home = os.path.expanduser("~")
+    default_plugins_root = os.path.join(home, ".workbuddy", "plugins")
     backup_root = os.path.join(data_dir(), "update_backups")
+
+    is_plugin = (
+        os.path.basename(scripts_dir).lower() == "scripts"
+        and os.path.basename(skill_dir).lower() == "workbuddy-toolbox"
+        and os.path.basename(skills_dir).lower() == "skills"
+    )
+    extra_dirs = []
+    if is_plugin:
+        layout = "plugin"
+        p_md = os.path.dirname(src_root)
+        if (os.path.basename(p_md).lower() == "workbuddy-plugins-local"
+                and os.path.basename(os.path.dirname(p_md)).lower() == "marketplaces"):
+            marketplace_dir = p_md
+            plugins_root = os.path.abspath(os.path.dirname(os.path.dirname(marketplace_dir)))
+            src_dir = src_root
+        else:
+            # 正在从 plugins/cache/.../<ver> 运行：找到真正的 plugins 根目录并回指市场源目录
+            plugins_root = default_plugins_root
+            cur = src_root
+            for _ in range(8):
+                if os.path.basename(cur).lower() == "plugins" and (
+                        os.path.isdir(os.path.join(cur, "marketplaces")) or os.path.isfile(os.path.join(cur, "installed_plugins.json"))):
+                    plugins_root = cur
+                    break
+                nxt = os.path.dirname(cur)
+                if not nxt or nxt == cur:
+                    break
+                cur = nxt
+            marketplace_dir = os.path.join(plugins_root, "marketplaces", "workbuddy-plugins-local")
+            market_src = os.path.join(marketplace_dir, "workbuddy-toolbox")
+            src_dir = market_src if os.path.isdir(market_src) else src_root
+            if os.path.realpath(src_root) != os.path.realpath(src_dir):
+                extra_dirs.append((src_root, "plugin"))
+    else:
+        layout = "standalone"
+        src_dir = skill_dir
+        plugins_root = default_plugins_root
+        marketplace_dir = os.path.join(plugins_root, "marketplaces", "workbuddy-plugins-local")
+
+    # 把本机已知的其它工具箱安装位置一并纳入同步（各自按自身布局映射与备份）：
+    # - installed_plugins.json 里记录的 installPath
+    # - 默认插件市场源目录
+    # - 默认独立工具目录（install.ps1 -Mode both 时两边同时保持最新）
+    covered = set()
+    for p in [src_dir] + [e[0] for e in extra_dirs]:
+        covered.add(os.path.realpath(p))
+    candidates = []
+    ip_file = os.path.join(plugins_root, "installed_plugins.json")
+    try:
+        if os.path.isfile(ip_file):
+            with open(ip_file, "r", encoding="utf-8") as f:
+                ip = json.loads(f.read() or "{}")
+            val = (ip.get("plugins") or {}).get("workbuddy-toolbox@workbuddy-plugins-local")
+            entries = val if isinstance(val, list) else ([val] if isinstance(val, dict) else [])
+            for ent in entries:
+                if isinstance(ent, dict) and ent.get("installPath"):
+                    candidates.append((str(ent["installPath"]), "plugin"))
+    except Exception:  # noqa: BLE001
+        pass
+    candidates.append((os.path.join(marketplace_dir, "workbuddy-toolbox"), "plugin"))
+    local_app = os.environ.get("LOCALAPPDATA") or os.path.join(home, "AppData", "Local")
+    candidates.append((os.path.join(local_app, "WorkBuddyToolbox"), "standalone"))
+    for path, l in candidates:
+        ap = os.path.abspath(path)
+        if os.path.realpath(ap) in covered:
+            continue
+        script_fp = (os.path.join(ap, "skills", "workbuddy-toolbox", "scripts", "wb_toolbox.py")
+                     if l == "plugin" else os.path.join(ap, "scripts", "wb_toolbox.py"))
+        if os.path.isfile(script_fp):
+            covered.add(os.path.realpath(ap))
+            extra_dirs.append((ap, l))
+
     return {
+        "layout": layout,
         "src_dir": src_dir,
+        "extra_dirs": extra_dirs,
         "plugins_root": plugins_root,
         "marketplace_dir": marketplace_dir,
         "backup_root": backup_root,
     }
 
 
-def _schedule_post_update_restart(new_version, log_path=None):
-    """拉起 detached 短 Python 子进程，延迟结束后重启本地计划任务（绝不杀桌面客户端或其它进程）。"""
+def _schedule_post_update_restart(new_version, log_path=None, port=None, script_path=None, old_pid=None, daemon_pid=None):
+    """拉起 detached 短 Python 子进程重启本地工具箱服务（绝不杀 WorkBuddy 客户端）。
+
+    优先用计划任务平滑重启 Web / Daemon；若未安装计划任务（如 -NoAutostart 手动运行 serve），
+    或计划任务重启后 /api/health 仍非新版本，则由子进程兜底重启 serve 进程本身。
+    杀进程只用 taskkill /PID <pid> /F（绝不带 /T 树杀，避免误杀子进程或其它程序）。
+    """
     log_path = log_path or os.path.join(logs_dir(), "update.log")
     log_dir = os.path.dirname(os.path.abspath(log_path))
     ensure_dir(log_dir)
-    child_code = (
-        "import subprocess, sys, time\n"
-        "ver = sys.argv[1] if len(sys.argv) > 1 else ''\n"
-        "print('scheduled post-update restart for v' + ver, flush=True)\n"
-        "time.sleep(1.5)\n"
-        "for name in ('WorkBuddyToolbox-Daemon', 'WorkBuddyToolbox-Web'):\n"
-        "    try:\n"
-        "        subprocess.run(['schtasks', '/End', '/TN', name], capture_output=True, timeout=15)\n"
-        "    except Exception as e:\n"
-        "        print('End failed for', name, e, flush=True)\n"
-        "    time.sleep(0.8)\n"
-        "    try:\n"
-        "        subprocess.run(['schtasks', '/Run', '/TN', name], capture_output=True, timeout=15)\n"
-        "    except Exception as e:\n"
-        "        print('Run failed for', name, e, flush=True)\n"
-        "    time.sleep(0.5)\n"
-    )
+    if not port:
+        port = int((globals().get("UI_SERVER") or {}).get("port") or UI_DEFAULT_PORT or 8765)
+    script_path = os.path.abspath(script_path or __file__)
+    old_pid = int(old_pid or os.getpid())
+    daemon_pid = int(daemon_pid or 0)
+    pythonw = _pythonw_path() if "_pythonw_path" in globals() else sys.executable
+    if not pythonw or not os.path.isfile(pythonw):
+        pythonw = sys.executable
+
+    child_code = r'''
+import json, os, signal, subprocess, sys, time, urllib.request
+
+ver = sys.argv[1]
+port = int(sys.argv[2])
+script_path = sys.argv[3]
+old_pid = int(sys.argv[4])
+daemon_pid = int(sys.argv[5])
+pythonw = sys.argv[6]
+
+flags = 0
+if os.name == "nt":
+    flags = getattr(subprocess, "DETACHED_PROCESS", 0) | getattr(subprocess, "CREATE_NEW_PROCESS_GROUP", 0)
+
+def run_cmd(args, timeout=15):
+    try:
+        p = subprocess.run(args, capture_output=True, timeout=timeout,
+                           creationflags=(getattr(subprocess, "CREATE_NO_WINDOW", 0) if os.name == "nt" else 0))
+        return p.returncode
+    except Exception as e:
+        print("cmd failed:", args[:2], e, flush=True)
+        return -1
+
+def health():
+    try:
+        opener = urllib.request.build_opener(urllib.request.ProxyHandler({}))
+        with opener.open("http://127.0.0.1:%d/api/health" % port, timeout=3) as r:
+            return json.loads(r.read().decode("utf-8", "replace"))
+    except Exception:
+        return None
+
+def is_new(j):
+    return isinstance(j, dict) and j.get("ok") and str(j.get("version") or "") == ver
+
+def kill_pid(pid):
+    if not pid or pid <= 0 or pid == os.getpid():
+        return
+    if os.name == "nt":
+        run_cmd(["taskkill", "/PID", str(pid), "/F"], timeout=10)
+    else:
+        try:
+            os.kill(pid, signal.SIGTERM)
+        except Exception:
+            pass
+
+def spawn_detached(args):
+    kw = {"stdin": subprocess.DEVNULL, "stdout": subprocess.DEVNULL, "stderr": subprocess.DEVNULL,
+          "cwd": os.path.dirname(script_path) or os.getcwd(), "close_fds": True}
+    if flags:
+        kw["creationflags"] = flags
+    else:
+        kw["start_new_session"] = True
+    subprocess.Popen(args, **kw)
+
+print("post-update restart start for v" + ver, "port=", port, flush=True)
+time.sleep(2.5)
+
+tasks_web = ("WorkBuddyToolbox-Web",)
+tasks_dae = ("WorkBuddyToolbox-Daemon",)
+for name in tasks_web + tasks_dae:
+    if run_cmd(["schtasks", "/Query", "/TN", name], timeout=10) == 0:
+        run_cmd(["schtasks", "/End", "/TN", name], timeout=15)
+        time.sleep(0.6)
+        run_cmd(["schtasks", "/Run", "/TN", name], timeout=15)
+
+deadline = time.time() + 15
+while time.time() < deadline:
+    if is_new(health()):
+        print("service restarted via task and verified v" + ver, flush=True)
+        break
+    time.sleep(1.0)
+
+if not is_new(health()):
+    j = health()
+    print("health not at target version yet (%s); doing direct serve restart fallback" % (str(j.get("version")) if isinstance(j, dict) else "unreachable"), flush=True)
+    if isinstance(j, dict) and j.get("app") == "workbuddy-toolbox-ui" and j.get("pid"):
+        kill_pid(int(j["pid"]))
+    kill_pid(old_pid)
+    for _ in range(20):
+        if health() is None:
+            break
+        time.sleep(0.5)
+    spawn_detached([pythonw, script_path, "serve", "--port", str(port), "--quiet"])
+    for _ in range(25):
+        if is_new(health()):
+            print("direct serve fallback verified v" + ver, flush=True)
+            break
+        time.sleep(1.0)
+
+# 守护进程：若计划任务未托管但原本在跑（有 daemon_pid），重启一次使其加载新代码
+if daemon_pid > 0 and run_cmd(["schtasks", "/Query", "/TN", "WorkBuddyToolbox-Daemon"], timeout=8) != 0:
+    kill_pid(daemon_pid)
+    time.sleep(1.0)
+    try:
+        spawn_detached([pythonw, script_path, "daemon", "--silent", "--delay", "45"])
+        print("standalone daemon restarted without task", flush=True)
+    except Exception as e:
+        print("daemon restart failed:", e, flush=True)
+'''
     flags = 0
     if os.name == "nt":
         flags = (getattr(subprocess, "DETACHED_PROCESS", 0)
@@ -9782,7 +10156,8 @@ def _schedule_post_update_restart(new_version, log_path=None):
     fh = open(log_path, "ab")
     try:
         subprocess.Popen(
-            [sys.executable, "-c", child_code, str(new_version)],
+            [sys.executable, "-c", child_code, str(new_version), str(port), script_path,
+             str(old_pid), str(daemon_pid), pythonw],
             stdin=subprocess.DEVNULL, stdout=fh, stderr=fh,
             cwd=tempfile.gettempdir(), close_fds=True,
             creationflags=flags,
@@ -9795,6 +10170,7 @@ def _schedule_post_update_restart(new_version, log_path=None):
 def _ui_app_update_now(payload):
     if not _UPDATE_APPLY_LOCK.acquire(blocking=False):
         return {"ok": False, "error": {"code": "UPDATE_BUSY", "message": "工具箱正在更新中，请勿重复点击，请稍候"}}
+    _set_update_stage("precheck")
     try:
         target_version = str(payload.get("target_version") or "").strip()
         if not re.match(r"^\d+\.\d+\.\d+$", target_version):
@@ -9836,16 +10212,33 @@ def _ui_app_update_now(payload):
 
         log_path = os.path.join(logs_dir(), "update.log")
         gh_token = (os.environ.get("GH_TOKEN") or os.environ.get("GITHUB_TOKEN") or "").strip() or None
+        if not gh_token and has_gh:
+            try:
+                tok = (_run_gh(["auth", "token"], timeout=6) or "").strip()
+                if tok and re.match(r"^(gho_|ghp_|ghs_|github_pat_)[A-Za-z0-9_]+$", tok):
+                    gh_token = tok
+            except Exception:  # noqa: BLE001
+                # 安装了 gh 但未登录（或登录失效）不影响公开仓库 zip 下载，静默走匿名通道
+                pass
         res = upd.install_from_github(
             UPDATE_REPO_OWNER, UPDATE_REPO_NAME, UPDATE_BRANCH,
             remote_ver, expected_sha,
             paths["src_dir"], paths["plugins_root"], paths["marketplace_dir"], paths["backup_root"],
             gh_runner if has_gh else None,
+            progress_cb=_set_update_stage,
             token=gh_token,
+            layout=paths.get("layout") or "plugin",
+            extra_dirs=paths.get("extra_dirs") or [],
         )
         installed_ver = str(res.get("version") or remote_ver)
         try:
-            _schedule_post_update_restart(installed_ver, log_path=log_path)
+            _schedule_post_update_restart(
+                installed_ver, log_path=log_path,
+                port=int((globals().get("UI_SERVER") or {}).get("port") or UI_DEFAULT_PORT or 8765),
+                script_path=os.path.abspath(__file__),
+                old_pid=os.getpid(),
+                daemon_pid=_daemon_pid(),
+            )
         except Exception as e:  # noqa: BLE001
             _ui_log("schedule_post_update_restart failed: %s: %s" % (type(e).__name__, e))
         _invalidate_state_cache()
@@ -9872,6 +10265,7 @@ def _ui_app_update_now(payload):
         _ui_log("app_update_now error: %s: %s\n%s" % (type(e).__name__, e, _tb.format_exc()[-1500:]))
         return {"ok": False, "error": {"code": "UPDATE_FAILED", "message": "一键更新未完成：%s" % short(e)}}
     finally:
+        _UPDATE_STAGE["stage"] = ""
         _UPDATE_APPLY_LOCK.release()
 
 
@@ -10491,7 +10885,14 @@ def _ui_handler_class():
                     return self._json(404, {"ok": False, "error": {"code": "NOT_FOUND", "message": "not found"}})
                 return self._send(200, data, WEB_ASSETS[path][1])
             if path == "/api/health":
-                return self._json(200, {"ok": True, "app": "workbuddy-toolbox-ui", "version": VERSION, "pid": os.getpid()})
+                _stage = ""
+                try:
+                    if _UPDATE_APPLY_LOCK.locked():
+                        _stage = str(_UPDATE_STAGE.get("stage") or "")
+                except Exception:  # noqa: BLE001
+                    _stage = ""
+                return self._json(200, {"ok": True, "app": "workbuddy-toolbox-ui", "version": VERSION,
+                                        "pid": os.getpid(), "update_stage": _stage})
             if path == "/api/state":
                 if not self._token_ok():
                     return self._json(401, {"ok": False, "error": {"code": "UNAUTHORIZED", "message": "缺少或无效的访问令牌"}})
@@ -10650,6 +11051,7 @@ def _ui_handler_class():
                         role=_mq("role") or None, limit=limit, per_session=per_session,
                         any_term=_mq("any").lower() in ("1", "true", "yes", "on"),
                         sid=_mq("sid") or None, account_labels=labels,
+                        merge_dup=_mq("merge", "1").lower() not in ("0", "false", "no", "off"),
                     )
                     return self._json(200, data)
                 except Exception as e:  # noqa: BLE001
@@ -11279,6 +11681,8 @@ def build_parser():
     p.add_argument("--any", dest="any_term", action="store_true", help="多个关键词任一命中即可")
     p.add_argument("--limit", type=int, default=40, help="最多返回的会话数，默认 40")
     p.add_argument("--per-session", type=int, default=3, help="每个会话返回的命中片段数，默认 3")
+    p.add_argument("--merge", dest="merge_dup", action="store_true",
+                   help="合并相同对话（同源副本折叠到源本卡，副本列表见 copies 字段）")
     p.add_argument("--no-index", action="store_true", help="跳过索引同步（默认先增量同步再检索）")
 
     p = sub.add_parser("accounts", help="账号绑定、列表与切换")

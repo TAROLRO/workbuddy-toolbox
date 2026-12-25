@@ -381,6 +381,7 @@
             <div class="msg-search-row">
               <input class="input slim" id="insMsgSearch" placeholder="关键词（多个词用空格，表示同时包含）" maxlength="120" aria-label="对话检索">
               <label class="check-label"><input type="checkbox" id="insMsgAny" class="chk"><span>任一匹配</span></label>
+              <label class="check-label" title="把各账号里源本的纯拷贝 / 相同分支合并为一张卡，优先显示源本；点「展开 N 个副本」可看各小号副本并单独查看"><input type="checkbox" id="insMsgMerge" class="chk" checked><span>合并相同对话</span></label>
               <button type="button" class="btn small primary" id="insMsgGo">检索</button>
               <button type="button" class="btn small ghost" id="insMsgCopy" title="复制一段给 AI 的检索指令（由 AI 调 CLI 语义筛选并汇总）">复制给 AI 检索</button>
               <button type="button" class="btn small ghost" id="insMsgClear" hidden>清空</button>

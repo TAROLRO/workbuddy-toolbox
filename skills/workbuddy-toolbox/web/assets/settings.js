@@ -306,7 +306,7 @@
   function currentVerText() {
     var st = null, b = bridge();
     try { if (b && typeof b.getState === "function") st = b.getState(); } catch (e) {}
-    var v = (st && st.version) || (st && st.data && st.data.version) || "1.6.3";
+    var v = (st && st.version) || (st && st.data && st.data.version) || "1.6.5";
     v = String(v);
     return v.charAt(0) === "v" ? v : ("v" + v);
   }
@@ -567,6 +567,41 @@
     refreshUpdateBoxOnly();
   }
 
+  var downloadStageTimer = null;
+  function clearDownloadStageTimer() {
+    if (downloadStageTimer) { clearInterval(downloadStageTimer); downloadStageTimer = null; }
+  }
+  function stageTextOf(stage) {
+    var s = String(stage || "");
+    if (!s) return "";
+    if (s === "precheck") return "正在在线核对 GitHub 最新版本…";
+    if (s === "download_zip") return "正在从 GitHub 下载更新压缩包（无需 GitHub 账号；网络慢时约需 20~60 秒）…";
+    if (s === "fallback_gh" || s === "fetch_tree") return "正在切换 GitHub CLI 通道读取更新文件清单…";
+    if (s === "download_blobs" || s.indexOf("download:") === 0) return "正在通过 GitHub CLI 下载更新文件…";
+    if (s === "verify") return "正在校验更新包完整性、编译与版本号…";
+    if (s.indexOf("backup") === 0) return "正在备份现有文件以便失败回滚…";
+    if (s.indexOf("install") === 0) return "正在写入新版本文件…";
+    if (s === "sync_cache") return "正在同步插件缓存与安装记录…";
+    if (s === "done") return "文件更新完成，准备重启本地服务…";
+    return "";
+  }
+  function startDownloadStagePoll() {
+    clearDownloadStageTimer();
+    downloadStageTimer = setInterval(function () {
+      if (!updateState.applying || updateState.phase !== "downloading") { clearDownloadStageTimer(); return; }
+      fetch("/api/health", { cache: "no-store" }).then(function (r) { return r.json(); }).then(function (j) {
+        if (!updateState.applying || updateState.phase !== "downloading") return;
+        var txt = stageTextOf(j && j.update_stage);
+        if (txt) {
+          updateState.progressText = txt;
+          var box = document.getElementById("stUpdateProgressBox");
+          var span = box && box.querySelector(".st-update-loading-txt span:last-child");
+          if (span) span.textContent = txt;
+        }
+      }).catch(function () {});
+    }, 1500);
+  }
+
   function startAppUpdate() {
     if (updateState.applying) return;
     var r0 = updateState.result || {};
@@ -588,10 +623,12 @@
     updateState.confirmOpen = false;
     updateState.applyError = "";
     updateState.phase = "downloading";
-    updateState.progressText = "正在从 GitHub 下载并校验更新包…";
+    updateState.progressText = "正在从 GitHub 下载更新包（无需 GitHub 账号，视网络约 10~60 秒）…";
     updateState.targetVersion = targetVer;
     refreshUpdateBoxOnly();
+    startDownloadStagePoll();
     Promise.resolve(b.postAction({ action: "app_update_now", target_version: targetVer })).then(function (r) {
+      clearDownloadStageTimer();
       if (r && r.ok && r.restarting) {
         updateState.applying = true;
         updateState.phase = "restarting";
@@ -608,6 +645,7 @@
       refreshUpdateBoxOnly();
       toast(updateState.applyError, "err");
     }, function (err) {
+      clearDownloadStageTimer();
       updateState.applying = false;
       updateState.phase = "";
       updateState.progressText = "";
@@ -722,11 +760,13 @@
   function buildUpdatePrompt() {
     var r = updateState.result || {};
     var ver = r.latest_version ? ("（版本 v" + r.latest_version + "）") : "";
-    return "请帮我把本机 WorkBuddy 工具箱插件更新到 GitHub 最新版" + ver + "（仓库 " +
-      (r.repo || "TAROLRO/workbuddy-toolbox") + " 的 " + (r.branch || "main") +
-      " 分支）。要求：1）先拉取最新提交（如本机代理失效可绕过代理直连 GitHub，用 gh auth git-credential 凭据），核对仓库里的 plugin.json 版本号；" +
-      "2）跑官方 validate_plugin.py 与 register_plugin.py 更新本地 marketplace 注册，并同步到插件缓存目录 cache/workbuddy-plugins-local/workbuddy-toolbox/<新版本号>、更新 installed_plugins.json 的 version 与 installPath（保留旧版本目录）；" +
-      "3）用 PowerShell 的 Stop-ScheduledTask / Start-ScheduledTask 平滑重启 WorkBuddyToolbox-Web 和 WorkBuddyToolbox-Daemon（不要在 Bash 里运行 schtasks.exe，不要重启 WorkBuddy 桌面客户端），确认 http://127.0.0.1:8765/api/health 返回新版本号。" +
+    return "请帮我把本机 WorkBuddy 工具箱更新到 GitHub 最新版" + ver + "（公开仓库 " +
+      (r.repo || "TAROLRO/workbuddy-toolbox") + " 的 " + (r.branch || "main") + " 分支，不需要 GitHub 账号或 gh 也能更新）。要求：" +
+      "1）先访问 http://127.0.0.1:8765/api/health 确认面板服务在运行，并通过计划任务（PowerShell Get-ScheduledTask）或进程命令行确认当前 serve 实际运行的 wb_toolbox.py 路径；" +
+      "判断安装布局：若路径形如 .../skills/workbuddy-toolbox/scripts/wb_toolbox.py 则是插件布局，若形如 <目录>/scripts/wb_toolbox.py 则是独立工具布局（例如 %LOCALAPPDATA%\\WorkBuddyToolbox）；" +
+      "2）从 GitHub 下载最新源码包（无需登录，可用 https://codeload.github.com/TAROLRO/workbuddy-toolbox/zip/refs/heads/main 或 Release 的 workbuddy-toolbox-v*.zip），核对包内 .codebuddy-plugin/plugin.json 版本号与目标版本一致；先备份将被覆盖的旧文件；" +
+      "3）按布局覆盖：独立工具布局把包内 skills/workbuddy-toolbox/ 下的内容覆盖到安装根目录（即 scripts/、web/、references/、SKILL.md），不要创建多余的 skills 子目录；插件布局覆盖到本地市场 workbuddy-toolbox 源目录并同步插件缓存与 installed_plugins.json；" +
+      "4）若存在 WorkBuddyToolbox-Web / WorkBuddyToolbox-Daemon 计划任务，用 PowerShell 的 Stop-ScheduledTask / Start-ScheduledTask 平滑重启（不要在 Bash 里运行 schtasks.exe，不要重启 WorkBuddy 桌面客户端）；若没有计划任务（手动运行的 serve），重启该 serve 进程。最后确认 http://127.0.0.1:8765/api/health 返回新版本号。" +
       "注意：绝不修改我的 ~/.workbuddy/toolbox/config.json 设置、账号快照或会话数据，完成后告诉我当前版本号。";
   }
 

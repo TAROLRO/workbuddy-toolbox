@@ -1319,27 +1319,120 @@
     return "";
   }
 
+  function convAccountLabelFor(s, d) {
+    if (s.account) return String(s.account);
+    var uid = String(s.uid || "");
+    if (!uid) return "";
+    var items = accountItems(d || {});
+    for (var i = 0; i < items.length; i++) {
+      if (String(items[i].uid || "") === uid) return items[i].nickname || items[i].name || "";
+    }
+    return "";
+  }
+
+  function convFamGroups(list) {
+    var groups = {}, order = [];
+    (list || []).forEach(function (c) {
+      var mk = String(c.merge_key || "");
+      var k = mk ? ("mk:" + mk) : ("sid:" + String(c.id || c.session_id || ""));
+      if (!groups[k]) { groups[k] = []; order.push(k); }
+      groups[k].push(c);
+    });
+    return order.map(function (k) { return groups[k]; });
+  }
+
+  function convPickRep(members, mode) {
+    var i, m;
+    function okRep(x) { return mode !== "top" || Number(x.credits_used || 0) > 0; }
+    for (i = 0; i < members.length; i++) {
+      m = members[i];
+      if (m.merge_rep_sid && String(m.id || m.session_id) === String(m.merge_rep_sid) && okRep(m)) return m;
+    }
+    for (i = 0; i < members.length; i++) {
+      m = members[i];
+      if ((m.is_owner || (m.origin_sid && String(m.id || m.session_id) === String(m.origin_sid))) && okRep(m)) return m;
+    }
+    for (i = 0; i < members.length; i++) {
+      m = members[i];
+      if (!m.is_clone && okRep(m)) return m;
+    }
+    var best = members[0];
+    for (i = 1; i < members.length; i++) {
+      m = members[i];
+      if (mode === "top" && Number(m.credits_used || 0) > Number(best.credits_used || 0)) best = m;
+    }
+    return best;
+  }
+
   function convRows(d, v) {
+    var pool = d.conv_pool || null;
+    var inScope = function (s) {
+      if (!v.scope || v.scope === "all") return true;
+      return String(s.uid || "") === String(v.scope);
+    };
     if (state.convTab === "recent") {
-      var curUid = (d.account || {}).uid || "";
-      return (d.sessions || []).slice(0, 8).map(function (s) {
+      var base = (pool && pool.recent ? pool.recent : (d.sessions || [])).filter(inScope);
+      var famsR = convFamGroups(base).map(function (members) {
+        var rep = convPickRep(members, "recent") || members[0];
+        var famSize = Math.max(members.length, Number(rep.fam_size || 1));
+        var copyCount = rep.merge_key ? Math.max(0, famSize - 1) : 0;
+        var ownerTag = "";
+        if (copyCount > 0 || rep.merge_key) {
+          ownerTag = rep.merge_owner_label || (rep.is_owner ? "源本" : (copyCount > 0 ? "合并代表" : ""));
+        }
+        return { rep: rep, count: copyCount, ownerTag: ownerTag, sortTs: Number(rep.sort_ts || rep.updated_at || 0) };
+      });
+      famsR.sort(function (a, b) {
+        if (b.sortTs !== a.sortTs) return b.sortTs - a.sortTs;
+        return (b.rep.is_owner ? 1 : 0) - (a.rep.is_owner ? 1 : 0);
+      });
+      return famsR.slice(0, 8).map(function (g) {
+        var rep = g.rep;
         return {
-          kind: "recent", sid: s.id || "", uid: s.uid || curUid,
-          title: s.title || "(无标题)", account: "",
-          tags: s.space ? [s.space] : [],
-          val: String(s.updated || "").slice(5, 16), unit: ""
+          kind: "recent", sid: rep.id || "", uid: rep.uid || "",
+          title: rep.title || "(无标题)",
+          account: convAccountLabelFor(rep, d),
+          ownerTag: g.ownerTag,
+          copyCount: g.count,
+          tags: rep.space ? [rep.space] : [],
+          val: String(rep.updated || "").slice(5, 16), unit: ""
         };
       });
     }
     var u = v.usage || {};
-    return (u.top_sessions_by_credits || []).filter(function (x) { return Number(x.credits_used || 0) > 0; })
-      .slice(0, 8).map(function (x) {
-        return {
-          kind: "top", sid: x.session_id || "", uid: uidByLabel(x.account),
-          title: x.title || "(无标题)", account: v.scope === "all" ? (x.account || "") : "",
-          tags: [], val: fmtCredit(x.credits_used), unit: "积分"
-        };
-      });
+    var rawTop = (pool && pool.top) ? pool.top : (u.top_sessions_by_credits || []).map(function (x) {
+      return {
+        id: x.session_id || "", session_id: x.session_id || "",
+        title: x.title || "(无标题)", uid: uidByLabel(x.account),
+        account: x.account || "", credits_used: x.credits_used || 0,
+        space: "", merge_key: ""
+      };
+    });
+    var baseT = rawTop.filter(inScope).filter(function (x) { return Number(x.credits_used || 0) > 0; });
+    var famsT = convFamGroups(baseT).map(function (members) {
+      var rep = convPickRep(members, "top") || members[0];
+      var famSize = Math.max(members.length, Number(rep.fam_size || 1));
+      var copyCount = rep.merge_key ? Math.max(0, famSize - 1) : 0;
+      var ownerTag = (rep.merge_owner_label || (rep.is_owner ? "源本" : "")) || (copyCount > 0 ? "合并代表" : "");
+      return { rep: rep, count: copyCount, ownerTag: ownerTag };
+    });
+    famsT.sort(function (a, b) {
+      var ca = Number(a.rep.credits_used || 0), cb = Number(b.rep.credits_used || 0);
+      if (cb !== ca) return cb - ca;
+      return (b.rep.is_owner ? 1 : 0) - (a.rep.is_owner ? 1 : 0);
+    });
+    return famsT.slice(0, 8).map(function (g) {
+      var rep = g.rep;
+      return {
+        kind: "top", sid: rep.id || rep.session_id || "", uid: rep.uid || uidByLabel(rep.account),
+        title: rep.title || "(无标题)",
+        account: convAccountLabelFor(rep, d),
+        ownerTag: g.ownerTag,
+        copyCount: g.count,
+        tags: rep.space ? [rep.space] : [],
+        val: fmtCredit(rep.credits_used), unit: "积分"
+      };
+    });
   }
 
   function renderConversations(d, v) {
@@ -1352,25 +1445,27 @@
     var scopeLbl = $("#convScope");
     if (scopeLbl) {
       scopeLbl.textContent = recent
-        ? "当前登录账号" + ((d.account || {}).nickname ? " · " + d.account.nickname : "")
-        : v.label + " · 最近 " + (d.days || state.days) + " 天 · 本机统计";
+        ? v.label + " · 最近活动 · 源本优先"
+        : v.label + " · 最近 " + (d.days || state.days) + " 天 · 源本优先";
     }
     var hint = $("#convHint");
     if (hint) hint.hidden = false;
     var rows = convRows(d, v);
     if (!rows.length) {
-      box.innerHTML = '<div class="empty">' + (recent ? "当前账号暂无本地对话。" : "所选时间范围内没有产生积分消耗的本地对话。") + "</div>";
+      box.innerHTML = '<div class="empty">' + (recent ? "所选范围内暂无本地对话。" : "所选范围内没有产生积分消耗的本地对话。") + "</div>";
       return;
     }
     box.innerHTML = rows.map(function (r, i) {
       var who = r.account ? '<em class="acct-tag">' + esc(r.account) + "</em>" : "";
+      var owner = r.ownerTag ? '<span class="conv-owner-tag">' + esc(r.ownerTag) + "</span>" : "";
+      var copyTag = r.copyCount > 0 ? '<span class="space-tag conv-copy-tag" title="已折叠 ' + r.copyCount + ' 个同源副本，优先展示代表会话">含 ' + r.copyCount + " 副本</span>" : "";
       var tags = r.tags.map(function (t) { return '<span class="space-tag">' + esc(t) + "</span>"; }).join("");
       var lead = r.kind === "top" ? '<span class="conv-rank">' + (i + 1) + "</span>" : '<span class="conv-dot"></span>';
       var val = r.unit
         ? '<span class="conv-val">' + esc(r.val) + "<small>" + r.unit + "</small></span>"
         : '<span class="conv-val plain">' + esc(r.val) + "</span>";
       return '<div class="conv-row" role="button" tabindex="0" data-conv-sid="' + esc(r.sid) + '" data-conv-uid="' + esc(r.uid) + '">' +
-        lead + '<span class="conv-title">' + who + esc(r.title) + "</span>" + tags + val +
+        lead + '<span class="conv-title">' + who + owner + esc(r.title) + "</span>" + copyTag + tags + val +
         '<button type="button" class="btn small ghost conv-act" data-conv-act="migrate" data-conv-sid="' + esc(r.sid) +
         '" data-conv-uid="' + esc(r.uid) + '" title="跳到迁移页并预选这条对话">迁移</button></div>';
     }).join("");
@@ -1381,6 +1476,8 @@
     INS.sid = sid;
     INS.focus = sid;
     INS._autoPageSid = "";          // 清空已自动定位记录：重复点击同一条会话也重新定位过去
+    var sortSel = $("#insSort");
+    if (sortSel && INS.sort) sortSel.value = INS.sort;
     setInsTab("sessions", true);    // 显式切到「会话」子页签并立即 applyInsTab，先不改 URL
     var wasLoading = INS.loading;
     setView("insights");
@@ -4273,7 +4370,7 @@
     cal: null, calMonth: "", calPick: false, calPickYear: 0, calCache: {}, calLoading: "",
     beforeDay: null, pending: false,
     openSids: {}, restoreScroll: 0,
-    msgQuery: "", msgAny: false, msgData: null, msgLoading: false, msgSeq: 0, msgRetry: null, msgRetryN: 0
+    msgQuery: "", msgAny: false, msgMerge: true, msgExpanded: {}, msgData: null, msgLoading: false, msgSeq: 0, msgRetry: null, msgRetryN: 0
   };
   var TALLY_DEFAULT = 5;
   var COMP_COLORS = ["var(--ins-c1)", "var(--ins-c2)", "var(--ins-c3)", "var(--ins-c4)",
@@ -5375,6 +5472,7 @@
     else p.set("days", String(INS.days || 7));
     if (INS.uid) p.set("uid", INS.uid);
     if (INS.msgAny) p.set("any", "1");
+    p.set("merge", INS.msgMerge !== false ? "1" : "0");
     p.set("limit", "40");
     p.set("per_session", "3");
     return "/api/insights/search?" + p.toString();
@@ -5419,16 +5517,27 @@
     });
   }
 
+  function msgMatchesHtml(sid, matches, terms) {
+    return (matches || []).map(function (m) {
+      return '<button type="button" class="msg-res-hit" data-msg-open="' + esc(sid) + '" data-msg-idx="' + m.idx + '" title="在「查看会话」中定位到这条消息">' +
+        '<div class="msg-res-hit-meta"><span>' + (m.role === "user" ? "我" : "助手") + "</span><span>" + esc(fmtMsgTs(m.ts)) + "</span></div>" +
+        '<div class="msg-res-snip">' + hlTerms(m.snippet || "", terms) + "</div></button>";
+    }).join("");
+  }
+
   function renderMsgResults(d) {
     var box = $("#insMsgResults");
     if (!box) return;
     box.hidden = false;
     var terms = d.terms || [];
     var idx = d.index || {};
-    var head = '<div class="msg-res-head-line"><span>「' + esc(d.query) + "」命中 " + (d.total_hits || 0) +
-      " 条，涉及 " + (d.sessions_total || 0) + " 个会话" +
+    var mergedOn = !!d.merge_dup;
+    var countTxt = mergedOn
+      ? " 条 · 原始命中 " + (d.sessions_total || 0) + " 个会话，合并为 " + (d.merged_sessions_total || 0) + " 组"
+      : " 条，涉及 " + (d.sessions_total || 0) + " 个会话";
+    var head = '<div class="msg-res-head-line"><span>「' + esc(d.query) + "」命中 " + (d.total_hits || 0) + countTxt +
       (d.truncated ? "（命中较多，仅按最近 4000 条聚合）" : "") + "</span>" +
-      "<span>" + (idx.running ? "索引后台更新中，结果稍后可能补齐…" : "") + "</span></div>";
+      "<span>" + (idx.running ? "索引后台更新中，结果稍后可能补齐…" : (mergedOn ? "已开启合并相同对话（源本优先）" : "")) + "</span></div>";
     var list = d.sessions || [];
     if (!list.length) {
       var empty = "没有找到包含这些关键词的对话。";
@@ -5437,20 +5546,43 @@
       return;
     }
     box.innerHTML = head + list.map(function (s) {
-      var hits = (s.matches || []).map(function (m) {
-        return '<button type="button" class="msg-res-hit" data-msg-open="' + esc(s.id) + '" data-msg-idx="' + m.idx + '" title="在「查看会话」中定位到这条消息">' +
-          '<div class="msg-res-hit-meta"><span>' + (m.role === "user" ? "我" : "助手") + "</span><span>" + esc(fmtMsgTs(m.ts)) + "</span></div>" +
-          '<div class="msg-res-snip">' + hlTerms(m.snippet || "", terms) + "</div></button>";
-      }).join("");
+      var key = String(s.id || "");
+      var copies = s.copies || [];
+      var copyCount = Number(s.copy_count || copies.length || 0);
+      var expanded = !!INS.msgExpanded[key];
+      var hits = msgMatchesHtml(s.id, s.matches, terms);
       var shown = (s.matches || []).length;
       var more = s.hits > shown ? '<div class="msg-res-more">共命中 ' + s.hits + " 条，仅展示最近 " + shown + " 条；点「查看会话」可在会话内查找全部。</div>" : "";
+      var toggleBtn = copyCount > 0
+        ? '<button type="button" class="btn small ghost ins-fam-toggle msg-copies-btn' + (expanded ? " is-on" : "") + '" data-msg-copies="' + esc(key) + '" aria-expanded="' + (expanded ? "true" : "false") + '">' +
+          (expanded ? "收起副本" : ("展开 " + copyCount + " 个副本")) + "</button>"
+        : "";
+      var ownerBadge = copyCount > 0
+        ? '<span class="msg-owner-badge" title="合并组代表：优先显示源本（原始来源）">' + esc(s.group_label || (s.is_owner ? "源本" : "合并代表")) + "</span>"
+        : "";
+      var copiesHtml = "";
+      if (copyCount > 0 && expanded) {
+        var itemsHtml = copies.map(function (c) {
+          var cm = msgMatchesHtml(c.id, c.matches, terms);
+          return '<div class="msg-copy-item">' +
+            '<div class="msg-copy-head">' +
+            '<span class="msg-copy-label">副本</span>' +
+            (c.account ? "<em>" + esc(c.account) + "</em>" : "") +
+            (c.workspace ? '<span class="tag">' + esc(c.workspace) + "</span>" : "") +
+            '<span class="tag">命中 ' + (c.hits || 0) + "</span>" +
+            '<button type="button" class="ins-view-btn" data-msg-view="' + esc(c.id) + '">查看此副本</button></div>' +
+            (cm || '<div class="msg-res-more">该副本在这些片段中没有独立差异；点「查看此副本」可查看完整内容。</div>') +
+            "</div>";
+        }).join("");
+        copiesHtml = '<div class="msg-copies"><div class="msg-copies-title">已折叠的 ' + copyCount + " 个副本（点开可直接查看任一副本或其命中片段）：</div>" + itemsHtml + "</div>";
+      }
       return '<div class="msg-res">' +
-        '<div class="msg-res-title"><span>' + hlTerms(s.title || "(无标题)", terms) + "</span>" +
+        '<div class="msg-res-title"><span>' + hlTerms(s.title || "(无标题)", terms) + "</span>" + ownerBadge +
         (s.account ? "<em>" + esc(s.account) + "</em>" : "") +
         (s.workspace ? '<span class="tag">' + esc(s.workspace) + "</span>" : "") +
-        '<span class="tag">命中 ' + s.hits + "</span>" +
+        '<span class="tag">命中 ' + s.hits + "</span>" + toggleBtn +
         '<button type="button" class="ins-view-btn" data-msg-view="' + esc(s.id) + '">查看会话</button></div>' +
-        hits + more + "</div>";
+        hits + more + copiesHtml + "</div>";
     }).join("");
   }
 
@@ -5843,6 +5975,16 @@
     }
     var insView = t.closest("[data-ins-view]");
     if (insView) { ev.stopPropagation(); openSessionViewer(insView.getAttribute("data-ins-view")); return; }
+    var msgCopiesBtn = t.closest("[data-msg-copies]");
+    if (msgCopiesBtn) {
+      var mkKey = msgCopiesBtn.getAttribute("data-msg-copies") || "";
+      if (mkKey) {
+        if (INS.msgExpanded[mkKey]) delete INS.msgExpanded[mkKey];
+        else INS.msgExpanded[mkKey] = true;
+      }
+      if (INS.msgData) renderMsgResults(INS.msgData);
+      return;
+    }
     var msgOpen = t.closest("[data-msg-open]");
     if (msgOpen) {
       var midx = msgOpen.getAttribute("data-msg-idx");
@@ -5975,6 +6117,20 @@
       if (csid) {
         if (card.classList.contains("open")) INS.openSids[csid] = true;
         else delete INS.openSids[csid];
+        var boxC = $("#insCards");
+        if (boxC) {
+          var olds = boxC.querySelectorAll(".ins-card.focus");
+          for (var oi = 0; oi < olds.length; oi++) if (olds[oi] !== card) olds[oi].classList.remove("focus");
+        }
+        if (card.classList.contains("open")) {
+          card.classList.add("focus");
+          INS.sid = csid;
+        } else {
+          card.classList.remove("focus");
+          if (INS.sid === csid) INS.sid = "";
+        }
+        INS.focus = "";
+        INS._autoPageSid = csid;
         insSaveView();
       }
       return;
@@ -6138,6 +6294,20 @@
       INS.msgAny = !!ma.checked;
       if ((INS.msgQuery || "").trim()) { INS.msgRetryN = 0; runMsgSearch(); }
     });
+    var im = $("#insMsgMerge");
+    if (im) {
+      try {
+        if (localStorage.getItem("wbt-ins-msg-merge") === "0") INS.msgMerge = false;
+      } catch (e) {}
+      im.checked = INS.msgMerge !== false;
+      im.addEventListener("change", function () {
+        INS.msgMerge = !!im.checked;
+        INS.msgExpanded = {};
+        try { localStorage.setItem("wbt-ins-msg-merge", INS.msgMerge ? "1" : "0"); } catch (e) {}
+        var qv = (INS.msgQuery || ($("#insMsgSearch") && $("#insMsgSearch").value) || "").trim();
+        if (qv) { INS.msgRetryN = 0; runMsgSearch(); }
+      });
+    }
     var sf = $("#sessFindInput");
     if (sf) sf.addEventListener("input", function () {
       if (SESS.findTimer) clearTimeout(SESS.findTimer);

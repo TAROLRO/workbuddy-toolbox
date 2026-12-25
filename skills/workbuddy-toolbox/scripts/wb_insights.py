@@ -1307,8 +1307,9 @@ def _query_impl(days=7, uid=None, day=None, skill=None, tool=None, cmd=None, sea
     全局日期范围：all_dates（全部记录） > 显式 start/end > month(YYYY-MM) > day(YYYY-MM-DD) > days 预设。
     cal_month：月历热力图要展示的月份（默认取范围结束日所在月）。
 
-    sid：聚焦某个会话。命中时它的卡片一定出现在 sessions 第一位并带 "focus": true，
-    即使它不在当前日期 / 账号 / 技能工具命令筛选内，或被 limit 截断。
+    sid：定位某个会话。保证它出现在 sessions 中并带 "focus": true（超出 limit 截断或不在当前
+    日期/筛选范围内也会补入），但不强制排到第一位，而是落在当前 sort 排序方式对应的正常位置，
+    由前端翻到它所在页并滚动高亮。
     """
     today = date.today()
     s = _parse_ymd(start) if start else None
@@ -1578,15 +1579,31 @@ def _query_impl(days=7, uid=None, day=None, skill=None, tool=None, cmd=None, sea
     else:
         cards.sort(key=lambda c: -c["last_ts"])
 
-    # sid 聚焦：不受日期 / 账号 / 技能工具命令 / 搜索 / limit 影响，固定排第一位
-    sessions_out = cards[:max(1, min(int(limit or 120), 400))]
-    if focus_sid and focus_rows:
-        fagg = _new_session_agg()
-        for r in focus_rows:
-            _fold_session_row(fagg, r)
-        fcard = _session_card(focus_sid, fagg, meta, fmeta, labels)
-        fcard["focus"] = True
-        sessions_out = [fcard] + [c for c in sessions_out if c["id"] != focus_sid]
+    # sid 定位：包含目标会话但不强制置顶，保持当前 sort 排序方式的自然位置（前端翻页+滚动+高亮）
+    lim = max(1, min(int(limit or 120), 400))
+    sessions_out = cards[:lim]
+    if focus_sid:
+        found_card = next((c for c in cards if str(c.get("id")) == focus_sid), None)
+        if found_card is not None:
+            found_card["focus"] = True
+            if not any(str(c.get("id")) == focus_sid for c in sessions_out):
+                sessions_out.append(found_card)
+        elif focus_rows:
+            fagg = _new_session_agg()
+            for r in focus_rows:
+                _fold_session_row(fagg, r)
+            fcard = _session_card(focus_sid, fagg, meta, fmeta, labels)
+            fcard["focus"] = True
+            fcard["out_of_scope"] = True
+            sessions_out.append(fcard)
+            if sort == "tokens":
+                sessions_out.sort(key=lambda c: -float(c.get("tokens") or 0))
+            elif sort == "context":
+                sessions_out.sort(key=lambda c: -float(c.get("ctx_tokens") or 0))
+            elif sort == "credits":
+                sessions_out.sort(key=lambda c: -float(c.get("credits") or 0))
+            else:
+                sessions_out.sort(key=lambda c: -float(c.get("last_ts") or 0))
 
     _attach_family_info(sessions_out, meta)
 
@@ -1719,13 +1736,47 @@ def _search_range_ms(days=0, start=None, end=None, all_dates=False):
     return lo, hi
 
 
+def _pick_search_group_rep(members):
+    """从同一合并组的命中会话中挑出代表卡：源本优先（与洞察「合并相同对话」口径一致）。"""
+    if not members:
+        return None
+    for m in members:
+        rps = str(m.get("merge_rep_sid") or "")
+        if rps and str(m.get("id")) == rps:
+            return m
+    for m in members:
+        if m.get("is_owner") or (m.get("origin_sid") and str(m.get("id")) == str(m.get("origin_sid"))):
+            return m
+    for m in members:
+        if not m.get("is_clone"):
+            return m
+    return members[0]
+
+
+def _compact_copy_card(m):
+    return {
+        "id": m.get("id"),
+        "title": m.get("title"),
+        "workspace": m.get("workspace", ""),
+        "uid": m.get("uid", ""),
+        "account": m.get("account", ""),
+        "hits": m.get("hits", 0),
+        "last_ts": m.get("last_ts", 0),
+        "matches": m.get("matches") or [],
+        "is_owner": bool(m.get("is_owner")),
+        "is_clone": bool(m.get("is_clone")),
+    }
+
+
 def search_messages(query, uid=None, days=0, start=None, end=None, all_dates=False,
                     role=None, limit=60, per_session=3, any_term=False, sid=None,
-                    account_labels=None):
+                    account_labels=None, merge_dup=False):
     """跨账号检索对话正文（用户 / 助手可见文本）。
 
     - 关键词按空白切分，默认全部命中（AND）；any_term=True 时任一命中（OR）。
     - 结果按会话聚合，每个会话返回最近 per_session 条命中片段；按最近命中时间倒序。
+    - merge_dup=True 时把同源纯拷贝副本 / 相同分支（及高置信完全相同片段副本）合并成一张卡，
+      代表卡源本优先，其余命中副本放在 copies 里供前端「展开副本」查看；limit 作用于合并后的卡片数。
     """
     raw_q = str(query or "").strip()
     terms = [t for t in re.split(r"\s+", raw_q) if t][:8]
@@ -1791,12 +1842,15 @@ def search_messages(query, uid=None, days=0, start=None, end=None, all_dates=Fal
                 "snippet": _search_snippet(text or "", term) or (text or "")[:180],
             })
 
-    sessions = []
-    for msid in order:
+    lim = max(1, min(int(limit or 60), 300))
+    cand_cap = lim if not merge_dup else min(len(order), max(lim * 5, 200))
+
+    pool_cards = []
+    for msid in order[:cand_cap]:
         g = groups[msid]
         m = meta.get(msid) or {}
         cwd = m.get("cwd") or ""
-        sessions.append({
+        pool_cards.append({
             "id": msid,
             "title": m.get("title") or "(无标题)",
             "workspace": os.path.basename(cwd.replace("\\", "/")) if cwd else "",
@@ -1807,14 +1861,80 @@ def search_messages(query, uid=None, days=0, start=None, end=None, all_dates=Fal
             "last_ts": g["matches"][0]["ts"] if g["matches"] else 0,
             "matches": g["matches"],
         })
-        if len(sessions) >= max(1, min(int(limit or 60), 300)):
-            break
+
+    sessions = pool_cards
+    merged_total = len(pool_cards)
+    if merge_dup:
+        try:
+            _attach_family_info(pool_cards, meta)
+        except Exception:
+            for c in pool_cards:
+                c.setdefault("merge_key", "")
+        by_key = {}
+        key_order = []
+        csig_buckets = {}
+        for idx, c in enumerate(pool_cards):
+            mk = str(c.get("merge_key") or "")
+            if mk:
+                gk = "mk:" + mk
+            else:
+                # 血缘未覆盖时的保守兜底：同标题 + 命中数一致 + 非空片段完全相同，才视为同一份拷贝
+                snips = tuple((str(x.get("role") or ""), str(x.get("snippet") or "")) for x in (c.get("matches") or []))
+                has_substantial = any(len(s[1]) >= 24 for s in snips)
+                if has_substantial and c.get("title") and not sid:
+                    raw_sig = "%s\x1f%s\x1f%s" % (c.get("title"), int(c.get("hits") or 0), repr(snips))
+                    sig = hashlib.sha1(raw_sig.encode("utf-8")).hexdigest()[:20]
+                    gk = "cs:" + sig
+                    csig_buckets.setdefault(gk, []).append(c)
+                else:
+                    gk = "solo:%d" % idx
+            if gk not in by_key:
+                by_key[gk] = []
+                key_order.append(gk)
+            by_key[gk].append(c)
+
+        groups_out = []
+        for gk in key_order:
+            members = by_key[gk]
+            if gk.startswith("cs:") and len(members) < 2:
+                members = [members[0]]
+            if len(members) == 1:
+                rep = members[0]
+                rep_out = dict(rep)
+                rep_out["copy_count"] = 0
+                rep_out["copies"] = []
+                groups_out.append((max(int(m.get("last_ts") or 0) for m in members), rep_out))
+                continue
+            rep = _pick_search_group_rep(members)
+            copies = [_compact_copy_card(m) for m in members if str(m.get("id")) != str(rep.get("id"))]
+            rep_out = dict(rep)
+            rep_out["copies"] = copies
+            rep_out["copy_count"] = len(copies)
+            if rep.get("is_owner") or rep.get("copy_state") == "origin":
+                glabel = "源本"
+            elif rep.get("merge_owner_label") == "相同分支":
+                glabel = "相同分支"
+            else:
+                glabel = "合并代表"
+            rep_out["group_label"] = glabel
+            # 合并组内各副本的命中可能互补：代表卡展示代表自身的片段，同时给出组内最大命中数参考
+            groups_out.append((max(int(m.get("last_ts") or 0) for m in members), rep_out))
+
+        groups_out.sort(key=lambda item: -item[0])
+        sessions = [item[1] for item in groups_out[:lim]]
+        merged_total = len(groups_out)
+    else:
+        sessions = pool_cards[:lim]
+
     return {
         "ok": True, "query": raw_q, "terms": terms, "any": bool(any_term),
         "role": role if role in ("user", "assistant") else "",
         "range": {"start_ms": lo, "end_ms": hi},
         "total_hits": int(total_hits), "sessions": sessions,
-        "sessions_total": len(order), "scanned": int(scanned),
+        "sessions_total": len(order),
+        "merged_sessions_total": int(merged_total) if merge_dup else len(sessions),
+        "merge_dup": bool(merge_dup),
+        "scanned": int(scanned),
         "truncated": len(rows) >= 4000,
         "index": dict(index_status()),
     }
