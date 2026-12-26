@@ -788,7 +788,7 @@
     opts = opts || {};
     var B = bridge();
     if (!B || typeof B.postAction !== "function") {
-      toast("服务连接未就绪，请稍后再试", "error");
+      toast("服务连接未就绪，请稍后再试", "err");
       return Promise.resolve(null);
     }
     var key = opts.key || (payload.action + (payload.to_uids ? ":" + payload.to_uids.join(",") : "") + (payload.target_uids ? ":" + payload.target_uids.join(",") : ""));
@@ -799,16 +799,17 @@
 
     return Promise.resolve(B.postAction(payload)).then(function (r) {
       if (!r || r.ok !== true) {
-        var msg = (r && r.error && r.error.message) || (r && r.message) || "操作未完成";
-        toast(msg, "error");
+        var msg = (r && r.error && r.error.message) || (r && r.report) || (r && r.message) || "操作未完成";
+        toast(msg, "err");
         return r;
       }
-      if (!opts.silentToast) toast(r.report || opts.okText || "已完成", "ok");
+      var hasErrs = !!(r.errors && r.errors.length);
+      if (!opts.silentToast) toast(r.report || opts.okText || "已完成", hasErrs ? "warn" : "ok");
       var crHint = r.client_restart_hint || (r.setup && r.setup.fill && r.setup.fill.client_restart_hint) || "";
       if (crHint) setTimeout(function () { toast(crHint, "warn"); }, 450);
-      return loadAndRefresh().then(function () { return r; });
+      return loadAndRefresh().then(function () { return r; }, function () { return r; });
     }).catch(function (e) {
-      toast((e && e.message) ? e.message : "操作请求失败，请重试", "error");
+      toast((e && e.message) ? e.message : "操作请求失败，请重试", "err");
       return null;
     }).then(function (r) {
       delete pendingKeys[key];
@@ -822,9 +823,9 @@
     closeInherit();
     var S = window.WBTSettings;
     if (S && typeof S.openGuide === "function") {
-      try { S.openGuide(); } catch (e) { toast("配置向导打开失败，请稍后再试", "error"); }
+      try { S.openGuide(); } catch (e) { toast("配置向导打开失败，请稍后再试", "err"); }
     } else {
-      toast("配置向导尚未加载完成，请稍候再试", "error");
+      toast("配置向导尚未加载完成，请稍候再试", "err");
     }
   }
 
@@ -931,7 +932,7 @@
       inheritCandidates(d0).forEach(function (a) {
         if (inhState.selected[String(a.uid)]) uids.push(a.uid);
       });
-      if (!uids.length) { toast("请先勾选至少 1 个要加入共享圈的账号", "error"); return; }
+      if (!uids.length) { toast("请先勾选至少 1 个要加入共享圈的账号", "err"); return; }
       doAction({
         action: "share_inherit_apply",
         target_uids: uids,

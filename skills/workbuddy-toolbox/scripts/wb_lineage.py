@@ -2667,6 +2667,7 @@ def _build_plan(spec, compute_gates=True):
         edge_blocked_any = False
         ask_blocked_any = False
         missing_any = False
+        transcript_missing_any = False
         group_names_lookup = _group_names_for_sids(selected_ids)
 
         for src_sid in selected_ids:
@@ -2723,6 +2724,11 @@ def _build_plan(spec, compute_gates=True):
                 status, status_label = "already_in_target", "已在目标账号"
                 planned_action, decision, executable = "skip", "skip", False
                 reason = "源会话当前已属于目标账号，无需重复写入"
+            elif (src.get("transport") or "local") == "local" and not fpath:
+                status, status_label = "transcript_missing", "本地转录文件缺失"
+                planned_action, decision, executable, blocked = "blocked", None, False, True
+                transcript_missing_any = True
+                reason = "未找到该会话的本地 JSONL 转录文件，无法复制或迁移"
             else:
                 t_fam = target_by_lid.get(lid) or []
                 t_infos = []
@@ -2889,6 +2895,8 @@ def _build_plan(spec, compute_gates=True):
             block_reasons.append("存在尚未决定的冲突处理方式（ask），请逐项选择并存或跳过")
         if missing_any:
             block_reasons.append("所选会话中包含不存在或已删除的会话，请刷新列表后重新选择")
+        if transcript_missing_any:
+            block_reasons.append("所选会话中包含本地 JSONL 转录文件缺失的会话，无法复制或迁移")
 
         if compute_gates:
             ok_lock, err_lock = _test_db_lock()
@@ -2919,11 +2927,12 @@ def _build_plan(spec, compute_gates=True):
                       "warn": False, "label": "已选择 %d 个会话，可执行写入 %d 个" % (summary["selected"], summary["execute"])})
 
         if summary["execute"] == 0 and not summary["blocked_items"]:
+            # 「没有新内容/全部已存在」属于正常无操作而非预检阻断，避免 strict=True 调用方收到异常报错。
             if summary["identical_skip"] or summary["skip"]:
                 n_sk = summary["skip"]
-                block_reasons.append("没有需要写入的新内容（%d 个相同副本已跳过，其余项无需写入）" % n_sk)
+                warnings.append("没有需要写入的新内容（%d 个相同副本已跳过，其余项无需写入）" % n_sk)
             else:
-                block_reasons.append("所选会话均无需写入（云端跳过或已在目标账号）")
+                warnings.append("所选会话均无需写入（云端跳过或已在目标账号）")
 
         blocked = bool(block_reasons)
         draft_token = hashlib.sha256(
@@ -3044,6 +3053,91 @@ def _cleanup_staging(st_list):
                 _move_to_recycle(p, "quarantine-staging")
 
 
+def _discard_staging_files(st_list):
+    """丢弃本批未提交的暂存文件（源文件完好，直接清理不占用隔离区空间）。"""
+    for st in st_list or []:
+        for key in ("stage_jsonl", "stage_dir"):
+            p = st.get(key)
+            try:
+                if p and os.path.exists(p):
+                    if os.path.isdir(p):
+                        shutil.rmtree(p, ignore_errors=True)
+                    else:
+                        os.remove(p)
+            except OSError:
+                pass
+
+
+def _purge_uncommitted_aliases(created_alias_sids):
+    """清理预检准备阶段写入、但最终未落到 workbuddy.db 的孤儿 family_alias 别名。"""
+    sids = _uniq([s for s in (created_alias_sids or []) if s])
+    if not sids:
+        return
+    existing = set()
+    try:
+        con_w = _open_workbuddy_ro()
+        try:
+            for i in range(0, len(sids), 400):
+                chunk = sids[i:i + 400]
+                ph = ",".join("?" * len(chunk))
+                for r in con_w.execute("SELECT id FROM sessions WHERE id IN (%s)" % ph, chunk).fetchall():
+                    existing.add(r[0])
+        finally:
+            con_w.close()
+    except Exception:
+        # 无法确认目标库状态时宁可不删，绝不误删已落库会话的别名。
+        return
+    to_del = [s for s in sids if s not in existing]
+    if not to_del:
+        return
+    con_l = _open_lineage(True)
+    try:
+        con_l.execute("BEGIN IMMEDIATE")
+        for i in range(0, len(to_del), 400):
+            chunk = to_del[i:i + 400]
+            ph = ",".join("?" * len(chunk))
+            con_l.execute("DELETE FROM family_alias WHERE sid IN (%s)" % ph, chunk)
+        con_l.execute("COMMIT")
+    except Exception:
+        with contextlib.suppress(Exception):
+            con_l.execute("ROLLBACK")
+    finally:
+        con_l.close()
+
+
+def _abort_uncommitted_prep(st_list, created_alias_sids):
+    _discard_staging_files(st_list)
+    _purge_uncommitted_aliases(created_alias_sids)
+
+
+def _cleanup_quarantine_staging(max_age_days=7):
+    """清理隔离暂存区中超过保留期（默认 7 天）的历史失败暂存垃圾。"""
+    qdir = os.path.join(data_dir(), "recycle", "quarantine-staging")
+    if not os.path.isdir(qdir):
+        return 0
+    cutoff = time.time() - max(1, int(max_age_days)) * 86400
+    removed = 0
+    try:
+        names = os.listdir(qdir)
+    except OSError:
+        return 0
+    for name in names:
+        if not (name.endswith(".tmp") or name.startswith(".wbt-stagedir-")):
+            continue
+        p = os.path.join(qdir, name)
+        try:
+            if os.path.getmtime(p) > cutoff:
+                continue
+            if os.path.isdir(p):
+                shutil.rmtree(p, ignore_errors=True)
+            else:
+                os.remove(p)
+            removed += 1
+        except OSError:
+            pass
+    return removed
+
+
 def _insert_op_batch_rows(con_l, op_id, kind, mode, spec, plan, exec_entries, skipped_items, stamp, now_iso_v):
     from_uid = spec.get("from_uid") or plan.get("from_uid")
     con_l.execute("BEGIN IMMEDIATE")
@@ -3138,6 +3232,10 @@ def execute_transfer(spec):
         finally:
             con_l.close()
 
+        # 顺带清理超过保留期的历史隔离暂存垃圾（失败不影响主流程）。
+        with contextlib.suppress(Exception):
+            _cleanup_quarantine_staging()
+
         # 锁内重跑 planner（不取非递归锁，DB 写锁由下方 BEGIN IMMEDIATE 保证）。
         plan = _build_plan(spec, compute_gates=False)
         strict = spec.get("strict", True)
@@ -3182,6 +3280,7 @@ def execute_transfer(spec):
 
         exec_entries = []
         st_list = []
+        created_alias_sids = []
         try:
             for idx, it in enumerate(exec_items):
                 imode = it["planned_action"]
@@ -3251,6 +3350,9 @@ def execute_transfer(spec):
                 # 先把 src/new 两个 sid 都纳入家族别名，再算源 hash（防 Issue #49）。
                 con_l = _open_lineage(True)
                 try:
+                    if action in ("copy", "overwrite_clone") and new_sid:
+                        if not con_l.execute("SELECT 1 FROM family_alias WHERE sid=?", (new_sid,)).fetchone():
+                            created_alias_sids.append(new_sid)
                     _register_alias(con_l, it["src_sid"], lid)
                     if action in ("copy", "overwrite_clone") and new_sid:
                         _register_alias(con_l, new_sid, lid)
@@ -3261,7 +3363,7 @@ def execute_transfer(spec):
                 pre_hash = ch
                 exp_hashes = spec.get("expected_hashes") or {}
                 if it["src_sid"] in exp_hashes and exp_hashes[it["src_sid"]] != pre_hash:
-                    _cleanup_staging(st_list)
+                    _abort_uncommitted_prep(st_list, created_alias_sids)
                     _raise("SESSION_CHANGED", "会话 %s 内容指纹与预检预期不一致（迁移期间有新对话），已取消本批写入" % it["src_sid"][:16])
 
                 pre_row = {
@@ -3299,7 +3401,7 @@ def execute_transfer(spec):
                     entry["overwrite_downgraded"] = False
                 exec_entries.append(entry)
         except Exception:
-            _cleanup_staging(st_list)
+            _abort_uncommitted_prep(st_list, created_alias_sids)
             raise
 
         # 数据库备份放在 BEGIN IMMEDIATE 之前。
@@ -3307,13 +3409,16 @@ def execute_transfer(spec):
         try:
             _backup_db_to(backup_path)
         except Exception as e:
-            _cleanup_staging(st_list)
+            _abort_uncommitted_prep(st_list, created_alias_sids)
             _raise("BACKUP_FAILED", "数据库备份失败，已取消本批迁移（0 写入）：%s" % e)
 
         con_l = _open_lineage(True)
         try:
             _insert_op_batch_rows(con_l, op_id, kind, spec.get("mode") or plan.get("mode") or "copy",
                                   spec, plan, exec_entries, skipped_plan_items, stamp, now_iso_v)
+        except Exception:
+            _abort_uncommitted_prep(st_list, created_alias_sids)
+            raise
         finally:
             con_l.close()
 
@@ -3508,7 +3613,7 @@ def execute_transfer(spec):
                 for fp in placed_files:
                     if os.path.exists(fp):
                         _move_to_recycle(fp, os.path.join(op_id, "failed-rollback"))
-                _cleanup_staging(st_list)
+                _abort_uncommitted_prep(st_list, created_alias_sids)
                 for e in exec_entries:
                     if e["action"] == "overwrite_clone" and e["files"].get("backup_jsonl") and os.path.isfile(e["files"]["backup_jsonl"]):
                         try:
@@ -3522,6 +3627,10 @@ def execute_transfer(spec):
                 summ = {"error": str(ex), "recoverable": not db_committed}
                 con_lf.execute("UPDATE op_batch SET status='failed', status_label=?, summary_json=? WHERE op_id=?",
                                ("写入失败（已回滚）" if not db_committed else "数据库已提交（后续补偿中）", _j(summ), op_id))
+                con_lf.commit()
+            except Exception:
+                with contextlib.suppress(Exception):
+                    con_lf.rollback()
             finally:
                 con_lf.close()
             if _is_tool_error(ex):
@@ -3738,13 +3847,25 @@ def execute_transfer(spec):
             con_l.close()
 
         manifest["warnings"] = warnings
-        _write_json_atomic(mpath, manifest)
-        con_l = _open_lineage(True)
+        # 注意：此处 workbuddy.db 已 COMMIT 成功，清单文件或收尾 UPDATE 异常绝不能向调用方抛错（否则会造成「报错但已写入」的假失败）。
         try:
-            con_l.execute("UPDATE op_batch SET manifest_path=? WHERE op_id=?", (mpath, op_id))
-            con_l.commit()
-        finally:
-            con_l.close()
+            _write_json_atomic(mpath, manifest)
+        except Exception as e:
+            warnings.append("迁移已提交成功，但迁移清单文件写入失败（不影响已写入对话及按批次回滚）：%s" % e)
+            manifest["warnings"] = warnings
+        try:
+            con_l = _open_lineage(True)
+            try:
+                con_l.execute("UPDATE op_batch SET manifest_path=?, warnings_json=? WHERE op_id=?",
+                              (mpath if os.path.isfile(mpath) else "", _j(warnings), op_id))
+                con_l.commit()
+            finally:
+                con_l.close()
+        except Exception as e:
+            warnings.append("更新批次清单索引失败（不影响已提交数据与回滚）：%s" % e)
+        # manifest_path 若未成功落盘则不在返回值中误导调用方去读不存在的文件。
+        manifest_on_disk = os.path.isfile(mpath)
+        resp_manifest_path = mpath if manifest_on_disk else ""
 
         result_str = "COPIED" if (copied_n and not moved_n) else ("MIGRATED" if moved_n and not copied_n else "TRANSFER_DONE")
         report = ("已复制 %d 个对话（源保留），已移动 %d 个对话（源归属已变），跳过 %d 个；备份：%s%s" % (
@@ -3756,7 +3877,7 @@ def execute_transfer(spec):
             "moved": moved_n, "copied": copied_n, "skipped": len(skipped_plan_items),
             "written": written_n, "summary": plan.get("summary"),
             "items": manifest["items"], "warnings": warnings,
-            "manifest": mpath, "manifest_path": mpath, "manifest_data": manifest,
+            "manifest": resp_manifest_path, "manifest_path": resp_manifest_path, "manifest_data": manifest,
             "db_backup": backup_path, "from": manifest["from"], "to": manifest["to"],
             "options": manifest["options"],
             "spaces_changed": spaces_changed, "client_restart_hint": client_restart_hint,
@@ -3945,6 +4066,30 @@ def _op_items_for_batch(con_l, b):
     return out
 
 
+def _is_subpath(target_real, root_real):
+    try:
+        t = os.path.normcase(os.path.realpath(target_real))
+        r = os.path.normcase(os.path.realpath(root_real))
+        if t == r:
+            return True
+        return os.path.commonpath([t, r]) == r
+    except (ValueError, OSError):
+        return False
+
+
+def _assert_manifest_path_allowed(mpath):
+    """迁移清单仅允许位于工具箱 backups 目录根下的 migrate-*.json，拒绝任意路径清单。"""
+    if not mpath or not isinstance(mpath, str):
+        _raise("BAD_MANIFEST", "迁移清单路径为空或格式无效")
+    ap = os.path.abspath(mpath)
+    rp = os.path.realpath(ap)
+    rb = os.path.realpath(backups_dir())
+    base = os.path.basename(rp)
+    if os.path.dirname(rp) != rb or not (base.startswith("migrate-") and base.endswith(".json")):
+        _raise("BAD_MANIFEST", "出于安全考虑，仅允许回滚工具箱备份目录内的迁移清单（backups/migrate-*.json）")
+    return ap
+
+
 def _resolve_rollback_source(ref):
     ref = ref or {}
     con_l = _open_lineage(True)
@@ -3958,7 +4103,7 @@ def _resolve_rollback_source(ref):
         mpath = ref.get("manifest")
         m = None
         if mpath:
-            mpath = os.path.abspath(mpath)
+            mpath = _assert_manifest_path_allowed(mpath)
             m = _read_json(mpath, None)
             if not isinstance(m, dict):
                 _raise("BAD_MANIFEST", "迁移清单不存在或格式无效：%s" % mpath)
@@ -3976,19 +4121,29 @@ def _resolve_rollback_source(ref):
                 for f in files:
                     mm = _read_json(f, None)
                     if isinstance(mm, dict) and not mm.get("rolled_back_at"):
-                        mpath, m = f, mm
+                        mpath, m = _assert_manifest_path_allowed(f), mm
                         break
         if b:
-            oid = b.get("op_id") or b.get("id")
             items = _op_items_for_batch(con_l, b)
-            if m is None and b.get("manifest_path"):
-                mpath = b["manifest_path"]
-                m = _read_json(mpath, {}) or {}
-            if not items and m.get("items"):
+            bm_path = b.get("manifest_path")
+            if m is None and bm_path and _is_subpath(bm_path, backups_dir()):
+                try:
+                    mpath = _assert_manifest_path_allowed(bm_path)
+                    m = _read_json(mpath, {}) or {}
+                except Exception:
+                    mpath, m = bm_path, {}
+            if not items and isinstance(m, dict) and m.get("items"):
                 items = list(m.get("items") or [])
             return "v3", b, items, m or {}, mpath or b.get("manifest_path")
         if m is None:
             _raise("NO_MANIFEST", "没有可回滚的迁移批次或清单")
+        # v3 或声明了 op_id 的清单必须在 op_batch 登记，绝不退化为信任 JSON 的 legacy 回滚。
+        try:
+            mver = int(m.get("version") or 0)
+        except (TypeError, ValueError):
+            mver = 0
+        if m.get("op_id") or mver >= 3:
+            _raise("BATCH_NOT_FOUND", "该清单声明了批次信息但未在本地数据库登记，已拒绝按旧清单回滚；请从批次列表按批次 ID 回滚")
         return "legacy", None, [], m, mpath
     finally:
         con_l.close()
@@ -4124,15 +4279,38 @@ def _restore_moved_pairs(moved_pairs):
                 pass
 
 
-def _restore_memory_connectors(m, warnings, to_uid):
-    """回滚记忆/连接器：先备份当前文件，再按 mtime 保守恢复；不硬删文件。"""
+def _restore_memory_connectors(m, warnings, to_uid, mpath=None):
+    """回滚记忆/连接器：先备份当前文件，再按 mtime 保守恢复；严格限制可写目录与备份来源目录。"""
     committed_ts = float(m.get("committed_ts") or 0) or _iso_to_ts(m.get("committed_at") or m.get("created_at"))
+    now_s = time.time()
+    file_mtime = None
+    if mpath and os.path.isfile(mpath):
+        try:
+            file_mtime = os.path.getmtime(mpath)
+        except OSError:
+            file_mtime = None
+    # committed_ts 来自清单本身，不可信时（未来时间或晚于清单落盘时间）回退到清单文件 mtime，防绕过 mtime 保护。
+    if file_mtime is not None and (not committed_ts or committed_ts > now_s + 60 or committed_ts > file_mtime + 5):
+        committed_ts = file_mtime
+    elif not committed_ts or committed_ts > now_s + 60:
+        committed_ts = now_s
+    mem_root = os.path.realpath(os.path.join(workbuddy_root(), "memory"))
+    conn_root = os.path.realpath(os.path.join(workbuddy_root(), "connectors"))
+    bak_root = os.path.realpath(backups_dir())
     stamp = _stamp()
     bdir = ensure_dir(os.path.join(backups_dir(), "pre-rollback-" + stamp))
 
     def _restore_one(target, backup, existed_before):
-        if not target:
+        if not target or not isinstance(target, str):
             return
+        t_real = os.path.realpath(target)
+        if not (_is_subpath(t_real, mem_root) or _is_subpath(t_real, conn_root)) or t_real in (mem_root, conn_root):
+            warnings.append("已拒绝越界恢复目标文件（不在记忆/连接器目录内）：%s" % target)
+            return
+        if backup:
+            if not isinstance(backup, str) or not _is_subpath(os.path.realpath(backup), bak_root):
+                warnings.append("已拒绝越界备份来源（不在工具箱备份目录内）：%s" % str(backup))
+                return
         try:
             if os.path.isfile(target) and committed_ts and os.path.getmtime(target) > committed_ts + 0.02:
                 # 仍先备份当前版本供用户追查。
@@ -4167,13 +4345,15 @@ def _restore_memory_connectors(m, warnings, to_uid):
             conn_recs.append(r)
     for rec in conn_recs:
         for item in rec.get("files") or []:
+            if not isinstance(item, dict):
+                continue
             fname = item.get("file")
+            if fname and (os.path.basename(str(fname)) != str(fname) or ".." in str(fname)):
+                warnings.append("已拒绝带路径分隔符的连接器文件名：%s" % str(fname))
+                continue
             target = item.get("target_file") or item.get("path")
             if not target and fname:
-                if os.path.isabs(fname):
-                    target = fname
-                else:
-                    target = os.path.join(workbuddy_root(), "connectors", to_uid or "", fname)
+                target = os.path.join(conn_root, str(to_uid or ""), str(fname))
             _restore_one(target, item.get("backup"), item.get("existed_before", True))
 
 
@@ -4186,9 +4366,13 @@ def _restore_cloud_mapping(cm_recs, reverted_sids, warnings):
             continue
         for db_rec in cm.get("dbs") or []:
             name = db_rec.get("name")
-            if not name:
+            if not name or not isinstance(name, str):
                 continue
-            matches = glob.glob(os.path.join(workbuddy_root(), name))
+            if os.path.basename(name) != name or not (name.startswith("edge-sync-mapping") and name.endswith(".db")):
+                warnings.append("已拒绝越界云端映射数据库名：%s" % name)
+                continue
+            matches = [p for p in glob.glob(os.path.join(workbuddy_root(), name))
+                       if os.path.dirname(os.path.realpath(p)) == os.path.realpath(workbuddy_root())]
             if not matches:
                 continue
             con = None
@@ -4220,7 +4404,7 @@ def _restore_cloud_mapping(cm_recs, reverted_sids, warnings):
                     con.close()
 
 
-def _rollback_spaces_automations(con_w, m, reverted_sids, from_uid, to_uid, warnings):
+def _rollback_spaces_automations(con_w, m, reverted_sids, from_uid, to_uid, warnings, legacy_ids=None):
     t_ms = now_ms()
     tables = _tables(con_w)
     spaces_rev = 0
@@ -4283,7 +4467,7 @@ def _rollback_spaces_automations(con_w, m, reverted_sids, from_uid, to_uid, warn
         if auto_items:
             for ai in auto_items:
                 if isinstance(ai, dict) and ai.get("id"):
-                    orig_owner = ai.get("owner_user_id") or ai.get("from_uid") or from_uid
+                    orig_owner = from_uid if legacy_ids is not None else (ai.get("owner_user_id") or ai.get("from_uid") or from_uid)
                     con_w.execute("UPDATE automations SET owner_user_id=? WHERE id=? AND owner_user_id=?",
                                   (orig_owner, ai["id"], to_uid))
         else:
@@ -4569,7 +4753,7 @@ def _rollback_v3(batch, items, m, mpath, dry_run):
 
     # 非 DB 文件回滚（仅当确有 revert 时恢复记忆/连接器与 mapping；copy 无 mapping）。
     if full_done or counters["reverted"] or counters["recycled"] or counters["conflict_copied"]:
-        _restore_memory_connectors(m, warnings, batch.get("to_uid") or m.get("to", {}).get("uid"))
+        _restore_memory_connectors(m, warnings, batch.get("to_uid") or (m.get("to") or {}).get("uid"), mpath=mpath)
         if any(p["item_action"] == "revert_move" for p in plan_items):
             cm_recs = []
             if isinstance(m.get("cloud_mapping"), dict):
@@ -4646,14 +4830,46 @@ def _rollback_result(ok, dry_run, report, counters, plan_items, oid, mpath, warn
     }
 
 
+def _legacy_preexisting_verified_sids(mpath, ids, from_uid, to_uid):
+    """在回填（backfill）之前查询 lineage_event 中已存在的迁移事件，确保只认早已被工具登记的旧清单迁移。"""
+    base = os.path.basename(mpath)
+    con_l = _open_lineage(True)
+    try:
+        verified = set()
+        for sid in ids:
+            ev_key = "manifest:%s:%s:move" % (base, sid)
+            row = con_l.execute(
+                "SELECT 1 FROM lineage_event WHERE event_key=? AND type='move' AND from_uid=? AND to_uid=? LIMIT 1",
+                (ev_key, from_uid, to_uid),
+            ).fetchone()
+            if row:
+                verified.add(sid)
+        return verified
+    finally:
+        con_l.close()
+
+
 def _rollback_legacy(m, mpath, dry_run):
+    mpath = _assert_manifest_path_allowed(mpath)
     from_uid = (m.get("from") or {}).get("uid")
     to_uid = (m.get("to") or {}).get("uid")
-    ids = list(m.get("session_ids") or [])
+    ids = _uniq([str(s) for s in (m.get("session_ids") or []) if s])
     if not from_uid or not to_uid or not ids:
         _raise("BAD_MANIFEST", "旧迁移清单缺少 from/to/session_ids：%s" % mpath)
+    if (m.get("mode") or "move") != "move" or (m.get("copied") and not m.get("moved")):
+        _raise("BAD_MANIFEST", "该清单为复制（copy）模式，旧格式直接回退会把副本改回源账号；请从批次列表按批次回滚以安全回收副本")
     if m.get("rolled_back_at") and not dry_run:
         _raise("ALREADY_ROLLED_BACK", "该迁移清单已回滚过：%s" % m["rolled_back_at"])
+
+    # 安全核验：仅允许回退在回填前已被 lineage_event 登记过、且归属方向与清单一一致的会话，
+    # 防止伪造/篡改 JSON 把目标账号的原生无关会话改到其它账号名下。
+    verified_sids = _legacy_preexisting_verified_sids(mpath, ids, from_uid, to_uid)
+    unverified = [s for s in ids if s not in verified_sids]
+    if unverified:
+        _raise("MANIFEST_ITEM_UNVERIFIED",
+               "有 %d 个会话不在该旧清单的历史迁移登记记录中（如 %s），为防止误改无关原生会话归属，已拒绝整批回滚；"
+               "请通过迁移批次列表（批次 ID）操作。" % (len(unverified), unverified[0][:12]))
+
     warnings = list(m.get("warnings") or [])
     con_w = _open_workbuddy_rw(15)
     reverted = 0
@@ -4670,7 +4886,6 @@ def _rollback_legacy(m, mpath, dry_run):
             con_w.execute("ROLLBACK")
             _raise("ROLLBACK_NO_MATCH",
                    "这些会话当前已不在目标账号（可能已被后续迁移移走），未回退任何空间/记忆/连接器，也未标记为已回滚")
-        matched = [r[0] for r in rows]
         if dry_run:
             con_w.execute("ROLLBACK")
             for r in rows:
@@ -4690,12 +4905,17 @@ def _rollback_legacy(m, mpath, dry_run):
         reverted_sids = [r[0] for r in con_w.execute(
             "SELECT id FROM sessions WHERE id IN (%s) AND user_id=?" % ph, ids + [from_uid]
         ).fetchall()]
-        sw_ids = m.get("switch_event_ids") or []
-        if sw_ids and "session_model_switch_events" in _tables(con_w):
+        sw_ids = [s for s in (m.get("switch_event_ids") or []) if isinstance(s, str)]
+        if sw_ids and "session_model_switch_events" in _tables(con_w) and reverted_sids:
+            # 仅回退与本次已核验回退会话相关且当前归属目标账号的模型切换事件
             phs = ",".join("?" * len(sw_ids))
-            con_w.execute("UPDATE session_model_switch_events SET user_id=? WHERE id IN (%s) AND user_id=?" % phs,
-                          [from_uid] + list(sw_ids) + [to_uid])
-        _rollback_spaces_automations(con_w, m, reverted_sids, from_uid, to_uid, warnings)
+            con_w.execute(
+                "UPDATE session_model_switch_events SET user_id=? WHERE id IN (%s) AND user_id=? AND "
+                "(session_id IN (%s) OR session_id IS NULL)" % (
+                    phs, ",".join("?" * len(reverted_sids))),
+                [from_uid] + list(sw_ids) + [to_uid] + list(reverted_sids),
+            )
+        _rollback_spaces_automations(con_w, m, reverted_sids, from_uid, to_uid, warnings, legacy_ids=ids)
         con_w.execute("COMMIT")
         for r in rows:
             plan_items.append({"sid": r[0], "dst_sid": None, "title": r[2] or r[1] or r[0],
@@ -4710,8 +4930,8 @@ def _rollback_legacy(m, mpath, dry_run):
     finally:
         con_w.close()
 
-    _restore_memory_connectors(m, warnings, to_uid)
-    _restore_cloud_mapping([m.get("cloud_mapping")], ids, warnings)
+    _restore_memory_connectors(m, warnings, to_uid, mpath=mpath)
+    _restore_cloud_mapping([m.get("cloud_mapping")], reverted_sids, warnings)
     rb_at = now_iso()
     m["rolled_back_at"] = rb_at
     m["rollback_summary"] = {"at": rb_at, "reverted": reverted, "partial": reverted < len(ids)}

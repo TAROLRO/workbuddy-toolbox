@@ -1301,7 +1301,8 @@ def calendar_data(month=None, uid=None):
 
 def _query_impl(days=7, uid=None, day=None, skill=None, tool=None, cmd=None, search=None,
                 sort="recent", limit=120, account_labels=None, sid=None,
-                start=None, end=None, month=None, cal_month=None, all_dates=False):
+                start=None, end=None, month=None, cal_month=None, all_dates=False,
+                include_deleted=False):
     """按范围与筛选条件聚合洞察数据。
 
     全局日期范围：all_dates（全部记录） > 显式 start/end > month(YYYY-MM) > day(YYYY-MM-DD) > days 预设。
@@ -1553,13 +1554,15 @@ def _query_impl(days=7, uid=None, day=None, skill=None, tool=None, cmd=None, sea
         tallies[name] = items
         tally_totals[name] = total
 
-    # 会话卡片
+    # 会话卡片（默认排除已在客户端软删的对话；积分/Token 历史总消耗仍保留在上方 KPI 以保证账目准确）
     q = (search or "").strip().lower()
     cards = []
     for sid, agg in per_session.items():
         if session_filter is not None and sid not in session_filter:
             continue
         m = meta.get(sid) or {}
+        if not include_deleted and m.get("deleted"):
+            continue
         fm = fmeta.get(sid) or {}
         if q:
             hay = " ".join([
@@ -1570,24 +1573,27 @@ def _query_impl(days=7, uid=None, day=None, skill=None, tool=None, cmd=None, sea
                 continue
         cards.append(_session_card(sid, agg, meta, fmeta, labels))
 
-    if sort == "tokens":
-        cards.sort(key=lambda c: -c["tokens"])
-    elif sort == "context":
-        cards.sort(key=lambda c: -c["ctx_tokens"])
-    elif sort == "credits":
-        cards.sort(key=lambda c: -c["credits"])
-    else:
-        cards.sort(key=lambda c: -c["last_ts"])
+    def _card_sort_key(c):
+        if sort == "tokens":
+            return -float(c.get("tokens") or 0)
+        if sort == "context":
+            return -float(c.get("ctx_tokens") or 0)
+        if sort == "credits":
+            return -float(c.get("credits") or 0)
+        return -float(c.get("last_ts") or 0)
+
+    cards.sort(key=_card_sort_key)
 
     # sid 定位：包含目标会话但不强制置顶，保持当前 sort 排序方式的自然位置（前端翻页+滚动+高亮）
     lim = max(1, min(int(limit or 120), 400))
     sessions_out = cards[:lim]
-    if focus_sid:
+    if focus_sid and (include_deleted or not (meta.get(focus_sid) or {}).get("deleted")):
         found_card = next((c for c in cards if str(c.get("id")) == focus_sid), None)
         if found_card is not None:
             found_card["focus"] = True
             if not any(str(c.get("id")) == focus_sid for c in sessions_out):
                 sessions_out.append(found_card)
+                sessions_out.sort(key=_card_sort_key)
         elif focus_rows:
             fagg = _new_session_agg()
             for r in focus_rows:
@@ -1596,14 +1602,7 @@ def _query_impl(days=7, uid=None, day=None, skill=None, tool=None, cmd=None, sea
             fcard["focus"] = True
             fcard["out_of_scope"] = True
             sessions_out.append(fcard)
-            if sort == "tokens":
-                sessions_out.sort(key=lambda c: -float(c.get("tokens") or 0))
-            elif sort == "context":
-                sessions_out.sort(key=lambda c: -float(c.get("ctx_tokens") or 0))
-            elif sort == "credits":
-                sessions_out.sort(key=lambda c: -float(c.get("credits") or 0))
-            else:
-                sessions_out.sort(key=lambda c: -float(c.get("last_ts") or 0))
+            sessions_out.sort(key=_card_sort_key)
 
     _attach_family_info(sessions_out, meta)
 
@@ -1646,7 +1645,8 @@ def _query_impl(days=7, uid=None, day=None, skill=None, tool=None, cmd=None, sea
 
 def query(days=7, uid=None, day=None, skill=None, tool=None, cmd=None, search=None,
           sort="recent", limit=120, account_labels=None, sid=None,
-          start=None, end=None, month=None, cal_month=None, all_dates=False):
+          start=None, end=None, month=None, cal_month=None, all_dates=False,
+          include_deleted=False):
     """带结果缓存的 query 包装：索引 epoch、今日日期与全部筛选参数共同决定键值。
 
     索引无变化时重复请求（15 秒轮询、来回切筛选/分页）直接返回缓存，毫秒级完成；
@@ -1662,7 +1662,7 @@ def query(days=7, uid=None, day=None, skill=None, tool=None, cmd=None, search=No
     key = (epoch, date.today().isoformat(), days, str(uid or ""), str(day or ""),
            str(skill or ""), str(tool or ""), str(cmd or ""), str(search or ""),
            str(sort or "recent"), lim, str(sid or ""), str(start or ""), str(end or ""),
-           str(month or ""), str(cal_month or ""), bool(all_dates), labels_key)
+           str(month or ""), str(cal_month or ""), bool(all_dates), bool(include_deleted), labels_key)
     now = time.time()
     with _QUERY_CACHE_LOCK:
         ent = _QUERY_CACHE.get(key)
@@ -1677,6 +1677,7 @@ def query(days=7, uid=None, day=None, skill=None, tool=None, cmd=None, search=No
         days=days, uid=uid, day=day, skill=skill, tool=tool, cmd=cmd, search=search,
         sort=sort, limit=limit, account_labels=account_labels, sid=sid,
         start=start, end=end, month=month, cal_month=cal_month, all_dates=all_dates,
+        include_deleted=include_deleted,
     )
     if isinstance(res, dict) and res.get("ok") is not False:
         with _QUERY_CACHE_LOCK:
@@ -1770,7 +1771,7 @@ def _compact_copy_card(m):
 
 def search_messages(query, uid=None, days=0, start=None, end=None, all_dates=False,
                     role=None, limit=60, per_session=3, any_term=False, sid=None,
-                    account_labels=None, merge_dup=False):
+                    account_labels=None, merge_dup=False, include_deleted=False):
     """跨账号检索对话正文（用户 / 助手可见文本）。
 
     - 关键词按空白切分，默认全部命中（AND）；any_term=True 时任一命中（OR）。
@@ -1799,6 +1800,10 @@ def search_messages(query, uid=None, days=0, start=None, end=None, all_dates=Fal
         like_parts.append("text LIKE ? ESCAPE '\\'")
         args.append("%" + _escape_like(t) + "%")
     where.append("(" + (" OR " if any_term else " AND ").join(like_parts) + ")")
+    deleted_sids = sorted(s for s, m in meta.items() if m.get("deleted"))
+    if not include_deleted and deleted_sids and len(deleted_sids) <= 30000:
+        where.append("session_id NOT IN (%s)" % ",".join("?" * len(deleted_sids)))
+        args.extend(deleted_sids)
     if role in ("user", "assistant"):
         where.append("role = ?")
         args.append(role)
@@ -1829,7 +1834,10 @@ def search_messages(query, uid=None, days=0, start=None, end=None, all_dates=Fal
 
     groups = {}
     order = []
+    deleted_set = set(deleted_sids) if (not include_deleted and deleted_sids) else set()
     for msid, midx, ts, mrole, text in rows:
+        if deleted_set and msid in deleted_set:
+            continue
         g = groups.get(msid)
         if g is None:
             g = groups[msid] = {"hits": 0, "matches": []}

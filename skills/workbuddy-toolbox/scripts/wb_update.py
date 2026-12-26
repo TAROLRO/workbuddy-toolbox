@@ -578,6 +578,8 @@ def install_from_github(owner, repo, branch, target_version, expected_sha, src_d
 
     tmp_root = tempfile.mkdtemp(prefix="update-tmp-%d-" % os.getpid(), dir=src_dir)
     done_roots = []
+    meta_backups = {}
+    created_cache_dirs = []
     try:
         staging_dir = os.path.join(tmp_root, "staging")
         os.makedirs(staging_dir, exist_ok=True)
@@ -644,6 +646,16 @@ def install_from_github(owner, repo, branch, target_version, expected_sha, src_d
         if plugin_src and _valid_plugin_meta_dirs(plugins_root, marketplace_dir):
             _notify(progress_cb, "sync_cache")
             cache_dir = os.path.join(os.path.abspath(plugins_root), *_CACHE_SUBDIR, target_version)
+            # 预存元数据原始字节与新建缓存目录标记：一旦后续步骤失败，连 JSON 元数据与新缓存目录一并完整回滚。
+            for mp in (
+                os.path.join(os.path.abspath(plugins_root), "installed_plugins.json"),
+                os.path.join(os.path.abspath(marketplace_dir), ".codebuddy-plugin", "marketplace.json"),
+            ):
+                if os.path.isfile(mp) and mp not in meta_backups:
+                    with open(mp, "rb") as mf:
+                        meta_backups[mp] = mf.read()
+            if not os.path.exists(cache_dir):
+                created_cache_dirs.append(cache_dir)
             # 用已更新的插件源目录复制一份干净的新版本缓存
             try:
                 _sync_cache_and_meta(
@@ -663,11 +675,22 @@ def install_from_github(owner, repo, branch, target_version, expected_sha, src_d
             "synced_dirs": [os.path.abspath(d) for d, _l in targets],
         }
     except Exception:
-        # 兜底回滚所有已完成写入的目录，保证绝不留下半新半旧的安装
+        # 兜底回滚所有已完成写入的目录与 JSON 元数据，保证绝不留下半新半旧的安装
         for item in reversed(done_roots):
             root, backed, _bdir, applied_pairs = item
             try:
                 _rollback_source(root, applied_pairs, backed)
+            except Exception:  # noqa: BLE001
+                pass
+        for mp, raw_bytes in meta_backups.items():
+            try:
+                _atomic_write_bytes(mp, raw_bytes)
+            except Exception:  # noqa: BLE001
+                pass
+        for cdir in created_cache_dirs:
+            try:
+                if os.path.isdir(cdir):
+                    shutil.rmtree(cdir, ignore_errors=True)
             except Exception:  # noqa: BLE001
                 pass
         raise

@@ -306,7 +306,7 @@
   function currentVerText() {
     var st = null, b = bridge();
     try { if (b && typeof b.getState === "function") st = b.getState(); } catch (e) {}
-    var v = (st && st.version) || (st && st.data && st.data.version) || "1.6.5";
+    var v = (st && st.version) || (st && st.data && st.data.version) || "1.6.6";
     v = String(v);
     return v.charAt(0) === "v" ? v : ("v" + v);
   }
@@ -2031,7 +2031,8 @@
         var p = (typeof b.loadState === "function") ? b.loadState({ force: true }) : Promise.resolve();
         return Promise.resolve(p).catch(function () {}).then(function () {
           if (typeof b.setView === "function") { try { b.setView("migration"); } catch (e2) {} }
-          toast(d.report || "已按你的共享偏好自动配置完成", "ok");
+          var fillErrs = d.setup && d.setup.fill && d.setup.fill.errors && d.setup.fill.errors.length;
+          toast(d.report || "已按你的共享偏好自动配置完成", fillErrs ? "warn" : "ok");
           if (window.WBTSharePanel && typeof window.WBTSharePanel.refresh === "function") {
             try { window.WBTSharePanel.refresh(); } catch (e3) {}
           }

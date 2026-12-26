@@ -179,7 +179,7 @@ function Register-LogonTask {
     param([string]$Name, [string]$Exe, [string]$ArgLine, [string]$Description)
     $action = New-ScheduledTaskAction -Execute $Exe -Argument $ArgLine
     $trigger = New-ScheduledTaskTrigger -AtLogOn -User "$env:USERDOMAIN\$env:USERNAME"
-    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew
+    $settings = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero)
     Register-ScheduledTask -TaskName $Name -Action $action -Trigger $trigger -Settings $settings -Description $Description -Force | Out-Null
 }
 
@@ -233,6 +233,56 @@ if ($Uninstall) {
             Write-Host "插件目录就是当前仓库目录，未删除：$PluginDest" -ForegroundColor Yellow
             Write-Host '请在 WorkBuddy 客户端里移除插件，或手动删除该目录。'
         } else {
+            $pluginMainToStop = Join-Path $PluginDest 'skills\workbuddy-toolbox\scripts\wb_toolbox.py'
+            $stoppedN = Stop-ToolboxProcesses -ScriptPath $pluginMainToStop
+            if ($stoppedN -gt 0) { $removed += "插件服务进程 $stoppedN 个" }
+
+            # 同步清理 installed_plugins.json / marketplace.json 中指向被删插件目录的引用，避免留下悬空安装记录
+            $pluginsRootDir = Split-Path -Parent (Split-Path -Parent $PluginMarketDir)
+            $ipPath = Join-Path $pluginsRootDir 'installed_plugins.json'
+            if (Test-Path -LiteralPath $ipPath) {
+                try {
+                    $ipObj = Get-Content -LiteralPath $ipPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                    $key = 'workbuddy-toolbox@workbuddy-plugins-local'
+                    if ($ipObj.plugins -and $ipObj.plugins.PSObject.Properties[$key]) {
+                        $entries = @($ipObj.plugins.$key)
+                        $keep = @($entries | Where-Object {
+                            $p = $_.installPath
+                            if (-not $p) { return $true }
+                            $pf = [System.IO.Path]::GetFullPath($p)
+                            return ($pf -ne $PluginDest -and -not $pf.StartsWith($PluginDest + '\', [System.StringComparison]::OrdinalIgnoreCase))
+                        })
+                        if ($keep.Count -eq 0) {
+                            $ipObj.plugins.PSObject.Properties.Remove($key)
+                        } else {
+                            $ipObj.plugins.$key = $keep
+                        }
+                        $ipObj | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $ipPath -Encoding UTF8
+                        $removed += 'installed_plugins.json 引用'
+                    }
+                } catch {
+                    Write-Host "清理 installed_plugins.json 失败（已跳过）：$($_.Exception.Message)" -ForegroundColor Yellow
+                }
+            }
+            $mkPath = Join-Path $PluginMarketDir '.codebuddy-plugin\marketplace.json'
+            if (Test-Path -LiteralPath $mkPath) {
+                try {
+                    $mkObj = Get-Content -LiteralPath $mkPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                    if ($mkObj.plugins) {
+                        $mkKeep = @($mkObj.plugins | Where-Object {
+                            -not ($_.name -eq $SkillFolderName -and $_.source -match ('^\./' + [regex]::Escape($SkillFolderName) + '$'))
+                        })
+                        if ($mkKeep.Count -ne @($mkObj.plugins).Count) {
+                            $mkObj.plugins = $mkKeep
+                            $mkObj | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $mkPath -Encoding UTF8
+                            $removed += 'marketplace.json 引用'
+                        }
+                    }
+                } catch {
+                    Write-Host "清理 marketplace.json 失败（已跳过）：$($_.Exception.Message)" -ForegroundColor Yellow
+                }
+            }
+
             Remove-Item -LiteralPath $PluginDest -Recurse -Force
             $removed += "插件目录 $PluginDest"
         }
@@ -364,7 +414,20 @@ if ($StartUI) {
     if (-not $scriptForUI) { throw '找不到可启动的脚本。' }
     Write-Step '启动面板'
     if ($EnableAutostart -and $TaskPrefix -eq 'WorkBuddyToolbox') {
-        # 开机自启任务已经把面板服务在后台拉起了，这里只打开浏览器，避免另起脱离计划任务托管的重复进程
+        # 开机自启任务已经把面板服务在后台拉起了，先等 /api/health 就绪再打开浏览器，避免打开过早白屏或拒绝连接
+        $ready = $false
+        for ($i = 0; $i -lt 20; $i++) {
+            try {
+                $null = Invoke-WebRequest -Uri "http://127.0.0.1:$Port/api/health" -UseBasicParsing -TimeoutSec 2 -ErrorAction Stop
+                $ready = $true
+                break
+            } catch {
+                Start-Sleep -Milliseconds 750
+            }
+        }
+        if (-not $ready) {
+            Write-Note "面板服务尚未在限定时间内就绪，仍将尝试打开浏览器（如未加载请稍后刷新）。" -ForegroundColor Yellow
+        }
         try {
             Start-Process "http://127.0.0.1:$Port/" -ErrorAction Stop
             Write-Note "已在默认浏览器打开面板：http://127.0.0.1:$Port/（服务由计划任务托管运行）"

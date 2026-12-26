@@ -54,7 +54,7 @@ python "<本技能目录的绝对路径>/scripts/wb_toolbox.py" <子命令> [参
     * **分组跟随**（`groups`）：勾选会话 + 空间/关键词条件（手动排除优先），「手动切号时带上」与「积分接力时带上」独立开关；冲突策略（`pause` / `skip` / `keep_both` / `overwrite_clone`）与每组一起带过去的数据；支持圈内目标白名单 `allowed_target_uids`（非空时切到白名单外目标整组跳过、0 项、不触发暂停冲突，便于「部分账号圈」严格隔离；编辑器里显示「圈内隔离」提示并可点「解除圈内限制」立即保存清空）；右侧「看看会带哪些」0 写入预览，并可「现在就同步过去（不切账号）」。
     * **历史与恢复**（`history`）：列出全部 v3 批次与历史 v2 清单（含已撤销记录），支持指定任意批次先 `dry_run` 预览再撤销（界面显示「撤销」，文件移入 `recycle/` 可找回）；对「数据已迁但切号失败」的批次可点「仅重试切换」。
   - **左下角「设置」与初始引导（v1.5.0 引入，v1.5.1 增「通用」）**：侧栏底部齿轮按钮 `#openSettingsBtn` 打开设置弹窗，含 5 个页签（`data-sttab`）：
-    * 「通用」（`general`，默认首个页签）：主题三选一（白天 `light` / 黑夜 `dark` / 跟随系统 `system`，点选立即生效并存本机浏览器 `localStorage["wbt-theme"]`，跟随系统监听 `matchMedia('(prefers-color-scheme: dark)')` 实时联动；统一控制器在 `app.js` 的 `window.WBTTheme` 与 `WBTBridge.getThemeState/setThemeMode`，顶栏 `#themeToggle` 与之双向同步，`?theme=light|dark` 仍可预览首屏且用户手选后优先生效；`<head>` 内联脚本防刷新闪白）、开机自启卡（`#stAutostartToggle`，读 `autostart_status` / 点切调 `autostart_set` 带 `enable` 布尔值；对已有常驻计划任务 `WorkBuddyToolbox-Web`/`WorkBuddyToolbox-Daemon` 执行 `/Change /ENABLE` 或 `/DISABLE`，不删任务、不结束当前运行实例、不写启动文件夹 VBS；结果不写 `config.json`）和「检查更新与一键更新」（`settings_check_update` 返回原字段加 `can_auto_update`/`commit_sha`；有新版且 `can_auto_update` 时显示 `#stDoUpdateBtn`「立即更新到 vX」→ 确认条 `#stDoUpdateConfirm` → `ui_action({action:'app_update_now', target_version})`；v1.6.5 起统一 zip 整包优先（`wb_update.download_repo_zip`：匿名先 codeload 再 zipball，有 Token 先带 Token 的 zipball 再 codeload，401/403/404 不提前 break；直连超时 18s 后回退系统代理），仅当 zip 下载/解压失败且本机有 `gh_runner` 时才回退 `gh` tree+blobs（私有仓库可读）；有/无 GitHub 账号一视同仁，同样经 `_verify_staging` 版本/编译校验（含 `wb_insights.py`）、白名单与 `_safe_rel_parts` 防穿越、备份与回滚）。CLI 只读对应 `... wb_toolbox.py check-update`CLI 对应 `... wb_toolbox.py check-update`（只读，返回 `current_version`/`latest_version`/`update_available`/`local_ahead`/`commit_sha`/`commit_message`）。注意：检查更新**只查询不改文件**，私有仓库读取依赖本机 `gh` 已登录（`gh` 通过 `APPDATA\GitHub CLI\hosts.yml` 读凭据，调用时需保留真实 `APPDATA`）。
+    * 「通用」（`general`，默认首个页签）：主题三选一（白天 `light` / 黑夜 `dark` / 跟随系统 `system`，点选立即生效并存本机浏览器 `localStorage["wbt-theme"]`，跟随系统监听 `matchMedia('(prefers-color-scheme: dark)')` 实时联动；统一控制器在 `app.js` 的 `window.WBTTheme` 与 `WBTBridge.getThemeState/setThemeMode`，顶栏 `#themeToggle` 与之双向同步，`?theme=light|dark` 仍可预览首屏且用户手选后优先生效；`<head>` 内联脚本防刷新闪白）、开机自启卡（`#stAutostartToggle`，读 `autostart_status` / 点切调 `autostart_set` 带 `enable` 布尔值；对已有常驻计划任务 `WorkBuddyToolbox-Web`/`WorkBuddyToolbox-Daemon` 执行 `/Change /ENABLE` 或 `/DISABLE`，不删任务、不结束当前运行实例、不写启动文件夹 VBS；结果不写 `config.json`）和「检查更新与一键更新」（`settings_check_update` 返回原字段加 `can_auto_update`/`commit_sha`；有新版且 `can_auto_update` 时显示 `#stDoUpdateBtn`「立即更新到 vX」→ 确认条 `#stDoUpdateConfirm` → `ui_action({action:'app_update_now', target_version})`；v1.6.5 起统一 zip 整包优先（`wb_update.download_repo_zip`：匿名先 codeload 再 zipball，有 Token 先带 Token 的 zipball 再 codeload，401/403/404 不提前 break；直连超时 18s 后回退系统代理），仅当 zip 下载/解压失败且本机有 `gh_runner` 时才回退 `gh` tree+blobs（私有仓库可读）；有/无 GitHub 账号一视同仁，同样经 `_verify_staging` 版本/编译校验（含 `wb_insights.py`）、白名单与 `_safe_rel_parts` 防穿越、备份与回滚）。CLI 只读对应 `... wb_toolbox.py check-update`（只读，返回 `current_version`/`latest_version`/`update_available`/`local_ahead`/`commit_sha`/`commit_message`）。注意：检查更新**只查询不改文件**，私有仓库读取依赖本机 `gh` 已登录（`gh` 通过 `APPDATA\GitHub CLI\hosts.yml` 读凭据，调用时需保留真实 `APPDATA`）。
     * 「签到与派猫」（`overview`）：`auto_checkin`、`travel_auto_enabled`、`travel_time`。
     * 「账号与接力」（`accounts`）、「上下文洞察」（`insights`）：占位说明 + 跳转链接，无开关。
     * 「对话迁移」（`migration`）：顶部「共享圈与临时切换」卡（一键重开共享向导、`share_new_account_policy` 新号默认策略、`lane_protect_minutes` 临时保护分钟数），下方为原 `mg_default_mode`、`mg_filter_local`、`mg_extras` 5 项、`mg_follow_switch`、`mg_follow_relay`、`mg_show_tech`、`ui_hide_client_card`、恢复默认值、重开新手引导。
@@ -124,6 +124,16 @@ python "<本技能目录的绝对路径>/scripts/wb_toolbox.py" <子命令> [参
   - 下载/安装阶段通过 `_UPDATE_STAGE` 写入，`/api/health` 附带 `update_stage`（仅在 `_UPDATE_APPLY_LOCK` 持有时非空），`settings.js` 每 1.5s 轮询显示阶段文案；下载压缩包公网传输视网络约 20~120 秒。`_ui_app_update_now` 还会尝试读取 `gh auth token`（未登录静默忽略）作为 zipball Token。`settings.js` 的 `buildUpdatePrompt` 也已改为同时兼容独立工具与插件布局、不强制 `gh`。
 - **凭据持久化与 401 结论（已核实）**：绑定凭据以 `$wbEncrypted` 信封持久保存在 `~/.workbuddy/toolbox/accounts/<uid>.info`（切走时 `pre-switch sync` 回写客户端最新 `.info`）；实测 `expiresIn=2419200`（AT 28 天）、`refreshExpiresIn≈2591999`（RT 30 天），RT 一次性轮换。后台积分查询只解密 AT 不消费 RT；切号前 `_probe_snapshot_refresh` 在 `www.workbuddy.cn` 带 `X-Domain` 刷新并写回。超过约 30 天未用、他处刷新轮换旧 RT、旧 `codebuddy.cn` 域 RT 不被新网关接受时返回 401 → 预检 `SNAPSHOT_EXPIRED` 在关客户端前安全拦截；非切换场景的积分接口 401 会标 `AUTH_REJECTED`（`needs_relogin`），引导「重新登录此账号」。
 
+## 0.5 v1.6.6 安全加固、自启统一与软删过滤（补充契约）
+
+- `VERSION="1.6.6"`，`GUIDE_VERSION` 仍为 `"1.6.0"`。
+- **回滚安全边界（#1）**：传 `manifest` 路径回滚时，`_assert_manifest_path_allowed` 强制要求 realpath 位于 `backups_dir()` 根下且文件名为 `migrate-*.json`（任意其它目录的 JSON 一律拒绝）。带 `version>=3` 或 `op_id` 但 `op_batch` 无记录的清单拒绝走 legacy。`_rollback_legacy` 仅允许移动模式（`mode` 非 copy），且每个 `sid` 必须在回填前已存在于 `lineage_event`（`event_key=manifest:<basename>:<sid>:move` 且 `from_uid`/`to_uid` 与清单一致），否则整批拒绝（`MANIFEST_ITEM_UNVERIFIED`）；`_restore_memory_connectors` 的 `target_file` 仅允许 `workbuddy_root()/memory` 或 `connectors` 内、`backup` 仅允许 `backups_dir()` 内，`committed_ts` 晚于清单文件 mtime 或当前时间时回退用文件 mtime；`cloud_mapping` 的 `name` 仅允许 `edge-sync-mapping*.db` 纯文件名。
+- **切号并发与失败恢复（#2 #3）**：`_switch_worker` 外层持有命名互斥锁 `Local\WorkBuddyToolbox_Switch_Worker`（120s 超时，未取到返回 `SWITCH_BUSY` 且不关客户端）后调 `_switch_worker_locked`；关键副作用步骤（杀客户端、分组随迁、写 `.info` 凭据、拉起客户端）前用 `ensure_current()` 检查 `switch-state.json` 的 `id` 是否仍为自身 `op_id`，发现被新切号取代立即自废退出。本 worker 杀掉客户端后任何失败路径都会经 `fail()` → `relaunch_client_after_failure()` 尝试自动重新打开 WorkBuddy（未改动原登录态），被取代退出时不干扰新 worker。
+- **迁移预检与收尾（#4 #5）**：「没有需要写入的新内容/全部已存在跳过」不再放进 `block_reasons`（只记 `warnings`，`plan.blocked=False`），`strict=True` 时正常返回 `ok=True, copied=0` 不抛 `PRECHECK_BLOCKED`；`workbuddy.db` COMMIT 后的 manifest 写盘与 `op_batch` 更新失败只记 warnings 不抛异常。准备阶段异常回滚会原地丢弃未提交暂存文件，并用 `_purge_uncommitted_aliases` 清理本批新建但未落库的 `family_alias`；`execute_transfer` 顺带清理隔离区 `recycle/quarantine-staging` 中超过 7 天的 `.tmp` 与 `.wbt-stagedir-*` 垃圾。
+- **自启统一（#6）**：`cmd_autostart install/uninstall/status` 与面板开关统一走 `_ui_autostart_set` 与 `_autostart_status_real`（同一套 `WorkBuddyToolbox-Web` + `WorkBuddyToolbox-Daemon` 计划任务）。`install` 会清理遗留 `WorkBuddyToolbox-AutoCheckin` 与启动文件夹 VBS，不再调用 `_stop_daemon()` 杀守护进程；`uninstall` 禁用双任务自启并清理遗留项，当前运行服务不中断；补建任务用 PowerShell `Register-ScheduledTask`（`-AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero)`，失败回退 `schtasks /SC ONLOGON`），`install.ps1` 同步允许电池供电与不限执行时长。
+- **软删会话默认排除（#7）**：`wb_insights.query` 的会话卡片列表（`sessions` / `sessions_total`）和 `search_messages` 默认排除 `workbuddy.db` 中 `deleted_at` 软删的会话（积分/Token 历史总消耗 KPI 与趋势仍保留，保证账目准确；`include_deleted=True` 或 HTTP `include_deleted=1` 可显式包含）。`_query_impl` 超出 `limit` 补入的聚焦卡也会按当前 `sort` 重排。
+- **Web 安全与子进程化（#8 #9 #10）**：`_send` 统一返回 `X-Frame-Options: DENY` 与 `Content-Security-Policy: frame-ancestors 'none'`，`do_GET` 对 `Sec-Fetch-Dest: iframe/frame/object/embed` 返回 403。`_run_cli_json` 改为 `subprocess.run` 独立子进程执行 CLI（`CREATE_NO_WINDOW`、默认 600s 超时返回 `CLI_TIMEOUT`），不再共用进程内 `sys.stdout` 重定向与全局 `UI_CLI_LOCK`。`wb_update.install_from_github` 在同步插件缓存与元数据前备份 `installed_plugins.json` / `marketplace.json` 原始字节并记录新建 `cache/<ver>` 目录，后续任一步骤失败时一并回滚 JSON、删除半成品新缓存目录并回滚源文件。
+
 ## 1. 每日签到
 
 - 当前登录账号：`... wb_toolbox.py checkin`
@@ -160,7 +170,7 @@ python "<本技能目录的绝对路径>/scripts/wb_toolbox.py" <子命令> [参
 - **CLI（供本 Agent 做语义筛选 / 汇总）**：
   - `... wb_toolbox.py search <关键词...> [--days 30 | --start YYYY-MM-DD --end YYYY-MM-DD | --all] [--any] [--role user|assistant] [--uid <账号>] [--sid <会话id>] [--limit 50] [--per-session 3]`
   - 返回 `{ok, query, terms, any, role, range, total_hits, sessions:[{id,title,workspace,cwd,uid,account,hits,last_ts,matches:[{idx,ts,role,snippet}]}], sessions_total, scanned, truncated, index}`；`index.running=true` 时说明索引还在重建，稍等重试。
-  - 默认只搜最近 30 天；跨全部账号、全部时间要显式加 `--all`。关键词是字面匹配（子串、不分大小写），不是正则、不是向量检索。
+  - 默认只搜最近 30 天；跨全部账号、全部时间要显式加 `--all`。关键词是字面匹配（子串、不分大小写），不是正则、不是向量检索。v1.6.6 起默认排除已在客户端软删的对话（HTTP `/api/insights` 与 `/api/insights/search` 可加 `include_deleted=1` 显式包含）。
   - **做「AI 语义检索」时**：先拆出 2~5 组同义词 / 相关说法分别 `search`（比如“换号/切换账号/切号”），再对命中的会话按 `sid` 读上下文（`--sid <id>` 可列出该会话的全部消息、不带关键词；或让用户点「查看会话」），最后按会话归纳「哪个号、哪次对话、说了什么」，并附时间与会话标题。
   - 索引里的消息只含用户与助手的可见文本（不含系统提示、工具调用参数、子代理转录），单条超过 2 万字会截断；图片不参与检索。
 
@@ -232,7 +242,7 @@ python "<本技能目录的绝对路径>/scripts/wb_toolbox.py" <子命令> [参
    - 历史 `backups/migrate-*.json` 会自动回填为 `manifest` 可信度的只读历史事件（含已回滚记录，幂等不重复），因此升级后即可追溯过去的移动链。工具之外发生的复制只能标「推测/未知」，不冒充事实。
    - 线性领先无损快进：`... lineage fast-forward --from-sid <领先sid> --to-sid <落后sid>`（写操作，需确认；仅当一方消息序列是另一方严格前缀时执行，先备份再追加缺失尾部，`Diverge`/`Unknown` 一律拒绝）。
 4. 回滚（写操作，需确认）：
-   - 回滚指定批次：`... sessions rollback --op-id <批次op_id>` 或 `--manifest <路径>`；加 `--dry-run` 先看逐条回滚计划再执行。`... lineage batches` 列出全部批次与可回滚状态。
+   - 回滚指定批次：`... sessions rollback --op-id <批次op_id>` 或 `--manifest <路径>`（`--manifest` 仅支持 `~/.workbuddy/toolbox/backups/` 根目录下的 `migrate-*.json` 历史 v2 移动清单，其它路径或非登记副本一律拒绝）；加 `--dry-run` 先看逐条回滚计划再执行。`... lineage batches` 列出全部批次与可回滚状态。
    - 安全规则（D4）：不再只回滚「最新一份」。移动项若已被再次迁走（如 A→B→C）不强拽、只跳过并如实报告；移动后在目标里又聊过新内容的，不强拽归属，而是把目标最新版**另存一份恢复副本**到原账号；复制新建的副本若内容未变则软删 DB 行并把 JSONL/目录/acp **移入 `~/.workbuddy/toolbox/recycle/`（可恢复，绝不物理删除）**，若复制后已有新对话则保留不动。绝不整库覆盖备份（避免丢无关新数据）。
 
 ### 4.1 会话分组与随切随迁（`groups`）
@@ -278,13 +288,14 @@ python "<本技能目录的绝对路径>/scripts/wb_toolbox.py" <子命令> [参
 
 ## 6. 开机自启签到与派猫猫（Windows）
 
-- 安装：`... autostart install`（默认 `--backend auto`：优先注册 Windows 计划任务；受限环境无法调用 `schtasks` 时自动回退为“用户启动文件夹 + 无窗口守护进程”）
-  - 计划任务后端：登录后延迟 1 分钟由守护进程按当前 `auto_checkin` / `travel_auto_enabled` 开关执行自动签到与派猫，派出后约 4 小时 10 分统一领取；错过会在下次开机补跑。
-  - 启动文件夹后端：登录后约 45 秒由无窗口守护进程执行同样流程，并负责自动接力的定时检查。
-- 状态：`... autostart status`（返回 `installed`、`backend`: `task` / `startup` / `none`、`tasks` 列表（同时识别 `WorkBuddyToolbox-Daemon` / `WorkBuddyToolbox-AutoCheckin` / `WorkBuddyToolbox-Web`），以及 `daemon_running`）
-- 卸载：`... autostart uninstall`
+自 v1.6.6 起，`autostart` CLI 与 Web 面板「设置 → 通用 → 开机自启」完全统一：只使用 `WorkBuddyToolbox-Web`（Web 面板服务）和 `WorkBuddyToolbox-Daemon`（常驻守护）两个登录计划任务，不再创建第三套 `WorkBuddyToolbox-AutoCheckin` 任务，也不再写启动文件夹 VBS。
+
+- 开启：`... autostart install`（注册或启用上述两个计划任务，允许电池供电、无执行时长强杀；若检测到旧版遗留的 `WorkBuddyToolbox-AutoCheckin` 或 VBS 启动脚本会一并清理；**不会杀掉当前正在运行的守护进程**，`--backend` 参数仅为兼容保留，统一走双计划任务）。
+  - 后台守护按当前 `auto_checkin` / `travel_auto_enabled` 开关执行自动签到与派猫，派出后定时领取，并负责自动接力的定时检查。
+- 状态：`... autostart status`（返回 `installed` / `enabled`（双核心任务均已注册且启用时为 true）、`core_tasks_installed`、`backend`（`task` / `legacy` / `none`）、`tasks`、`daemon_running` 等）。
+- 关闭自启：`... autostart uninstall`（禁用上述两个计划任务的自启并清理旧版自启残留；**不会中断当前正在运行的面板与守护进程**，下次登录 Windows 不再自动启动）。
 - 自启守护进程不消耗模型 Token；日志在 `~/.workbuddy/toolbox/logs/checkin.log`（守护进程日志 `daemon.log`）。
-- 安装/卸载前先向用户确认。
+- 安装/关闭前先向用户确认。
 
 ## 7. 诊断
 

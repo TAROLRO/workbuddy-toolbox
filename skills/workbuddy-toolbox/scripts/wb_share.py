@@ -273,15 +273,51 @@ def _row_space_name(row, space_map):
     return ""
 
 
-def _build_pool(dataset, content_mode, spaces, session_ids, pool_owner_uids):
+def _row_has_jsonl(r, lg, cache=None):
+    """判断本地会话行是否真有可迁移的 JSONL 转录文件（排除无转录的「未命名对话」空壳行）。"""
+    if (r.get("transport") or "local") != "local":
+        return True
+    sid = r.get("id")
+    if not sid:
+        return False
+    if cache is not None and sid in cache:
+        return cache[sid]
+    ok = True
+    if lg is not None:
+        hit = False
+        jmap_fn = getattr(lg, "_jsonl_index", None)
+        if callable(jmap_fn):
+            try:
+                p = (jmap_fn() or {}).get(sid)
+            except Exception:  # noqa: BLE001
+                p = None
+            if p and os.path.isfile(p):
+                ok, hit = True, True
+        if not hit:
+            finder = getattr(lg, "_find_jsonl", None)
+            if callable(finder):
+                try:
+                    fp = finder(sid, r.get("cwd"))
+                    ok = bool(fp and os.path.isfile(fp))
+                except Exception:  # noqa: BLE001
+                    ok = False
+            else:
+                ok = False
+    if cache is not None:
+        cache[sid] = ok
+    return ok
+
+
+def _build_pool(dataset, content_mode, spaces, session_ids, pool_owner_uids, lg=None):
     rows_local, space_map, lid_by_sid, _by_lid, _prev_map = dataset
     spaces_set = set(spaces or [])
     sess_set = set(session_ids or [])
     owners_set = set(pool_owner_uids or [])
+    jsonl_cache = {}
 
     member_lids = {}
     member_rows = {}
-    lid_owner_sids = {}  # lid -> {uid: first_sid}（所有本地会话，用于精确归属）
+    lid_owner_sids = {}  # lid -> {uid: first_sid}（所有有转录的本地会话，用于精确归属）
 
     for r in rows_local or []:
         if (r.get("transport") or "local") != "local":
@@ -289,6 +325,8 @@ def _build_pool(dataset, content_mode, spaces, session_ids, pool_owner_uids):
         sid = r.get("id")
         uid = r.get("user_id")
         if not sid:
+            continue
+        if not _row_has_jsonl(r, lg, jsonl_cache):
             continue
         lid = lid_by_sid.get(sid) or sid
         if uid:
@@ -309,6 +347,8 @@ def _build_pool(dataset, content_mode, spaces, session_ids, pool_owner_uids):
         sid = r.get("id")
         if not sid:
             continue
+        if not _row_has_jsonl(r, lg, jsonl_cache):
+            continue
         if content_mode == "spaces":
             if _row_space_name(r, space_map) not in spaces_set:
                 continue
@@ -325,6 +365,113 @@ def _build_pool(dataset, content_mode, spaces, session_ids, pool_owner_uids):
 
     pool_items = [pool_map[lid] for lid in order]
     return pool_items, member_lids, member_rows, lid_owner_sids
+
+
+def _target_has_lid(lg, target_uid, lid):
+    """确认目标账号是否已有该血缘 lid 的存活本地会话（防提交后收尾异常时重复补写）。"""
+    if not lid:
+        return False
+    con_w = con_l = None
+    try:
+        con_l = lg._open_lineage(True)
+        sids = [r[0] for r in con_l.execute(
+            "SELECT sid FROM family_alias WHERE logical_id=?", (lid,)
+        ).fetchall()]
+        if not sids:
+            return False
+        con_w = lg._open_workbuddy_ro()
+        for i in range(0, len(sids), 400):
+            chunk = sids[i:i + 400]
+            ph = ",".join("?" * len(chunk))
+            row = con_w.execute(
+                "SELECT 1 FROM sessions WHERE user_id=? AND id IN (%s) AND (deleted_at IS NULL OR deleted_at IN ('', '-1')) LIMIT 1" % ph,
+                [target_uid] + chunk,
+            ).fetchone()
+            if row:
+                return True
+        return False
+    except Exception:  # noqa: BLE001
+        return False
+    finally:
+        for c in (con_w, con_l):
+            if c is not None:
+                try:
+                    c.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+
+def _run_fill_batches(lg, src_sids, target_uid, kind, lid_by_sid=None):
+    """执行单个目标账号的补齐批次。
+
+    - strict=False：预检阶段已明确不可执行的单项（如转录缺失、冲突未决）按跳过处理，不拖垮整批。
+    - 整批抛异常时：execute_transfer 已回滚（或已提交但收尾失败），降级逐条隔离执行，保证其余健康会话仍能补齐。
+    返回 (copied, skipped, client_restart_hint, errors, op_ids)。
+    """
+    copied, skipped, cr_hint, errors, op_ids = 0, 0, "", [], []
+    src_sids = _uniq_str(src_sids or [])
+    if not src_sids:
+        return copied, skipped, cr_hint, errors, op_ids
+
+    def _one(ids):
+        nonlocal copied, skipped, cr_hint
+        r = lg.execute_transfer({
+            "mode": "copy",
+            "ids": ids,
+            "to_uid": target_uid,
+            "kind": kind,
+            "strict": False,
+        }) or {}
+        copied += int(r.get("copied") or 0)
+        skipped += int(r.get("skipped") or 0)
+        if r.get("client_restart_hint"):
+            cr_hint = r["client_restart_hint"]
+        if r.get("op_id"):
+            op_ids.append(r["op_id"])
+
+    try:
+        _one(src_sids)
+    except Exception as batch_exc:  # noqa: BLE001
+        fallback_errs = []
+        for s in src_sids:
+            lid = (lid_by_sid or {}).get(s)
+            if lid and _target_has_lid(lg, target_uid, lid):
+                skipped += 1
+                continue
+            try:
+                _one([s])
+            except Exception as item_exc:  # noqa: BLE001
+                fallback_errs.append({"to_uid": target_uid, "src_sid": s, "message": str(item_exc)})
+        if fallback_errs:
+            errors.extend(fallback_errs)
+        elif not errors and not op_ids:
+            # 全部条目已在回滚/提交中覆盖或跳过，且无新执行批次记录时兜底报告一次批次异常
+            if copied == 0 and skipped == 0:
+                errors.append({"to_uid": target_uid, "message": str(batch_exc)})
+    return copied, skipped, cr_hint, errors, op_ids
+
+
+def _format_fill_errors(errors, label_map=None, max_show=2):
+    """把 errors 列表压缩成用户能看懂的具体原因摘要（按错误文本去重合并账号标签）。"""
+    label_map = label_map or {}
+    grouped = {}
+    order = []
+    for e in errors or []:
+        msg = str((e or {}).get("message") or "未知错误").strip()
+        tuid = str((e or {}).get("to_uid") or "")
+        lbl = label_map.get(tuid) or (tuid[:8] if tuid else "")
+        if msg not in grouped:
+            grouped[msg] = []
+            order.append(msg)
+        if lbl and lbl not in grouped[msg]:
+            grouped[msg].append(lbl)
+    parts = []
+    for msg in order[:max(1, int(max_show or 2))]:
+        who = "、".join(grouped[msg][:3])
+        parts.append(("账号 %s：%s" % (who, msg)) if who else msg)
+    if len(order) > max_show:
+        parts.append("另有 %d 类错误详情见错误明细" % (len(order) - max_show))
+    return "；".join(parts)
 
 
 def _source_sid_for_item(item, target_uid, pool_owner_uids, lid_owner_sids, prefer_uid=None):
@@ -448,7 +595,7 @@ def apply_share_setup(settings, toolbox_dir, lg, current_config, mark_guide_done
 
     dataset = _load_dataset(lg)
     pool_items, member_lids, _member_rows, lid_owner_sids = _build_pool(
-        dataset, content_mode, spaces, session_ids, account_uids
+        dataset, content_mode, spaces, session_ids, account_uids, lg=lg
     )
 
     group_dict = {
@@ -481,32 +628,30 @@ def apply_share_setup(settings, toolbox_dir, lg, current_config, mark_guide_done
     last_fill_text = ""
     state = _load_state(toolbox_dir)
     if bool_vals["initial_fill"]:
+        lid_by_sid = {it["sid"]: it["lid"] for it in pool_items}
+        for it in pool_items:
+            for ou, osid in (it.get("owners") or {}).items():
+                lid_by_sid.setdefault(osid, it["lid"])
         for t in account_uids:
-            try:
-                t_lids = member_lids.get(t, set())
-                src_sids = []
-                for it in pool_items:
-                    if it["lid"] in t_lids:
-                        continue
-                    s = _source_sid_for_item(it, t, account_uids, lid_owner_sids)
-                    if s:
-                        src_sids.append(s)
-                if not src_sids:
+            t_lids = member_lids.get(t, set())
+            src_sids = []
+            for it in pool_items:
+                if it["lid"] in t_lids:
                     continue
-                r = lg.execute_transfer({
-                    "mode": "copy",
-                    "ids": src_sids,
-                    "to_uid": t,
-                    "kind": "share_init_fill",
-                }) or {}
-                fill["copied"] += int(r.get("copied") or 0)
-                fill["skipped"] += int(r.get("skipped") or 0)
-                if r.get("client_restart_hint"):
-                    fill["client_restart_hint"] = r["client_restart_hint"]
-                if r.get("op_id"):
-                    fill["batch_ids"].append(r["op_id"])
-            except Exception as e:
-                fill["errors"].append({"to_uid": t, "message": str(e)})
+                s = _source_sid_for_item(it, t, account_uids, lid_owner_sids)
+                if s:
+                    src_sids.append(s)
+            if not src_sids:
+                continue
+            cp, sk, crh, errs, op_ids = _run_fill_batches(
+                lg, src_sids, t, "share_init_fill", lid_by_sid=lid_by_sid
+            )
+            fill["copied"] += cp
+            fill["skipped"] += sk
+            if crh:
+                fill["client_restart_hint"] = crh
+            fill["batch_ids"].extend(op_ids)
+            fill["errors"].extend(errs)
         last_fill_text = "刚刚（首次自动补齐）"
         state["last_fill_text"] = last_fill_text
         state["last_fill_at"] = _now_iso()
@@ -596,7 +741,7 @@ def compute_share_status(current_config, toolbox_dir, lg, active_uid=""):
 
     dataset = _load_dataset(lg)
     pool_items, member_lids, member_rows, _lid_owner_sids = _build_pool(
-        dataset, circle["content_mode"], circle["spaces"], circle["session_ids"], circle["pool_owner_uids"]
+        dataset, circle["content_mode"], circle["spaces"], circle["session_ids"], circle["pool_owner_uids"], lg=lg
     )
     pool_total = len(pool_items)
     pool_lids = set(it["lid"] for it in pool_items)
@@ -673,7 +818,7 @@ def share_fill_now(current_config, toolbox_dir, lg, active_uid="", to_uids=None,
 
     dataset = _load_dataset(lg)
     pool_items, member_lids, _member_rows, lid_owner_sids = _build_pool(
-        dataset, circle["content_mode"], circle["spaces"], circle["session_ids"], circle["pool_owner_uids"]
+        dataset, circle["content_mode"], circle["spaces"], circle["session_ids"], circle["pool_owner_uids"], lg=lg
     )
     owners = circle["pool_owner_uids"]
 
@@ -687,52 +832,67 @@ def share_fill_now(current_config, toolbox_dir, lg, active_uid="", to_uids=None,
             targets = list(circle["account_uids"])
         plan = [(t, None) for t in targets]
 
+    lid_by_sid = {}
+    for it in pool_items:
+        lid_by_sid.setdefault(it["sid"], it["lid"])
+        for ou, osid in (it.get("owners") or {}).items():
+            lid_by_sid.setdefault(osid, it["lid"])
+    for lsid, per in (lid_owner_sids or {}).items():
+        for ou, osid in (per or {}).items():
+            lid_by_sid.setdefault(osid, lsid)
+
     copied, skipped = 0, 0
     errors = []
+    attempted_targets = 0
+    failed_targets = set()
     for t, prefer in plan:
-        try:
-            t_lids = member_lids.get(t, set())
-            src_sids = []
-            for it in pool_items:
-                if it["lid"] in t_lids:
-                    continue
-                if prefer is not None:
-                    has_src = prefer in (it.get("owners") or {}) or prefer in (lid_owner_sids.get(it["lid"]) or {})
-                    if not has_src:
-                        continue
-                s = _source_sid_for_item(it, t, owners, lid_owner_sids, prefer_uid=prefer)
-                if s:
-                    src_sids.append(s)
-            if not src_sids:
+        t_lids = member_lids.get(t, set())
+        src_sids = []
+        for it in pool_items:
+            if it["lid"] in t_lids:
                 continue
-            r = lg.execute_transfer({
-                "mode": "copy",
-                "ids": src_sids,
-                "to_uid": t,
-                "kind": reason_kind or "share_fill",
-            }) or {}
-            copied += int(r.get("copied") or 0)
-            skipped += int(r.get("skipped") or 0)
-            if r.get("client_restart_hint"):
-                client_restart_hint = r["client_restart_hint"]
-        except Exception as e:
-            errors.append({"to_uid": t, "message": str(e)})
+            if prefer is not None:
+                has_src = prefer in (it.get("owners") or {}) or prefer in (lid_owner_sids.get(it["lid"]) or {})
+                if not has_src:
+                    continue
+            s = _source_sid_for_item(it, t, owners, lid_owner_sids, prefer_uid=prefer)
+            if s:
+                src_sids.append(s)
+        if not src_sids:
+            continue
+        attempted_targets += 1
+        cp, sk, crh, errs, _op_ids = _run_fill_batches(
+            lg, src_sids, t, reason_kind or "share_fill", lid_by_sid=lid_by_sid
+        )
+        copied += cp
+        skipped += sk
+        if crh:
+            client_restart_hint = crh
+        if errs:
+            failed_targets.add(t)
+            errors.extend(errs)
 
     state = _load_state(toolbox_dir)
     state["last_fill_text"] = "刚刚（手动补齐）"
     state["last_fill_at"] = _now_iso()
     _save_state(toolbox_dir, state)
 
-    if copied or skipped:
+    label_map = {a["uid"]: a["label"] for a in _bound_accounts(toolbox_dir)}
+    err_summary = _format_fill_errors(errors, label_map) if errors else ""
+    total_failure = bool(errors) and (attempted_targets == 0 or (len(failed_targets) == attempted_targets and not copied))
+
+    if errors and not (copied or skipped):
+        report = "补齐失败：%s" % err_summary
+    elif copied or skipped:
         report = "补齐完成：新复制 %d 份对话，跳过 %d 份已有的" % (copied, skipped)
+        if errors:
+            report = "部分补齐：新复制 %d 份、跳过 %d 份；未完成项——%s" % (copied, skipped, err_summary)
     else:
-        report = "已检查共享范围，当前需要的内容都已在目标账号上（本次新增复制 %d 份）" % copied
-    if errors:
-        report += "（%d 个目标补齐时遇到问题，可稍后再试）" % len(errors)
+        report = "已检查共享范围，当前需要的内容都已在目标账号上（本次新增复制 0 份）"
 
     status = compute_share_status(cfg, toolbox_dir, lg, active_uid=active_uid)
-    return {
-        "ok": True,
+    out = {
+        "ok": not total_failure,
         "copied": copied,
         "skipped": skipped,
         "errors": errors,
@@ -740,6 +900,12 @@ def share_fill_now(current_config, toolbox_dir, lg, active_uid="", to_uids=None,
         "client_restart_hint": client_restart_hint,
         "status": status,
     }
+    if not out["ok"]:
+        out["error"] = {
+            "code": "SHARE_FILL_FAILED",
+            "message": report,
+        }
+    return out
 
 
 def share_inherit_apply(current_config, toolbox_dir, lg, target_uids, contribute_own=False, fill_now=True, active_uid=""):
@@ -772,7 +938,7 @@ def share_inherit_apply(current_config, toolbox_dir, lg, target_uids, contribute
 
     dataset = _load_dataset(lg)
     pool_items, _member_lids, _member_rows, _lid_owner_sids = _build_pool(
-        dataset, circle["content_mode"], circle["spaces"], circle["session_ids"], new_pool_owners
+        dataset, circle["content_mode"], circle["spaces"], circle["session_ids"], new_pool_owners, lg=lg
     )
     member_sids = [it["sid"] for it in pool_items]
     if circle["content_mode"] == "manual":

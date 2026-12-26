@@ -39,7 +39,7 @@ from datetime import datetime
 from string import Template
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "1.6.5"
+VERSION = "1.6.6"
 # v1.6.0 省心共享配置向导：升级自 1.5.x 的用户引导完成/跳过后写 1.6.0，本版本不再重复弹
 GUIDE_VERSION = "1.6.0"
 
@@ -5166,6 +5166,25 @@ def _apply_lane_plan_in_worker(lane_plan, target_uid, op_id=None):
 
 
 def _switch_worker(name, delay, launch=True, op_id=None, allow_unverified=False, follow_groups=False, follow_group_ids=None, lane_plan=None, precheck_sha=None):
+    """独立进程执行切换：全程持跨进程切号互斥锁，被更新操作取代时自废退出；失败兜底恢复原客户端窗口。"""
+    def _lock_fail():
+        msg = "已有另一个切换操作正在执行且长时间未结束，本次切换未执行（未关闭客户端、未改动登录态）"
+        _switch_log("switch rejected: another switch worker holds the mutex (op=%s)" % (op_id or "-"))
+        if op_id:
+            switch_state_set(op_id, "failed", ok=False, code="SWITCH_BUSY", message=msg)
+        return 1
+
+    with _NamedMutex("Local\\WorkBuddyToolbox_Switch_Worker", timeout_ms=120000) as _sw_mtx:
+        if os.name == "nt" and not _sw_mtx.acquired:
+            return _lock_fail()
+        return _switch_worker_locked(
+            name, delay, launch=launch, op_id=op_id, allow_unverified=allow_unverified,
+            follow_groups=follow_groups, follow_group_ids=follow_group_ids,
+            lane_plan=lane_plan, precheck_sha=precheck_sha,
+        )
+
+
+def _switch_worker_locked(name, delay, launch=True, op_id=None, allow_unverified=False, follow_groups=False, follow_group_ids=None, lane_plan=None, precheck_sha=None):
     """独立进程执行切换：关闭客户端 →（可选）分组会话原子随迁 → 写入目标账号登录态 → 重新拉起客户端。
 
     C4 原子闸门：分组随迁严格放在「在线令牌预检通过、确认客户端退出、拿到迁移写锁之后」，
@@ -5174,6 +5193,7 @@ def _switch_worker(name, delay, launch=True, op_id=None, allow_unverified=False,
     precheck_sha：调用方在关闭客户端前已完成在线预检并写回快照时的 SHA-256；一致则写入阶段不再重复刷新令牌。
     """
     log = _switch_log
+    sbox = {"client_killed": False, "superseded": False}
     if lane_plan is None and op_id:
         try:
             st_lp = read_switch_state() or {}
@@ -5182,14 +5202,61 @@ def _switch_worker(name, delay, launch=True, op_id=None, allow_unverified=False,
         except Exception:  # noqa: BLE001
             pass
 
+    def is_superseded():
+        if sbox["superseded"]:
+            return True
+        if not op_id:
+            return False
+        try:
+            st_cur = read_switch_state() or {}
+        except Exception:  # noqa: BLE001
+            return False
+        cur_id = st_cur.get("id")
+        if cur_id and str(cur_id) != str(op_id):
+            sbox["superseded"] = True
+            return True
+        return False
+
+    def ensure_current():
+        if is_superseded():
+            log("switch superseded by a newer operation (op=%s); worker aborts before side effects" % (op_id or "-"))
+            return False
+        return True
+
+    def relaunch_client_after_failure():
+        """客户端已被本 worker 关闭且切换中止时，兜底重新拉起客户端，避免工作窗口一直关闭。"""
+        if not launch or not sbox["client_killed"] or sbox["superseded"]:
+            return False
+        try:
+            if _client_running():
+                return True
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            ok_l = bool(_launch_client())
+            log("failure recovery: relaunch WorkBuddy client after aborted switch -> %s" % ok_l)
+            return ok_l
+        except Exception as e:  # noqa: BLE001
+            log("failure recovery relaunch failed: %s" % short(e, 120))
+            return False
+
     def fail(code, message):
+        if is_superseded():
+            log("switch aborted silently because superseded: %s (%s)" % (code, message))
+            return
         log("switch failed: %s (%s)" % (code, message))
+        relaunched = relaunch_client_after_failure()
+        msg_out = message or ""
+        if relaunched:
+            msg_out = (msg_out.rstrip("。； ") + "；已自动重新打开 WorkBuddy 客户端") if msg_out else "已自动重新打开 WorkBuddy 客户端"
         if op_id:
-            switch_state_set(op_id, "failed", ok=False, code=code, message=message)
+            switch_state_set(op_id, "failed", ok=False, code=code, message=msg_out)
 
     def do_follow_stage():
         if not follow_groups:
             return True
+        if not ensure_current():
+            return False
         try:
             st_now = read_switch_state() or {}
             if op_id and st_now.get("id") == op_id and st_now.get("group_transfer_done"):
@@ -5204,7 +5271,7 @@ def _switch_worker(name, delay, launch=True, op_id=None, allow_unverified=False,
             summary = _run_group_follow_stage(entry["uid"], name, follow_group_ids, op_id=op_id, log=log)
         except ToolError as e:
             fail(e.code or "GROUP_FOLLOW_FAILED",
-                 "分组会话随迁未完成，已中止写入登录态（原账号登录态未改动，可正常重新打开 WorkBuddy）：%s" % e.message)
+                 "分组会话随迁未完成，已中止写入登录态（原账号登录态未改动）：%s" % e.message)
             return False
         except Exception as e:  # noqa: BLE001
             fail("GROUP_FOLLOW_FAILED",
@@ -5241,16 +5308,20 @@ def _switch_worker(name, delay, launch=True, op_id=None, allow_unverified=False,
         if delay > 0:
             log("worker sleeping %.1fs before switch" % float(delay))
             time.sleep(delay)
+        if not ensure_current():
+            return 1
         log("switch start -> %s (%s)" % (name, entry["uid"]))
         if not launch:
             if follow_groups and _client_running():
                 fail("GROUP_FOLLOW_CLIENT_RUNNING",
                      "已开启分组随迁，但 WorkBuddy 当前仍在运行；为避免运行中改库已中止（登录态与数据均未改动），请关闭客户端后重试或取消分组随迁")
                 return 1
-            if not do_follow_stage():
+            if not ensure_current() or not do_follow_stage():
                 return 1
             with open(snap, "rb") as f:
                 raw = f.read()
+            if not ensure_current():
+                return 1
             log("step: before write credentials (no client kill)")
             if op_id:
                 switch_state_set(op_id, "writing")
@@ -5267,9 +5338,14 @@ def _switch_worker(name, delay, launch=True, op_id=None, allow_unverified=False,
                 switch_state_set(op_id, "done", ok=True, code=None, message=None,
                                  **({"lane_note": lane_note} if lane_note else {}))
             return 0
+        if not ensure_current():
+            return 1
         log("step: before kill client")
         if op_id:
             switch_state_set(op_id, "closing")
+        if not ensure_current():
+            return 1
+        sbox["client_killed"] = True
         _kill_client()
         log("step: after kill client; waiting for client exit")
         for _ in range(30):
@@ -5286,10 +5362,12 @@ def _switch_worker(name, delay, launch=True, op_id=None, allow_unverified=False,
         if _client_running():
             fail("CLIENT_STILL_RUNNING", "WorkBuddy 进程未能在限定时间内退出，已中止切换（未写登录态、未改数据）")
             return 1
-        if not do_follow_stage():
+        if not ensure_current() or not do_follow_stage():
             return 1
         with open(snap, "rb") as f:
             raw = f.read()
+        if not ensure_current():
+            return 1
         log("step: before write credentials")
         if op_id:
             switch_state_set(op_id, "writing")
@@ -5301,6 +5379,8 @@ def _switch_worker(name, delay, launch=True, op_id=None, allow_unverified=False,
         log("step: after write credentials")
         lane_note = _apply_lane_plan_in_worker(lane_plan, entry["uid"], op_id=op_id)
         _ensure_ui_service()
+        if not ensure_current():
+            return 1
         log("step: before launch client")
         if op_id:
             switch_state_set(op_id, "launching")
@@ -5322,7 +5402,7 @@ def _switch_worker(name, delay, launch=True, op_id=None, allow_unverified=False,
             return 0
         log("switch FAILED -> %s: client rejected the session; "
             "re-login this account in WorkBuddy then run accounts bind --force" % name)
-        if op_id:
+        if op_id and not is_superseded():
             switch_state_set(op_id, "failed", ok=False, code="CLIENT_REJECTED",
                              message="客户端未保持登录（可能判定会话失效），请重新登录该账号")
         return 1
@@ -8338,7 +8418,7 @@ def _task_xml():
     <Hidden>false</Hidden>
     <RunOnlyIfIdle>false</RunOnlyIfIdle>
     <WakeToRun>false</WakeToRun>
-    <ExecutionTimeLimit>PT5M</ExecutionTimeLimit>
+    <ExecutionTimeLimit>PT0S</ExecutionTimeLimit>
     <Priority>7</Priority>
   </Settings>
   <Actions Context="Author">
@@ -8538,89 +8618,103 @@ def _autostart_state():
     }
 
 
+def _clean_legacy_autostart_entries():
+    """清理旧版遗留的第三套自启入口（AutoCheckin 计划任务与用户启动文件夹 VBS），返回清理说明列表。"""
+    removed = []
+    try:
+        proc = _schtasks(["/Delete", "/TN", TASK_NAME, "/F"])
+        if getattr(proc, "returncode", 1) == 0:
+            removed.append("旧计划任务 %s" % TASK_NAME)
+    except Exception:
+        pass
+    startup = _startup_script_path()
+    try:
+        if os.path.isfile(startup):
+            os.remove(startup)
+            removed.append("启动文件夹脚本 WorkBuddyToolbox.vbs")
+    except OSError:
+        pass
+    return removed
+
+
 def cmd_autostart(args):
+    """开机自启 CLI：与 Web 面板共用同一套双计划任务（WorkBuddyToolbox-Web + WorkBuddyToolbox-Daemon）。"""
     if os.name != "nt":
         raise ToolError("UNSUPPORTED", "开机自启安装目前仅支持 Windows")
     if args.action == "status":
-        state = _autostart_state()
-        state["ok"] = True
-        state["pythonw"] = _pythonw_path()
-        return emit(state)
+        fresh = _autostart_status_real()
+        _autostart_store_cache(fresh)
+        core_tasks = [t for t in (fresh.get("tasks") or []) if t.get("name") in _AUTOSTART_CORE_TASKS]
+        core_installed = bool(core_tasks) and all(t.get("exists") for t in core_tasks)
+        enabled = bool(fresh.get("enabled"))
+        pid = _daemon_pid()
+        daemon_running = bool(pid and _pid_alive(pid))
+        legacy_present = [
+            t["name"] for t in (fresh.get("tasks") or [])
+            if t.get("name") not in _AUTOSTART_CORE_TASKS and t.get("exists")
+        ]
+        return emit({
+            "ok": True,
+            "installed": bool(enabled),
+            "enabled": enabled,
+            "core_tasks_installed": core_installed,
+            "available": bool(fresh.get("available")),
+            "backend": "task" if core_installed else ("legacy" if legacy_present or os.path.isfile(_startup_script_path()) else "none"),
+            "task": "WorkBuddyToolbox-Web / WorkBuddyToolbox-Daemon",
+            "tasks": fresh.get("tasks") or [],
+            "summary": fresh.get("summary") or "",
+            "report": fresh.get("summary") or "",
+            "legacy_tasks_present": legacy_present,
+            "startup_script": _startup_script_path() if os.path.isfile(_startup_script_path()) else None,
+            "daemon_running": daemon_running,
+            "daemon_pid": pid if daemon_running else None,
+            "pythonw": _pythonw_path(),
+        })
     if args.action == "uninstall":
-        removed = []
-        proc = _schtasks(["/Delete", "/TN", TASK_NAME, "/F"])
-        if proc.returncode == 0:
-            removed.append("task")
-        startup = _startup_script_path()
-        if os.path.isfile(startup):
-            try:
-                os.remove(startup)
-                removed.append("startup")
-            except OSError:
-                pass
-        if _stop_daemon():
-            removed.append("daemon")
-        report = "已移除开机自启：" + "、".join(removed) if removed else "未发现已安装的开机自启项"
-        return emit({"ok": True, "result": "UNINSTALLED", "report": report, "removed": removed})
-    # install
-    ensure_dir(logs_dir())
-    backend = getattr(args, "backend", "auto") or "auto"
-    task_error = ""
-    if backend in ("auto", "task"):
-        fd, xml_path = tempfile.mkstemp(prefix="wbtask-", suffix=".xml")
-        try:
-            with os.fdopen(fd, "w", encoding="utf-16") as f:
-                f.write(_task_xml())
-            proc = _schtasks(["/Create", "/TN", TASK_NAME, "/XML", xml_path, "/F"])
-            verify = _schtasks(["/Query", "/TN", TASK_NAME, "/FO", "LIST"]) if proc.returncode == 0 else _Proc()
-            if proc.returncode == 0 and verify.returncode == 0:
-                if os.path.isfile(_startup_script_path()):
-                    try:
-                        os.remove(_startup_script_path())
-                    except OSError:
-                        pass
-                _stop_daemon()
-                return emit({
-                    "ok": True,
-                    "backend": "task",
-                    "result": "INSTALLED",
-                    "report": "已安装 Windows 计划任务：登录 Windows 后延迟 1 分钟自动完成「每日签到 + 派猫猫旅行」，派出后约 4 小时 10 分统一领取（重复运行幂等，错过会在下次开机补跑，自动接力检查也由它负责）",
-                    "task": TASK_NAME,
-                    "command": '"%s" "%s" checkin --all --silent' % (_pythonw_path(), os.path.abspath(__file__)),
-                    "log": os.path.join(logs_dir(), "checkin.log"),
-                    "user": "%s\\%s" % (os.environ.get("USERDOMAIN", ""), os.environ.get("USERNAME", "")),
-                })
-            task_error = (proc.stderr or proc.stdout or getattr(proc, "stderr", "") or "").strip()
-        finally:
-            try:
-                os.remove(xml_path)
-            except OSError:
-                pass
-        if backend == "task":
-            raise ToolError("TASK_CREATE_FAILED", "创建计划任务失败：%s" % (short(task_error) or "当前环境不允许 schtasks"))
-
-    # 用户启动文件夹方案：登录后由无窗口守护进程完成每日签到 + 派猫猫旅行与定时检查
-    script = _startup_script_path()
-    try:
-        ensure_dir(_startup_dir())
-        content = _startup_script_content()
-        try:
-            with open(script, "w", encoding="mbcs", errors="replace") as f:
-                f.write(content)
-        except LookupError:
-            with open(script, "w", encoding="ascii", errors="replace") as f:
-                f.write(content)
-    except OSError as e:
-        raise ToolError("STARTUP_INSTALL_FAILED", "写入启动项失败：%s" % short(e))
+        removed = _clean_legacy_autostart_entries()
+        res = _ui_autostart_set({"enable": False})
+        _autostart_invalidate_cache()
+        if not res.get("ok"):
+            msg = (res.get("error") or {}).get("message") or "关闭开机自启失败"
+            return emit({"ok": False, "error": {"code": "AUTOSTART_FAILED", "message": msg}, "report": msg}, exit_code=1)
+        # 关闭自启后再次清理一次旧入口，确保卸载后 status 一致为未安装/已关闭
+        removed.extend(_clean_legacy_autostart_entries())
+        fresh = _autostart_status_real()
+        _autostart_store_cache(fresh)
+        report = "已关闭开机自启：下次登录 Windows 不再自动启动工具箱服务；当前正在运行的面板与后台守护不受影响。"
+        if removed:
+            report += "（同时清理了遗留自启项：" + "、".join(removed) + "）"
+        return emit({
+            "ok": True, "result": "UNINSTALLED", "report": report,
+            "installed": False, "enabled": bool(fresh.get("enabled")),
+            "removed": removed, "autostart": fresh,
+        })
+    # install：统一注册/启用 Web + Daemon 双计划任务，绝不杀正在运行的守护进程
+    removed_legacy = _clean_legacy_autostart_entries()
+    res = _ui_autostart_set({"enable": True})
+    _autostart_invalidate_cache()
+    if not res.get("ok"):
+        msg = (res.get("error") or {}).get("message") or "安装开机自启失败"
+        return emit({"ok": False, "error": {"code": (res.get("error") or {}).get("code") or "TASK_CREATE_FAILED", "message": msg},
+                     "report": msg}, exit_code=1)
+    report = res.get("report") or "已开启开机自启"
+    report += "（登录后自动启动 Web 控制台与后台守护：每日签到、派猫猫旅行与定时领取、自动接力检查；当前运行的服务保持在线）"
+    if removed_legacy:
+        report += "；已清理旧版自启项：" + "、".join(removed_legacy)
+    fresh = res.get("autostart") or _autostart_status_real()
     return emit({
         "ok": True,
-        "backend": "startup",
+        "backend": "task",
         "result": "INSTALLED",
-        "report": "已安装开机自启（用户启动文件夹）：登录 Windows 后约 45 秒由守护进程自动完成「每日签到 + 派猫猫旅行」，派出后约 4 小时 10 分统一领取，并做自动接力定时检查（无窗口、零 Token、无需管理员权限）",
-        "startup_script": script,
-        "daemon_command": '"%s" "%s" daemon --silent --delay 45' % (_pythonw_path(), os.path.abspath(__file__)),
-        "log": os.path.join(logs_dir(), "checkin.log"),
-        "daemon_log": os.path.join(logs_dir(), "daemon.log"),
+        "installed": True,
+        "report": report,
+        "tasks": list(_AUTOSTART_CORE_TASKS),
+        "command": '"%s" "%s" serve --port %d --quiet  +  "%s" "%s" daemon --silent --delay 45' % (
+            _pythonw_path(), os.path.abspath(__file__), int(globals().get("UI_DEFAULT_PORT") or 8765),
+            _pythonw_path(), os.path.abspath(__file__),
+        ),
+        "log": os.path.join(logs_dir(), "daemon.log"),
+        "autostart": fresh,
     })
 
 
@@ -9836,6 +9930,12 @@ def _ui_autostart_status():
         return {"ok": True, "autostart": _autostart_fallback()}
 
 
+def _tr_arg_line(name, script_path, port):
+    if name == "WorkBuddyToolbox-Web":
+        return "serve --port %d --quiet" % port
+    return "daemon --silent --delay 45"
+
+
 def _ui_autostart_set(payload):
     enable = payload.get("enable")
     if not isinstance(enable, bool):
@@ -9858,11 +9958,30 @@ def _ui_autostart_set(payload):
                     "WorkBuddyToolbox-Web": '"%s" "%s" serve --port %d --quiet' % (pythonw_exe, script_path, port),
                     "WorkBuddyToolbox-Daemon": '"%s" "%s" daemon --silent --delay 45' % (pythonw_exe, script_path),
                 }
+                def _psq(s):
+                    return "'" + str(s).replace("'", "''") + "'"
+
                 for name in missing_core:
-                    args = ["/Create", "/TN", name, "/TR", tr_map[name], "/SC", "ONLOGON", "/F"]
+                    # 用与 install.ps1 一致的 PowerShell 注册方式，显式允许电池供电、禁止切电池时停止、无执行时长强杀上限。
+                    ps_script = (
+                        "$a = New-ScheduledTaskAction -Execute %s -Argument %s; "
+                        "$t = New-ScheduledTaskTrigger -AtLogOn -User \"$env:USERDOMAIN\\$env:USERNAME\"; "
+                        "$s = New-ScheduledTaskSettingsSet -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries "
+                        "-MultipleInstances IgnoreNew -ExecutionTimeLimit ([TimeSpan]::Zero); "
+                        "Register-ScheduledTask -TaskName %s -Action $a -Trigger $t -Settings $s -Force | Out-Null"
+                    ) % (_psq(pythonw_exe), _psq(_tr_arg_line(name, script_path, port)), _psq(name))
                     try:
-                        proc = _schtasks(args)
+                        proc = subprocess.run(
+                            ["powershell", "-NoProfile", "-NonInteractive", "-Command", ps_script],
+                            capture_output=True, timeout=45,
+                            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0), check=False,
+                        )
                         rc = getattr(proc, "returncode", 1)
+                        if rc != 0:
+                            # 回退 schtasks 创建，保证受限环境尽力可用
+                            args = ["/Create", "/TN", name, "/TR", tr_map[name], "/SC", "ONLOGON", "/F"]
+                            proc = _schtasks(args)
+                            rc = getattr(proc, "returncode", 1)
                     except Exception as e:  # noqa: BLE001
                         _autostart_invalidate_cache()
                         _invalidate_state_cache()
@@ -10269,29 +10388,43 @@ def _ui_app_update_now(payload):
         _UPDATE_APPLY_LOCK.release()
 
 
-def _run_cli_json(argv):
-    """在服务进程内调用脚本子命令并捕获 JSON（带全局锁，避免 stdout 重定向竞争）。"""
-    global UI_CLI_LOCK
-    if UI_CLI_LOCK is None:
-        import threading
+def _run_cli_json(argv, timeout=600):
+    """在独立子进程中执行 CLI 子命令并解析其 JSON 输出。
 
-        UI_CLI_LOCK = threading.Lock()
-    with UI_CLI_LOCK:
-        buf = io.StringIO()
-        with contextlib.redirect_stdout(buf):
-            try:
-                rc = main(list(argv))
-            except SystemExit as e:
-                rc = int(e.code or 0)
-            except Exception as e:  # noqa: BLE001
-                rc = 1
-                buf.write(json.dumps({"ok": False, "error": {"code": "ERROR", "message": "%s: %s" % (type(e).__name__, e)}}, ensure_ascii=False))
-        text = buf.getvalue().strip()
+    不共用服务进程的 sys.stdout、不持全局进程内锁：避免跨线程 stdout 污染，也让签到/迁移/登录轮询等互不串行阻塞。
+    """
+    exe = sys.executable
+    if os.path.basename(exe).lower() == "pythonw.exe":
+        cand = os.path.join(os.path.dirname(exe), "python.exe")
+        if os.path.isfile(cand):
+            exe = cand
+    cmd = [exe, os.path.abspath(__file__)] + [str(x) for x in argv]
+    env = dict(os.environ)
+    env["PYTHONIOENCODING"] = "utf-8"
+    kwargs = {
+        "capture_output": True, "timeout": max(10, int(timeout or 600)),
+        "env": env, "cwd": os.path.dirname(os.path.abspath(__file__)) or None, "check": False,
+    }
+    if os.name == "nt":
+        kwargs["creationflags"] = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+    try:
+        proc = subprocess.run(cmd, **kwargs)
+        rc = int(getattr(proc, "returncode", 1) or 0)
+        raw_out = proc.stdout or b""
+        text = raw_out.decode("utf-8", "replace").strip() if isinstance(raw_out, bytes) else str(raw_out).strip()
+    except subprocess.TimeoutExpired:
         _invalidate_state_cache()
+        return {"ok": False, "error": {"code": "CLI_TIMEOUT", "message": "操作执行超时（超过 %d 秒），已终止该后台子进程" % int(timeout)}, "_rc": 124}
+    except Exception as e:  # noqa: BLE001
+        _invalidate_state_cache()
+        return {"ok": False, "error": {"code": "CLI_SPAWN_FAILED", "message": "启动子进程失败：%s" % short(e)}, "_rc": 1}
+    _invalidate_state_cache()
     try:
         obj = json.loads(text)
     except ValueError:
-        obj = {"ok": False, "error": {"code": "BAD_OUTPUT", "message": short(text, 200)}}
+        err_raw = (proc.stderr or b"") if isinstance(proc.stdout, bytes) else ""
+        err_txt = err_raw.decode("utf-8", "replace").strip() if isinstance(err_raw, bytes) else str(err_raw)
+        obj = {"ok": False, "error": {"code": "BAD_OUTPUT", "message": short(text or err_txt or ("退出码 %s" % rc), 240)}}
     if not isinstance(obj, dict):
         obj = {"ok": False, "error": {"code": "BAD_OUTPUT", "message": "unexpected output"}}
     obj["_rc"] = rc
@@ -10859,6 +10992,9 @@ def _ui_handler_class():
             self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
             self.send_header("X-Content-Type-Options", "nosniff")
+            self.send_header("X-Frame-Options", "DENY")
+            # 仅限制 frame-ancestors，不影响面板自身的内联脚本与样式
+            self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
             self.send_header("Referrer-Policy", "no-referrer")
             self.end_headers()
             try:
@@ -10872,6 +11008,8 @@ def _ui_handler_class():
         def do_GET(self):  # noqa: N802
             if not self._host_ok():
                 return self._json(403, {"ok": False, "error": {"code": "BAD_HOST", "message": "仅允许 127.0.0.1 访问"}})
+            if (self.headers.get("Sec-Fetch-Dest") or "").lower() in ("iframe", "frame", "object", "embed"):
+                return self._json(403, {"ok": False, "error": {"code": "EMBED_DENIED", "message": "面板不允许被嵌入到 iframe 中"}})
             parsed = urlsplit(self.path)
             path = parsed.path
             if path == "/":
@@ -10996,6 +11134,7 @@ def _ui_handler_class():
                         month=_q("month") or None,
                         cal_month=_q("cal") or None,
                         all_dates=_q("all").lower() in ("1", "true", "yes", "on"),
+                        include_deleted=_q("include_deleted").lower() in ("1", "true", "yes", "on"),
                     )
                     return self._json(200, data)
                 except Exception as e:  # noqa: BLE001
@@ -11052,6 +11191,7 @@ def _ui_handler_class():
                         any_term=_mq("any").lower() in ("1", "true", "yes", "on"),
                         sid=_mq("sid") or None, account_labels=labels,
                         merge_dup=_mq("merge", "1").lower() not in ("0", "false", "no", "off"),
+                        include_deleted=_mq("include_deleted").lower() in ("1", "true", "yes", "on"),
                     )
                     return self._json(200, data)
                 except Exception as e:  # noqa: BLE001
