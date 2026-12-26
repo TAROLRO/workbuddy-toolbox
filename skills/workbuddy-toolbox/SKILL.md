@@ -132,7 +132,21 @@ python "<本技能目录的绝对路径>/scripts/wb_toolbox.py" <子命令> [参
 - **迁移预检与收尾（#4 #5）**：「没有需要写入的新内容/全部已存在跳过」不再放进 `block_reasons`（只记 `warnings`，`plan.blocked=False`），`strict=True` 时正常返回 `ok=True, copied=0` 不抛 `PRECHECK_BLOCKED`；`workbuddy.db` COMMIT 后的 manifest 写盘与 `op_batch` 更新失败只记 warnings 不抛异常。准备阶段异常回滚会原地丢弃未提交暂存文件，并用 `_purge_uncommitted_aliases` 清理本批新建但未落库的 `family_alias`；`execute_transfer` 顺带清理隔离区 `recycle/quarantine-staging` 中超过 7 天的 `.tmp` 与 `.wbt-stagedir-*` 垃圾。
 - **自启统一（#6）**：`cmd_autostart install/uninstall/status` 与面板开关统一走 `_ui_autostart_set` 与 `_autostart_status_real`（同一套 `WorkBuddyToolbox-Web` + `WorkBuddyToolbox-Daemon` 计划任务）。`install` 会清理遗留 `WorkBuddyToolbox-AutoCheckin` 与启动文件夹 VBS，不再调用 `_stop_daemon()` 杀守护进程；`uninstall` 禁用双任务自启并清理遗留项，当前运行服务不中断；补建任务用 PowerShell `Register-ScheduledTask`（`-AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero)`，失败回退 `schtasks /SC ONLOGON`），`install.ps1` 同步允许电池供电与不限执行时长。
 - **软删会话默认排除（#7）**：`wb_insights.query` 的会话卡片列表（`sessions` / `sessions_total`）和 `search_messages` 默认排除 `workbuddy.db` 中 `deleted_at` 软删的会话（积分/Token 历史总消耗 KPI 与趋势仍保留，保证账目准确；`include_deleted=True` 或 HTTP `include_deleted=1` 可显式包含）。`_query_impl` 超出 `limit` 补入的聚焦卡也会按当前 `sort` 重排。
+- **归档与删除状态区分及归档隐藏开关**：WorkBuddy 归档写 `sessions.status='archived'`（`deleted_at` 仍为空/`-1`），删除写正时间戳 `deleted_at`，两者互不覆盖。会话卡工具条在「合并相同对话」后提供「隐藏归档会话」（`#insHideArchived`，默认勾选，`localStorage` 视图记忆、`?ins_hide_archived=0` 可关），「对话检索」在「合并相同对话」后另有独立 `#insMsgHideArchived`（默认勾选，`localStorage["wbt-ins-msg-hide-archived"]` 记忆）。后端 `query(..., hide_archived=True)` 与 `search_messages(..., hide_archived=True)` 默认隐藏归档；HTTP 支持 `hide_archived=0` 或 `include_archived=1`，查询缓存键包含 `_session_state_sig()`（客户端内归档/取消归档后下次刷新即生效，无需重建索引）。明确 `sid` 定位（总览跳洞察、`search --sid`）允许显示归档目标并在卡片标注「已归档」，但软删仍需 `include_deleted`；源本被隐藏时合并组代表从可见成员中选出并标「合并代表」，不冒充「源本」。CLI `search` 默认隐藏归档并排除软删，新增 `--include-archived` 与 `--include-deleted`。迁移/共享池与历史 KPI 口径不变（归档不等于删除）。
 - **Web 安全与子进程化（#8 #9 #10）**：`_send` 统一返回 `X-Frame-Options: DENY` 与 `Content-Security-Policy: frame-ancestors 'none'`，`do_GET` 对 `Sec-Fetch-Dest: iframe/frame/object/embed` 返回 403。`_run_cli_json` 改为 `subprocess.run` 独立子进程执行 CLI（`CREATE_NO_WINDOW`、默认 600s 超时返回 `CLI_TIMEOUT`），不再共用进程内 `sys.stdout` 重定向与全局 `UI_CLI_LOCK`。`wb_update.install_from_github` 在同步插件缓存与元数据前备份 `installed_plugins.json` / `marketplace.json` 原始字节并记录新建 `cache/<ver>` 目录，后续任一步骤失败时一并回滚 JSON、删除半成品新缓存目录并回滚源文件。
+
+## 0.6 v1.6.7 展开态色阶边轨与标签统一（补充契约）
+
+- `VERSION="1.6.7"`，`GUIDE_VERSION` 仍为 `"1.6.0"`。归档隐藏开关契约见 0.5 节（本版正式并入发布）。
+- **方案 B（色阶边轨 + 序号，仅展开态生效）**：
+  - 【会话】卡片（`insCardHtml` + `renderInsights`）：`renderSlice` 给展开副本传 `__dupChild: true, __dupIdx: di + 1`；展开的代表卡加 `.ins-fam-rep`，副本卡加 `.ins-dup-child.ins-fam-copy`；收起时代表卡回到普通 `.ins-card`（1px 灰框、无左色轨），保留紫色源本标签。平铺网格顺序不变。
+  - 【对话检索】（`renderMsgResults`）：展开且 `copyCount > 0` 的代表结果加 `.msg-res.is-fam-rep`，内部副本为 `.msg-copy-item.is-fam-copy`；`.msg-copies` 容器为透明无边框（不再套灰底紫虚线框与旧标题行），副本卡片直接排列在代表卡内。
+  - **左色轨用 `::before` 伪元素绘制**（`left:0` 宽 4px/3px），不用 `box-shadow: inset`（避免被 hover 阴影、`insFocusHalo` 动画覆盖）；紫色聚焦环绕继续用 `.ins-card.focus::after`（`inset:-4px`），二者互不冲突、可同时显示。
+  - 边框色阶变量 `--oa-border / --oa-border-soft / --oa-strong / --oa-wash / --oa-ink / --oa-pill / --oa-line` 在 `app.css` 的 `:root`（浅色）与 `[data-theme=dark]`（深色）分别定义；`.ins-card.ins-fam-rep.open` 用 `--oa-border`、`.ins-card.ins-fam-copy.open` 必须保持 `--oa-border-soft`（浅一档，不可写成同一颜色）。
+- **标签统一与警告色分离**：
+  - `.ins-owner-tag`（会话卡片代表标签）改为与 `.msg-owner-badge`（检索）一致的紫色（浅色 `#6d4fd0` / 深色 `#d6c7ff`），和总览 `.conv-owner-tag` 三处统一；不再使用青绿 `--brand-soft`。
+  - `.ins-copy-tag` 与 `.msg-copy-head .msg-copy-label` 统一为独立暖橙描边胶囊（`var(--oa-ink)` / `var(--oa-pill)` / `var(--oa-line)`），文案带序号 `副本 1`、`副本 2`…（`font-variant-numeric: tabular-nums`），**不再带 `.tag.warn`**，与「压缩 N 次 / 异常」警告标签明确区分。
+  - 展开态的「收起副本」按钮（`.ins-fam-toggle.is-on` / `.msg-copies-btn.is-on`）同步使用暖橙胶囊色。
 
 ## 1. 每日签到
 
@@ -168,9 +182,9 @@ python "<本技能目录的绝对路径>/scripts/wb_toolbox.py" <子命令> [参
 - **面板里用**：点「按工作区分组」右侧的胶囊按钮「对话检索」展开面板（再点一次收起），输入关键词（空格分隔多词，默认同时包含，可勾「任一匹配」），可限定时间范围/账号；结果按会话聚合，点「查看」打开会话弹窗并定位到命中消息。点「复制给 AI 检索」得到一段提示词，直接粘给本 Agent 即可做语义筛选与汇总。
 - **查看会话**：每个会话卡片右下角「查看会话」按钮 → 二级弹窗；正文可滚动，左侧目录以用户提问为锚点点击跳转，右上角搜索图标做弹窗内关键词查找（上一个 / 下一个，高亮），X 关闭（Esc 也可）。
 - **CLI（供本 Agent 做语义筛选 / 汇总）**：
-  - `... wb_toolbox.py search <关键词...> [--days 30 | --start YYYY-MM-DD --end YYYY-MM-DD | --all] [--any] [--role user|assistant] [--uid <账号>] [--sid <会话id>] [--limit 50] [--per-session 3]`
+  - `... wb_toolbox.py search <关键词...> [--days 30 | --start YYYY-MM-DD --end YYYY-MM-DD | --all] [--any] [--role user|assistant] [--uid <账号>] [--sid <会话id>] [--limit 50] [--per-session 3] [--merge] [--include-archived] [--include-deleted]`
   - 返回 `{ok, query, terms, any, role, range, total_hits, sessions:[{id,title,workspace,cwd,uid,account,hits,last_ts,matches:[{idx,ts,role,snippet}]}], sessions_total, scanned, truncated, index}`；`index.running=true` 时说明索引还在重建，稍等重试。
-  - 默认只搜最近 30 天；跨全部账号、全部时间要显式加 `--all`。关键词是字面匹配（子串、不分大小写），不是正则、不是向量检索。v1.6.6 起默认排除已在客户端软删的对话（HTTP `/api/insights` 与 `/api/insights/search` 可加 `include_deleted=1` 显式包含）。
+  - 默认搜索全部日期（CLI `--days` 默认为 0，即全部日期；限定近 30 天用 `--days 30`）。关键词是字面匹配（子串、不分大小写），不是正则、不是向量检索。默认排除已在客户端软删的对话（`deleted_at` 正时间戳；加 `--include-deleted` 或 HTTP `include_deleted=1` 包含），同时默认隐藏已归档会话（`status='archived'`，加 `--include-archived` 或 HTTP `hide_archived=0` / `include_archived=1` 包含；显式 `--sid` 单会话检索不受归档隐藏限制）。
   - **做「AI 语义检索」时**：先拆出 2~5 组同义词 / 相关说法分别 `search`（比如“换号/切换账号/切号”），再对命中的会话按 `sid` 读上下文（`--sid <id>` 可列出该会话的全部消息、不带关键词；或让用户点「查看会话」），最后按会话归纳「哪个号、哪次对话、说了什么」，并附时间与会话标题。
   - 索引里的消息只含用户与助手的可见文本（不含系统提示、工具调用参数、子代理转录），单条超过 2 万字会截断；图片不参与检索。
 

@@ -4364,13 +4364,13 @@
   /* ---------- 上下文洞察 ---------- */
   var INS = {
     tab: "sessions", days: 7, start: "", end: "", all: false, uid: "", day: "", skill: "", tool: "", cmd: "", search: "",
-    sort: "recent", group: false, mergeDup: true, expandedLids: {}, _famByRep: {}, data: null, loading: false, timer: null,
+    sort: "recent", group: false, mergeDup: true, hideArchived: true, expandedLids: {}, _famByRep: {}, data: null, loading: false, timer: null,
     page: 1, pageSize: 12, _autoPageSid: "",
     sid: "", focus: "", more: { skill: false, tool: false, cmd: false },
     cal: null, calMonth: "", calPick: false, calPickYear: 0, calCache: {}, calLoading: "",
     beforeDay: null, pending: false,
     openSids: {}, restoreScroll: 0,
-    msgQuery: "", msgAny: false, msgMerge: true, msgExpanded: {}, msgData: null, msgLoading: false, msgSeq: 0, msgRetry: null, msgRetryN: 0
+    msgQuery: "", msgAny: false, msgMerge: true, msgHideArchived: true, msgExpanded: {}, msgData: null, msgLoading: false, msgSeq: 0, msgRetry: null, msgRetryN: 0
   };
   var TALLY_DEFAULT = 5;
   var COMP_COLORS = ["var(--ins-c1)", "var(--ins-c2)", "var(--ins-c3)", "var(--ins-c4)",
@@ -4417,6 +4417,7 @@
     if (INS.sid) p.set("sid", INS.sid);
     p.set("sort", INS.sort);
     p.set("limit", "160");
+    p.set("hide_archived", INS.hideArchived !== false ? "1" : "0");
     return "/api/insights?" + p.toString();
   }
 
@@ -4811,7 +4812,7 @@
 
   function insCardHtml(c) {
     var fam = (INS.mergeDup && INS._famByRep) ? INS._famByRep[String(c.id)] : null;
-    var famOpen = !!(fam && INS.expandedLids[fam.lid]);
+    var famOpen = !!(fam && fam.dups.length && INS.expandedLids[fam.lid]);
     var win = c.ctx_window || 0;
     var ratio = win ? Math.min(1, c.ctx_tokens / win) : 0;
     var foot = [];
@@ -4825,10 +4826,12 @@
         '<span class="lg-name">' + esc(it.label) + '</span><span class="lg-share">' + pct(it.share) + '</span>' +
         '<span class="lg-val">' + compact(it.value) + "</span></div>";
     }).join("");
-    return '<article class="ins-card' + (c.__dupChild ? " ins-dup-child" : "") + '" data-ins-sid="' + esc(c.id) + '">' +
+    var famCls = c.__dupChild ? " ins-dup-child ins-fam-copy" : (famOpen ? " ins-fam-rep" : "");
+    return '<article class="ins-card' + famCls + '" data-ins-sid="' + esc(c.id) + '">' +
       '<div class="ins-card-top"><div class="ins-card-title">' + esc(c.title) + "</div>" +
       (c.account ? '<em class="acct-tag">' + esc(c.account) + "</em>" : "") + "</div>" +
-      '<div class="ins-card-meta">' + (fam && fam.dups.length && fam.ownerTag ? '<span class="tag ins-owner-tag">' + esc(fam.ownerTag) + "</span>" : (c.__dupChild ? '<span class="tag warn">副本</span>' : "")) +
+      '<div class="ins-card-meta">' + (fam && fam.dups.length && fam.ownerTag ? '<span class="tag ins-owner-tag">' + esc(fam.ownerTag) + "</span>" : (c.__dupChild ? '<span class="tag ins-copy-tag">副本 ' + (Number(c.__dupIdx) || 1) + "</span>" : "")) +
+      (c.archived || c.status === "archived" ? '<span class="tag ins-archived-tag">已归档</span>' : "") +
       (c.workspace ? '<span class="tag">' + esc(c.workspace) + "</span>" : "") +
       (c.model ? "<span>" + esc(c.model) + "</span>" : "") +
       "<span>" + esc(relTime(c.last_ts)) + "</span>" +
@@ -5290,12 +5293,16 @@
       renderSlice.push(c);
       var fm = INS.mergeDup ? famByRep[String(c.id)] : null;
       if (fm && INS.expandedLids[fm.lid]) {
-        fm.dups.forEach(function (dc) { renderSlice.push(Object.assign({}, dc, { __dupChild: true })); });
+        fm.dups.forEach(function (dc, di) { renderSlice.push(Object.assign({}, dc, { __dupChild: true, __dupIdx: di + 1 })); });
       }
     });
     if (!cards.length) {
       box.innerHTML = "";
-      $("#insEmpty").hidden = false;
+      var empEl = $("#insEmpty");
+      if (empEl) {
+        empEl.textContent = INS.hideArchived !== false ? "所选范围内没有匹配的未归档会话（归档会话已隐藏）。" : "所选范围内没有匹配的会话。";
+        empEl.hidden = false;
+      }
     } else {
       $("#insEmpty").hidden = true;
       if (INS.group) {
@@ -5384,7 +5391,8 @@
       Object.keys(INS.openSids || {}).forEach(function (k) { if (INS.openSids[k]) open.push(k); });
       if (open.length > 60) open = open.slice(-60);
       localStorage.setItem(INS_VIEW_KEY, JSON.stringify({
-        sort: INS.sort || "recent", group: !!INS.group, mergeDup: INS.mergeDup !== false, search: INS.search || "",
+        sort: INS.sort || "recent", group: !!INS.group, mergeDup: INS.mergeDup !== false,
+        hideArchived: INS.hideArchived !== false, search: INS.search || "",
         skill: INS.skill || "", tool: INS.tool || "", cmd: INS.cmd || "", uid: INS.uid || "",
         day: INS.day || "", calMonth: INS.calMonth || "", more: INS.more || {},
         open: open, scrollY: Math.round(window.scrollY || 0), ts: Date.now()
@@ -5404,6 +5412,7 @@
     if (v.sort) INS.sort = String(v.sort);
     if (v.group) INS.group = true;
     if (v.mergeDup === false) INS.mergeDup = false;
+    if (v.hideArchived === false) INS.hideArchived = false;
     ["search", "skill", "tool", "cmd", "uid"].forEach(function (k) {
       if (v[k]) INS[k] = String(v[k]);
     });
@@ -5473,6 +5482,7 @@
     if (INS.uid) p.set("uid", INS.uid);
     if (INS.msgAny) p.set("any", "1");
     p.set("merge", INS.msgMerge !== false ? "1" : "0");
+    p.set("hide_archived", INS.msgHideArchived !== false ? "1" : "0");
     p.set("limit", "40");
     p.set("per_session", "3");
     return "/api/insights/search?" + p.toString();
@@ -5535,12 +5545,18 @@
     var countTxt = mergedOn
       ? " 条 · 原始命中 " + (d.sessions_total || 0) + " 个会话，合并为 " + (d.merged_sessions_total || 0) + " 组"
       : " 条，涉及 " + (d.sessions_total || 0) + " 个会话";
+    var stateBits = [];
+    if (idx.running) stateBits.push("索引后台更新中，结果稍后可能补齐…");
+    else {
+      if (mergedOn) stateBits.push("已开启合并相同对话（源本优先）");
+      if (d.hide_archived) stateBits.push("已隐藏归档会话");
+    }
     var head = '<div class="msg-res-head-line"><span>「' + esc(d.query) + "」命中 " + (d.total_hits || 0) + countTxt +
       (d.truncated ? "（命中较多，仅按最近 4000 条聚合）" : "") + "</span>" +
-      "<span>" + (idx.running ? "索引后台更新中，结果稍后可能补齐…" : (mergedOn ? "已开启合并相同对话（源本优先）" : "")) + "</span></div>";
+      "<span>" + esc(stateBits.join(" · ")) + "</span></div>";
     var list = d.sessions || [];
     if (!list.length) {
-      var empty = "没有找到包含这些关键词的对话。";
+      var empty = d.hide_archived ? "没有找到未归档会话包含这些关键词（已隐藏归档会话，取消勾选可重试）。" : "没有找到包含这些关键词的对话。";
       if (idx.running) empty = "全文索引正在后台建立（" + (idx.done || 0) + "/" + (idx.total || 0) + "），完成后会自动刷新…";
       box.innerHTML = head + '<div class="msg-res-empty">' + esc(empty) + "</div>";
       return;
@@ -5562,22 +5578,24 @@
         : "";
       var copiesHtml = "";
       if (copyCount > 0 && expanded) {
-        var itemsHtml = copies.map(function (c) {
+        var itemsHtml = copies.map(function (c, ci) {
           var cm = msgMatchesHtml(c.id, c.matches, terms);
-          return '<div class="msg-copy-item">' +
+          return '<div class="msg-copy-item is-fam-copy">' +
             '<div class="msg-copy-head">' +
-            '<span class="msg-copy-label">副本</span>' +
+            '<span class="msg-copy-label">副本 ' + (ci + 1) + "</span>" +
             (c.account ? "<em>" + esc(c.account) + "</em>" : "") +
+            (c.archived ? '<span class="tag ins-archived-tag">已归档</span>' : "") +
             (c.workspace ? '<span class="tag">' + esc(c.workspace) + "</span>" : "") +
             '<span class="tag">命中 ' + (c.hits || 0) + "</span>" +
             '<button type="button" class="ins-view-btn" data-msg-view="' + esc(c.id) + '">查看此副本</button></div>' +
             (cm || '<div class="msg-res-more">该副本在这些片段中没有独立差异；点「查看此副本」可查看完整内容。</div>') +
             "</div>";
         }).join("");
-        copiesHtml = '<div class="msg-copies"><div class="msg-copies-title">已折叠的 ' + copyCount + " 个副本（点开可直接查看任一副本或其命中片段）：</div>" + itemsHtml + "</div>";
+        copiesHtml = '<div class="msg-copies">' + itemsHtml + "</div>";
       }
-      return '<div class="msg-res">' +
+      return '<div class="msg-res' + (expanded && copyCount > 0 ? " is-fam-rep" : "") + '">' +
         '<div class="msg-res-title"><span>' + hlTerms(s.title || "(无标题)", terms) + "</span>" + ownerBadge +
+        (s.archived ? '<span class="tag ins-archived-tag">已归档</span>' : "") +
         (s.account ? "<em>" + esc(s.account) + "</em>" : "") +
         (s.workspace ? '<span class="tag">' + esc(s.workspace) + "</span>" : "") +
         '<span class="tag">命中 ' + s.hits + "</span>" + toggleBtn +
@@ -5619,9 +5637,10 @@
     var q = (($("#insMsgSearch") || {}).value || "").trim();
     return "请用 workbuddy-toolbox 的对话检索命令（wb_toolbox.py search）帮我按语义筛选并汇总本机对话。\n\n" +
       "我想查的内容：" + (q || "（在这里写你想找的内容）") + "\n" +
-      "范围：" + insRangeDesc() + "；账号：" + insAccountDesc() + "\n\n" +
+      "范围：" + insRangeDesc() + "；账号：" + insAccountDesc() + "\n" +
+      "状态筛选：" + (INS.msgHideArchived !== false ? "隐藏归档会话（默认行为）" : "包含归档会话（请加 --include-archived）") + "；已删除会话默认排除（如确需查找可加 --include-deleted）\n\n" +
       "请这样做：\n" +
-      "1. 先运行 search 子命令检索（可换几组同义关键词；想放宽时加 --any 表示任一命中；限定日期用 --days 或 --start/--end，限定账号用 --account）。\n" +
+      "1. 先运行 search 子命令检索（可换几组同义关键词；想放宽时加 --any 表示任一命中；限定日期用 --days 或 --start/--end，限定账号用 --account；--include-archived/--include-deleted 按上面的状态筛选决定是否加）。\n" +
       "2. 命中疑似相关后，用 --sid 读取该会话完整内容再确认，不要只凭片段下结论。\n" +
       "3. 最后按会话汇总：标题、账号、时间、相关要点（附原话短引），并列出你实际用过的关键词。";
   }
@@ -6159,6 +6178,11 @@
     else if (t.id === "insSort") { INS.sort = t.value || "recent"; INS.page = 1; loadInsights(); }
     else if (t.id === "insGroup") { INS.group = !!t.checked; INS.page = 1; renderInsights(); }
     else if (t.id === "insMergeDup") { INS.mergeDup = !!t.checked; INS.page = 1; insSaveView(); renderInsights(); }
+    else if (t.id === "insHideArchived") {
+      INS.hideArchived = !!t.checked;
+      INS.sid = ""; INS.focus = ""; INS._autoPageSid = "";
+      INS.page = 1; insSaveView(); loadInsights();
+    }
     else if (t.id === "insPageSize") {
       var psv = Number(t.value) || 12;
       INS.pageSize = [12, 24, 48].indexOf(psv) >= 0 ? psv : 12;
@@ -6308,6 +6332,20 @@
         if (qv) { INS.msgRetryN = 0; runMsgSearch(); }
       });
     }
+    var iha = $("#insMsgHideArchived");
+    if (iha) {
+      try {
+        if (localStorage.getItem("wbt-ins-msg-hide-archived") === "0") INS.msgHideArchived = false;
+      } catch (e) {}
+      iha.checked = INS.msgHideArchived !== false;
+      iha.addEventListener("change", function () {
+        INS.msgHideArchived = !!iha.checked;
+        INS.msgExpanded = {};
+        try { localStorage.setItem("wbt-ins-msg-hide-archived", INS.msgHideArchived ? "1" : "0"); } catch (e) {}
+        var qv2 = (INS.msgQuery || ($("#insMsgSearch") && $("#insMsgSearch").value) || "").trim();
+        if (qv2) { INS.msgRetryN = 0; runMsgSearch(); }
+      });
+    }
     var sf = $("#sessFindInput");
     if (sf) sf.addEventListener("input", function () {
       if (SESS.findTimer) clearTimeout(SESS.findTimer);
@@ -6368,6 +6406,8 @@
       });
       if (q.get("ins_group") === "1") INS.group = true;
       if (q.get("ins_merge") === "0") INS.mergeDup = false;
+      if (q.get("ins_hide_archived") === "0") INS.hideArchived = false;
+      else if (q.get("ins_hide_archived") === "1") INS.hideArchived = true;
       if (q.get("ins_open") === "1") INS.openFirst = true;
       if (q.get("sid")) { INS.sid = q.get("sid"); INS.focus = q.get("sid"); }
       if (q.get("ins_more")) {
@@ -6381,6 +6421,8 @@
       if (gp) gp.checked = !!INS.group;
       var md = $("#insMergeDup");
       if (md) md.checked = INS.mergeDup !== false;
+      var ha = $("#insHideArchived");
+      if (ha) ha.checked = INS.hideArchived !== false;
     } catch (e) {}
   })();
 

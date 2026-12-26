@@ -306,7 +306,7 @@
   function currentVerText() {
     var st = null, b = bridge();
     try { if (b && typeof b.getState === "function") st = b.getState(); } catch (e) {}
-    var v = (st && st.version) || (st && st.data && st.data.version) || "1.6.6";
+    var v = (st && st.version) || (st && st.data && st.data.version) || "1.6.7";
     v = String(v);
     return v.charAt(0) === "v" ? v : ("v" + v);
   }

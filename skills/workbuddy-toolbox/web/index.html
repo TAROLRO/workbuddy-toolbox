@@ -369,6 +369,7 @@
                 <option value="context">按上下文占用</option>
               </select>
               <label class="check-label" title="默认合并同源复制的副本并优先显示源本（原始来源）版本；想看副本时点卡片上的展开副本按钮"><input type="checkbox" id="insMergeDup" class="chk" checked><span>合并相同对话</span></label>
+              <label class="check-label" title="隐藏 WorkBuddy 中已归档（status=archived）的会话；已删除会话始终默认不显示。从总览或链接明确跳转某条归档会话时会显示并标注「已归档」"><input type="checkbox" id="insHideArchived" class="chk" checked><span>隐藏归档会话</span></label>
               <label class="check-label"><input type="checkbox" id="insGroup" class="chk"><span>按工作区分组</span></label>
               <button type="button" class="btn small ghost msg-toggle" id="insMsgToggle" aria-expanded="false" aria-controls="msgSearchPanel" title="在全部账号的对话正文里检索关键词">对话检索</button>
             </div>
@@ -382,6 +383,7 @@
               <input class="input slim" id="insMsgSearch" placeholder="关键词（多个词用空格，表示同时包含）" maxlength="120" aria-label="对话检索">
               <label class="check-label"><input type="checkbox" id="insMsgAny" class="chk"><span>任一匹配</span></label>
               <label class="check-label" title="把各账号里源本的纯拷贝 / 相同分支合并为一张卡，优先显示源本；点「展开 N 个副本」可看各小号副本并单独查看"><input type="checkbox" id="insMsgMerge" class="chk" checked><span>合并相同对话</span></label>
+              <label class="check-label" title="正文检索时排除已归档（status=archived）的会话；已删除会话默认不参与检索"><input type="checkbox" id="insMsgHideArchived" class="chk" checked><span>隐藏归档会话</span></label>
               <button type="button" class="btn small primary" id="insMsgGo">检索</button>
               <button type="button" class="btn small ghost" id="insMsgCopy" title="复制一段给 AI 的检索指令（由 AI 调 CLI 语义筛选并汇总）">复制给 AI 检索</button>
               <button type="button" class="btn small ghost" id="insMsgClear" hidden>清空</button>

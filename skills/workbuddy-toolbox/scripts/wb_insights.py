@@ -791,6 +791,7 @@ def _session_meta():
             "model": model or "",
             "context_window": int(cwin or 0),
             "status": status or "",
+            "archived": str(status or "").strip().lower() == "archived",
             "updated_at": int(upd or 0),
             "created_at": int(cre or 0),
             "deleted": bool(deleted) and str(deleted) not in ("", "-1", "0"),
@@ -867,6 +868,7 @@ def _session_card(sid, agg, meta, fmeta, labels):
         "model": (models[0][0] if models else m.get("model") or ""),
         "models": [k for k, _v in models[:3]],
         "status": m.get("status", ""),
+        "archived": bool(m.get("archived")) or str(m.get("status") or "").strip().lower() == "archived",
         "requests": agg["requests"],
         "turns": len(agg["turns"]),
         "input": agg["input"],
@@ -1159,8 +1161,21 @@ def _attach_family_info(sessions_out, meta):
             continue
         mkey = items[0][1]
         if gkey[0] == "orig":
-            rep_sid = true_origin.get(gkey[1]) or ""
-            label = "源本"
+            origin_member = true_origin.get(gkey[1]) or ""
+            member_ids = {str(pair[0].get("id") or "") for pair in items}
+            if origin_member and origin_member in member_ids:
+                rep_sid = origin_member
+                label = "源本"
+            else:
+                # 源本被归档/软删过滤或截断在候选外时，代表必须落在当前可见成员内，且不能冒充「源本」
+                def _vis_rep_key(pair):
+                    c0 = pair[0]
+                    m0 = (meta or {}).get(c0.get("id")) or {}
+                    return (1 if c0.get("is_clone") else 0,
+                            int(m0.get("created_at") or 0) or (10 ** 15),
+                            str(c0.get("id") or ""))
+                rep_sid = sorted(items, key=_vis_rep_key)[0][0]["id"]
+                label = "合并代表"
         else:
             def _cre_key(pair):
                 m = (meta or {}).get(pair[0]["id"]) or {}
@@ -1302,15 +1317,16 @@ def calendar_data(month=None, uid=None):
 def _query_impl(days=7, uid=None, day=None, skill=None, tool=None, cmd=None, search=None,
                 sort="recent", limit=120, account_labels=None, sid=None,
                 start=None, end=None, month=None, cal_month=None, all_dates=False,
-                include_deleted=False):
+                include_deleted=False, hide_archived=True):
     """按范围与筛选条件聚合洞察数据。
 
     全局日期范围：all_dates（全部记录） > 显式 start/end > month(YYYY-MM) > day(YYYY-MM-DD) > days 预设。
     cal_month：月历热力图要展示的月份（默认取范围结束日所在月）。
+    hide_archived=True 时排除 status='archived' 的会话（软删会话仍由 include_deleted 独立控制）。
 
-    sid：定位某个会话。保证它出现在 sessions 中并带 "focus": true（超出 limit 截断或不在当前
-    日期/筛选范围内也会补入），但不强制排到第一位，而是落在当前 sort 排序方式对应的正常位置，
-    由前端翻到它所在页并滚动高亮。
+    sid：定位某个会话。保证它出现在 sessions 中并带 "focus": true（超出 limit 截断、不在当前
+    日期/筛选范围内或属于已隐藏归档会话时也会补入；软删会话仍需 include_deleted=True），
+    但不强制排到第一位，而是落在当前 sort 排序方式对应的正常位置，由前端翻到它所在页并滚动高亮。
     """
     today = date.today()
     s = _parse_ymd(start) if start else None
@@ -1554,7 +1570,7 @@ def _query_impl(days=7, uid=None, day=None, skill=None, tool=None, cmd=None, sea
         tallies[name] = items
         tally_totals[name] = total
 
-    # 会话卡片（默认排除已在客户端软删的对话；积分/Token 历史总消耗仍保留在上方 KPI 以保证账目准确）
+    # 会话卡片（默认排除软删与归档会话；积分/Token 历史总消耗仍保留在上方 KPI 以保证账目准确）
     q = (search or "").strip().lower()
     cards = []
     for sid, agg in per_session.items():
@@ -1562,6 +1578,9 @@ def _query_impl(days=7, uid=None, day=None, skill=None, tool=None, cmd=None, sea
             continue
         m = meta.get(sid) or {}
         if not include_deleted and m.get("deleted"):
+            continue
+        # 明确按 sid 跳转（如从总览点某条归档对话）时允许显示这一张，并带 archived 标记供前端标注
+        if hide_archived and m.get("archived") and sid != focus_sid:
             continue
         fm = fmeta.get(sid) or {}
         if q:
@@ -1627,7 +1646,9 @@ def _query_impl(days=7, uid=None, day=None, skill=None, tool=None, cmd=None, sea
         "range": {"days": days, "start": start_day, "end": end_day, "day": day or "",
                   "all": bool(all_dates)},
         "filters": {"uid": uid or "", "day": day or "", "skill": skill or "", "tool": tool or "",
-                    "cmd": cmd or "", "search": search or "", "sort": sort},
+                    "cmd": cmd or "", "search": search or "", "sort": sort,
+                    "hide_archived": bool(hide_archived), "include_deleted": bool(include_deleted)},
+        "hide_archived": bool(hide_archived),
         "kpi": kpi,
         "daily": daily,
         "calendar": cal,
@@ -1643,13 +1664,35 @@ def _query_impl(days=7, uid=None, day=None, skill=None, tool=None, cmd=None, sea
     }
 
 
+def _session_state_sig():
+    """workbuddy.db 会话状态轻量签名：归档/取消归档/软删后无需等 120s 查询缓存过期即可生效。"""
+    path = db_file()
+    if not os.path.isfile(path):
+        return ()
+    try:
+        con = sqlite3.connect("file:%s?mode=ro" % path.replace("?", "%3F"), uri=True, timeout=2.0)
+        try:
+            row = con.execute(
+                "SELECT COUNT(*), COALESCE(MAX(updated_at),0), "
+                "COALESCE(SUM(CASE WHEN LOWER(COALESCE(status,''))='archived' THEN 1 ELSE 0 END),0), "
+                "COALESCE(SUM(CASE WHEN deleted_at IS NOT NULL "
+                "AND CAST(deleted_at AS TEXT) NOT IN ('','-1','0') THEN 1 ELSE 0 END),0) "
+                "FROM sessions"
+            ).fetchone()
+        finally:
+            con.close()
+        return tuple(row or ())
+    except sqlite3.Error:
+        return ()
+
+
 def query(days=7, uid=None, day=None, skill=None, tool=None, cmd=None, search=None,
           sort="recent", limit=120, account_labels=None, sid=None,
           start=None, end=None, month=None, cal_month=None, all_dates=False,
-          include_deleted=False):
-    """带结果缓存的 query 包装：索引 epoch、今日日期与全部筛选参数共同决定键值。
+          include_deleted=False, hide_archived=True):
+    """带结果缓存的 query 包装：索引 epoch、会话归档/删除状态、今日日期与全部筛选参数共同决定键值。
 
-    索引无变化时重复请求（15 秒轮询、来回切筛选/分页）直接返回缓存，毫秒级完成；
+    索引与会话状态无变化时重复请求（15 秒轮询、来回切筛选/分页）直接返回缓存，毫秒级完成；
     返回浅拷贝并实时刷新 index.running 等进度字段，不影响前端对索引进度的判断。
     """
     try:
@@ -1659,10 +1702,11 @@ def query(days=7, uid=None, day=None, skill=None, tool=None, cmd=None, search=No
     labels_key = tuple(sorted((str(k), str(v)) for k, v in (account_labels or {}).items()))
     with _QUERY_CACHE_LOCK:
         epoch = _QUERY_EPOCH[0]
-    key = (epoch, date.today().isoformat(), days, str(uid or ""), str(day or ""),
+    key = (epoch, date.today().isoformat(), _session_state_sig(), days, str(uid or ""), str(day or ""),
            str(skill or ""), str(tool or ""), str(cmd or ""), str(search or ""),
            str(sort or "recent"), lim, str(sid or ""), str(start or ""), str(end or ""),
-           str(month or ""), str(cal_month or ""), bool(all_dates), bool(include_deleted), labels_key)
+           str(month or ""), str(cal_month or ""), bool(all_dates), bool(include_deleted),
+           bool(hide_archived), labels_key)
     now = time.time()
     with _QUERY_CACHE_LOCK:
         ent = _QUERY_CACHE.get(key)
@@ -1677,7 +1721,7 @@ def query(days=7, uid=None, day=None, skill=None, tool=None, cmd=None, search=No
         days=days, uid=uid, day=day, skill=skill, tool=tool, cmd=cmd, search=search,
         sort=sort, limit=limit, account_labels=account_labels, sid=sid,
         start=start, end=end, month=month, cal_month=cal_month, all_dates=all_dates,
-        include_deleted=include_deleted,
+        include_deleted=include_deleted, hide_archived=hide_archived,
     )
     if isinstance(res, dict) and res.get("ok") is not False:
         with _QUERY_CACHE_LOCK:
@@ -1761,6 +1805,7 @@ def _compact_copy_card(m):
         "workspace": m.get("workspace", ""),
         "uid": m.get("uid", ""),
         "account": m.get("account", ""),
+        "archived": bool(m.get("archived")),
         "hits": m.get("hits", 0),
         "last_ts": m.get("last_ts", 0),
         "matches": m.get("matches") or [],
@@ -1771,13 +1816,16 @@ def _compact_copy_card(m):
 
 def search_messages(query, uid=None, days=0, start=None, end=None, all_dates=False,
                     role=None, limit=60, per_session=3, any_term=False, sid=None,
-                    account_labels=None, merge_dup=False, include_deleted=False):
+                    account_labels=None, merge_dup=False, include_deleted=False,
+                    hide_archived=True):
     """跨账号检索对话正文（用户 / 助手可见文本）。
 
     - 关键词按空白切分，默认全部命中（AND）；any_term=True 时任一命中（OR）。
     - 结果按会话聚合，每个会话返回最近 per_session 条命中片段；按最近命中时间倒序。
     - merge_dup=True 时把同源纯拷贝副本 / 相同分支（及高置信完全相同片段副本）合并成一张卡，
       代表卡源本优先，其余命中副本放在 copies 里供前端「展开副本」查看；limit 作用于合并后的卡片数。
+    - hide_archived=True 时排除 status='archived' 会话（明确指定 sid 单会话检索时除外）；
+      include_deleted=False 默认排除软删会话，两者互不影响。
     """
     raw_q = str(query or "").strip()
     terms = [t for t in re.split(r"\s+", raw_q) if t][:8]
@@ -1785,12 +1833,14 @@ def search_messages(query, uid=None, days=0, start=None, end=None, all_dates=Fal
         return {"ok": False, "error": {"code": "EMPTY_QUERY", "message": "请输入要检索的关键词"}}
     meta = _session_meta()
     labels = account_labels or {}
+    eff_hide_archived = bool(hide_archived and not sid)
     allowed = None
     if uid:
         allowed = set(s for s, m in meta.items() if m.get("uid") == uid)
         if not allowed:
             return {"ok": True, "query": raw_q, "terms": terms, "any": bool(any_term),
-                    "total_hits": 0, "sessions": [], "sessions_total": 0, "scanned": 0}
+                    "total_hits": 0, "sessions": [], "sessions_total": 0, "scanned": 0,
+                    "merge_dup": bool(merge_dup), "hide_archived": eff_hide_archived}
     lo, hi = _search_range_ms(days=days, start=start, end=end, all_dates=all_dates)
 
     where = []
@@ -1800,10 +1850,12 @@ def search_messages(query, uid=None, days=0, start=None, end=None, all_dates=Fal
         like_parts.append("text LIKE ? ESCAPE '\\'")
         args.append("%" + _escape_like(t) + "%")
     where.append("(" + (" OR " if any_term else " AND ").join(like_parts) + ")")
-    deleted_sids = sorted(s for s, m in meta.items() if m.get("deleted"))
-    if not include_deleted and deleted_sids and len(deleted_sids) <= 30000:
-        where.append("session_id NOT IN (%s)" % ",".join("?" * len(deleted_sids)))
-        args.extend(deleted_sids)
+    deleted_set = set(s for s, m in meta.items() if not include_deleted and m.get("deleted"))
+    archived_set = set(s for s, m in meta.items() if eff_hide_archived and m.get("archived"))
+    exclude_set = deleted_set | archived_set
+    if exclude_set and len(exclude_set) <= 30000:
+        where.append("session_id NOT IN (%s)" % ",".join("?" * len(exclude_set)))
+        args.extend(sorted(exclude_set))
     if role in ("user", "assistant"):
         where.append("role = ?")
         args.append(role)
@@ -1834,9 +1886,8 @@ def search_messages(query, uid=None, days=0, start=None, end=None, all_dates=Fal
 
     groups = {}
     order = []
-    deleted_set = set(deleted_sids) if (not include_deleted and deleted_sids) else set()
     for msid, midx, ts, mrole, text in rows:
-        if deleted_set and msid in deleted_set:
+        if exclude_set and msid in exclude_set:
             continue
         g = groups.get(msid)
         if g is None:
@@ -1865,6 +1916,7 @@ def search_messages(query, uid=None, days=0, start=None, end=None, all_dates=Fal
             "cwd": cwd,
             "uid": m.get("uid", ""),
             "account": labels.get(m.get("uid", ""), ""),
+            "archived": bool(m.get("archived")),
             "hits": g["hits"],
             "last_ts": g["matches"][0]["ts"] if g["matches"] else 0,
             "matches": g["matches"],
@@ -1942,6 +1994,8 @@ def search_messages(query, uid=None, days=0, start=None, end=None, all_dates=Fal
         "sessions_total": len(order),
         "merged_sessions_total": int(merged_total) if merge_dup else len(sessions),
         "merge_dup": bool(merge_dup),
+        "hide_archived": eff_hide_archived,
+        "include_deleted": bool(include_deleted),
         "scanned": int(scanned),
         "truncated": len(rows) >= 4000,
         "index": dict(index_status()),

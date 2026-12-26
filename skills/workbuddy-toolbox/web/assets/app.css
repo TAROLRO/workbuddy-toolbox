@@ -24,6 +24,13 @@
   --danger-soft:rgba(214,69,69,.09);
   --warm:#A66A12;
   --warm-soft:rgba(214,158,46,.16);
+  --oa-border:rgba(226,126,20,.48);
+  --oa-border-soft:rgba(226,126,20,.32);
+  --oa-strong:rgba(217,119,6,.72);
+  --oa-wash:rgba(251,146,60,.065);
+  --oa-ink:#B85E0B;
+  --oa-pill:rgba(234,124,24,.11);
+  --oa-line:rgba(226,126,20,.26);
   --bar-zero:#E3EAE8;
   --chart-from:#00BE97;
   --chart-to:rgba(0,190,151,.38);
@@ -57,6 +64,13 @@
   --danger-soft:rgba(255,122,122,.12);
   --warm:#EFC16B;
   --warm-soft:rgba(239,193,107,.12);
+  --oa-border:rgba(248,171,82,.55);
+  --oa-border-soft:rgba(248,171,82,.36);
+  --oa-strong:rgba(251,181,96,.82);
+  --oa-wash:rgba(251,146,60,.075);
+  --oa-ink:#F5BA68;
+  --oa-pill:rgba(248,171,82,.13);
+  --oa-line:rgba(248,171,82,.30);
   --bar-zero:#2A322F;
   --chart-from:#4CF0CE;
   --chart-to:rgba(76,240,206,.30);
@@ -918,9 +932,31 @@ body.busy .view{opacity:.72;pointer-events:none}
 .ins-card-foot{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
 .tag{font-size:10.5px;color:var(--text-2);background:var(--surface-2);border-radius:6px;padding:1px 7px;white-space:nowrap}
 .tag.warn{color:var(--warm);background:var(--warm-soft)}
-.ins-owner-tag{color:var(--brand-ink);background:var(--brand-soft);font-weight:600}
-.ins-fam-toggle.is-on{background:var(--brand-soft);border-color:var(--brand-line);color:var(--brand-ink)}
-.ins-card.ins-dup-child{border-left:3px solid var(--brand-line)}
+.ins-archived-tag{color:var(--text-2);background:var(--surface-3)}
+/* 源本标签全局统一为紫色（与总览 .conv-owner-tag、对话检索 .msg-owner-badge 一致） */
+.ins-owner-tag{font-weight:600;color:#6d4fd0;background:rgba(139,92,246,.12);border:1px solid rgba(139,92,246,.24)}
+[data-theme=dark] .ins-owner-tag{color:#d6c7ff;background:rgba(167,139,250,.15);border-color:rgba(167,139,250,.30)}
+/* 副本标签独立暖橙胶囊，不再复用警告色 .tag.warn（避免与“压缩 N 次 / 异常”混淆） */
+.ins-copy-tag,.msg-copy-head .msg-copy-label{
+  font-size:10.5px;font-weight:600;font-variant-numeric:tabular-nums;line-height:1.45;
+  color:var(--oa-ink);background:var(--oa-pill);border:1px solid var(--oa-line);
+  border-radius:6px;padding:1px 7px;white-space:nowrap;
+}
+.ins-fam-toggle.is-on{background:var(--oa-pill);border-color:var(--oa-border);color:var(--oa-ink);font-weight:600}
+/* 方案 B（色阶边轨 + 序号）：仅展开态生效，平铺网格顺序不变。
+   左色阶轨用 ::before 绘制（::after 留给聚焦紫环），避免 hover / open / focus 动画覆盖 inset box-shadow 导致色轨消失 */
+.ins-card.ins-fam-rep{
+  position:relative;border:1.5px solid var(--oa-border);padding-left:17px;
+  background:linear-gradient(90deg,var(--oa-wash),var(--surface) 26%);
+}
+.ins-card.ins-fam-copy{position:relative;border:1.5px solid var(--oa-border-soft);background:var(--surface)}
+.ins-card.ins-fam-rep::before,.ins-card.ins-fam-copy::before{
+  content:"";position:absolute;left:0;top:0;bottom:0;width:4px;border-radius:12px 0 0 12px;background:var(--oa-strong);pointer-events:none;
+}
+.ins-card.ins-fam-copy::before{width:3px;background:var(--oa-border);border-radius:12px 0 0 12px}
+.ins-card.ins-fam-rep:hover,.ins-card.ins-fam-copy:hover{border-color:var(--oa-strong)}
+.ins-card.ins-fam-rep.open{border-color:var(--oa-border)}
+.ins-card.ins-fam-copy.open{border-color:var(--oa-border-soft)}
 .ins-detail{display:none;border-top:1px solid var(--line);padding-top:11px;flex-direction:column;gap:9px}
 .ins-card.open .ins-detail{display:flex}
 .ins-card.open{border-color:var(--brand-line)}
@@ -998,15 +1034,26 @@ body.busy .view{opacity:.72;pointer-events:none}
 .msg-res-empty{padding:16px 8px;text-align:center;font-size:12.5px;color:var(--text-3)}
 .msg-owner-badge{font-size:10.5px;font-weight:600;color:#6d4fd0;background:rgba(139,92,246,.12);border:1px solid rgba(139,92,246,.24);border-radius:6px;padding:1px 7px;white-space:nowrap}
 [data-theme=dark] .msg-owner-badge{color:#d6c7ff;background:rgba(167,139,250,.15);border-color:rgba(167,139,250,.3)}
-.msg-copies-btn.is-on{background:rgba(139,92,246,.12);border-color:rgba(139,92,246,.35);color:#6d4fd0}
-[data-theme=dark] .msg-copies-btn.is-on{color:#d6c7ff}
-.msg-copies{margin-top:9px;padding:9px 10px 4px;border-radius:10px;background:var(--surface-2);border:1px dashed rgba(139,92,246,.32);display:flex;flex-direction:column;gap:8px}
-.msg-copies-title{font-size:11.5px;font-weight:600;color:var(--text-2)}
-.msg-copy-item{padding-top:8px;border-top:1px solid var(--line)}
-.msg-copy-item:first-of-type{border-top:none;padding-top:2px}
+.msg-copies-btn.is-on{background:var(--oa-pill);border-color:var(--oa-border);color:var(--oa-ink);font-weight:600}
+.msg-copies{margin-top:6px;padding:0;background:transparent;border:0;display:flex;flex-direction:column;gap:8px}
+/* 对话检索：展开态代表卡与副本卡同样走方案 B 色阶边轨 */
+.msg-res.is-fam-rep{
+  position:relative;border:1.5px solid var(--oa-border);padding:10px 12px 10px 15px;
+  background:linear-gradient(90deg,var(--oa-wash),var(--surface) 30%);
+}
+.msg-res.is-fam-rep::before{
+  content:"";position:absolute;left:0;top:0;bottom:0;width:4px;border-radius:10px 0 0 10px;background:var(--oa-strong);pointer-events:none;
+}
+.msg-res.is-fam-rep:hover{border-color:var(--oa-strong)}
+.msg-copies .msg-copy-item.is-fam-copy{
+  position:relative;margin-top:0;padding:9px 10px 9px 12px;border-radius:10px;
+  background:var(--surface);border:1.5px solid var(--oa-border-soft);
+}
+.msg-copies .msg-copy-item.is-fam-copy::before{
+  content:"";position:absolute;left:0;top:0;bottom:0;width:3px;border-radius:8px 0 0 8px;background:var(--oa-border);pointer-events:none;
+}
+.msg-copies .msg-copy-item.is-fam-copy:hover{border-color:var(--oa-border)}
 .msg-copy-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:11.5px}
-.msg-copy-head .msg-copy-label{font-size:10.5px;color:#6d4fd0;font-weight:600}
-[data-theme=dark] .msg-copy-head .msg-copy-label{color:#c4b5fd}
 .msg-copy-head em{font-style:normal;font-size:11px;font-weight:500;color:var(--brand-ink);background:var(--brand-soft);border-radius:6px;padding:1px 7px;white-space:nowrap}
 .conv-owner-tag{display:inline-block;font-size:10px;font-weight:600;color:#6d4fd0;background:rgba(139,92,246,.12);border-radius:5px;padding:1px 6px;margin-right:6px;vertical-align:1px;white-space:nowrap}
 [data-theme=dark] .conv-owner-tag{color:#d6c7ff;background:rgba(167,139,250,.16)}

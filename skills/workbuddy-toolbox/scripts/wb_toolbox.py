@@ -39,7 +39,7 @@ from datetime import datetime
 from string import Template
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "1.6.6"
+VERSION = "1.6.7"
 # v1.6.0 省心共享配置向导：升级自 1.5.x 的用户引导完成/跳过后写 1.6.0，本版本不再重复弹
 GUIDE_VERSION = "1.6.0"
 
@@ -2362,6 +2362,8 @@ def cmd_search(args):
         per_session=getattr(args, "per_session", 3) or 3,
         any_term=bool(getattr(args, "any_term", False)), sid=getattr(args, "sid", None),
         account_labels=labels, merge_dup=bool(getattr(args, "merge_dup", False)),
+        include_deleted=bool(getattr(args, "include_deleted", False)),
+        hide_archived=not bool(getattr(args, "include_archived", False)),
     )
     res["command"] = "search"
     res["index"] = mod.index_status()
@@ -11135,6 +11137,10 @@ def _ui_handler_class():
                         cal_month=_q("cal") or None,
                         all_dates=_q("all").lower() in ("1", "true", "yes", "on"),
                         include_deleted=_q("include_deleted").lower() in ("1", "true", "yes", "on"),
+                        hide_archived=(
+                            _q("hide_archived", "1").lower() not in ("0", "false", "no", "off")
+                            and _q("include_archived").lower() not in ("1", "true", "yes", "on")
+                        ),
                     )
                     return self._json(200, data)
                 except Exception as e:  # noqa: BLE001
@@ -11192,6 +11198,10 @@ def _ui_handler_class():
                         sid=_mq("sid") or None, account_labels=labels,
                         merge_dup=_mq("merge", "1").lower() not in ("0", "false", "no", "off"),
                         include_deleted=_mq("include_deleted").lower() in ("1", "true", "yes", "on"),
+                        hide_archived=(
+                            _mq("hide_archived", "1").lower() not in ("0", "false", "no", "off")
+                            and _mq("include_archived").lower() not in ("1", "true", "yes", "on")
+                        ),
                     )
                     return self._json(200, data)
                 except Exception as e:  # noqa: BLE001
@@ -11823,6 +11833,10 @@ def build_parser():
     p.add_argument("--per-session", type=int, default=3, help="每个会话返回的命中片段数，默认 3")
     p.add_argument("--merge", dest="merge_dup", action="store_true",
                    help="合并相同对话（同源副本折叠到源本卡，副本列表见 copies 字段）")
+    p.add_argument("--include-archived", action="store_true",
+                   help="包含已归档会话（默认隐藏 status=archived；指定 --sid 时不受归档隐藏限制）")
+    p.add_argument("--include-deleted", action="store_true",
+                   help="包含已在客户端软删的会话（默认排除 deleted_at 非空）")
     p.add_argument("--no-index", action="store_true", help="跳过索引同步（默认先增量同步再检索）")
 
     p = sub.add_parser("accounts", help="账号绑定、列表与切换")
