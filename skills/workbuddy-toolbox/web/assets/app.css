@@ -888,6 +888,9 @@ body.busy .view{opacity:.72;pointer-events:none}
   .heat-info{min-width:0;width:100%}
 }
 
+/* 用量与统计图表页：KPI 大卡内部仍用分隔线（不变），外部各区块之间统一 16px 间距，避免上下边框 0 间距粘连 */
+#insPane-charts{display:flex;flex-direction:column;gap:16px}
+#insPane-charts[hidden]{display:none}
 .ins-tallies{display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:16px;align-items:stretch}
 .ins-tallies > .card{display:flex;flex-direction:column}
 .tally{display:flex;flex-direction:column}
@@ -943,17 +946,18 @@ body.busy .view{opacity:.72;pointer-events:none}
   border-radius:6px;padding:1px 7px;white-space:nowrap;
 }
 .ins-fam-toggle.is-on{background:var(--oa-pill);border-color:var(--oa-border);color:var(--oa-ink);font-weight:600}
-/* 方案 B（色阶边轨 + 序号）：仅展开态生效，平铺网格顺序不变。
-   左色阶轨用 ::before 绘制（::after 留给聚焦紫环），避免 hover / open / focus 动画覆盖 inset box-shadow 导致色轨消失 */
+/* 方案 A（内嵌胶囊短轨）：仅展开副本组时生效，平铺网格顺序不变。
+   色轨用 ::before 画成宽 3px 的圆头胶囊，悬浮在「内框」与「文字」之间的左内边距带正中，不贴边、不碰外框圆角；
+   卡片外框与 padding 与普通卡完全一致（1px 边框、padding-left 15px，文字左沿统一 16px），展开/收起文字零偏移。 */
 .ins-card.ins-fam-rep{
-  position:relative;border:1.5px solid var(--oa-border);padding-left:17px;
+  position:relative;border:1px solid var(--oa-border);padding:14px 15px;
   background:linear-gradient(90deg,var(--oa-wash),var(--surface) 26%);
 }
-.ins-card.ins-fam-copy{position:relative;border:1.5px solid var(--oa-border-soft);background:var(--surface)}
+.ins-card.ins-fam-copy{position:relative;border:1px solid var(--oa-border-soft);padding:14px 15px;background:var(--surface)}
 .ins-card.ins-fam-rep::before,.ins-card.ins-fam-copy::before{
-  content:"";position:absolute;left:0;top:0;bottom:0;width:4px;border-radius:12px 0 0 12px;background:var(--oa-strong);pointer-events:none;
+  content:"";position:absolute;left:6px;top:15px;bottom:15px;width:3px;border-radius:999px;background:var(--oa-strong);pointer-events:none;
 }
-.ins-card.ins-fam-copy::before{width:3px;background:var(--oa-border);border-radius:12px 0 0 12px}
+.ins-card.ins-fam-copy::before{width:3px;background:var(--oa-border)}
 .ins-card.ins-fam-rep:hover,.ins-card.ins-fam-copy:hover{border-color:var(--oa-strong)}
 .ins-card.ins-fam-rep.open{border-color:var(--oa-border)}
 .ins-card.ins-fam-copy.open{border-color:var(--oa-border-soft)}
@@ -961,12 +965,22 @@ body.busy .view{opacity:.72;pointer-events:none}
 .ins-card.open .ins-detail{display:flex}
 .ins-card.open{border-color:var(--brand-line)}
 @property --wbt-focus-angle{syntax:"<angle>";inherits:false;initial-value:0deg}
-.ins-card.focus{
+/* 提升 .focus 特异性（压过 .ins-fam-rep.open / .ins-fam-copy.open 的橙色 border-color），聚焦时不再出现“外紫环里橙框”套娃 */
+.ins-card.focus,
+.ins-card.open.focus,
+.ins-card.ins-fam-rep.focus,
+.ins-card.ins-fam-copy.focus,
+.ins-card.ins-fam-rep.open.focus,
+.ins-card.ins-fam-copy.open.focus{
   position:relative;z-index:2;
   border-color:rgba(167,139,250,.95);
   animation:insFocusHalo 2.2s ease-in-out infinite;
 }
-.ins-card.focus:hover{
+.ins-card.focus:hover,
+.ins-card.ins-fam-rep.focus:hover,
+.ins-card.ins-fam-copy.focus:hover,
+.ins-card.ins-fam-rep.open.focus:hover,
+.ins-card.ins-fam-copy.open.focus:hover{
   border-color:rgba(167,139,250,1);
   box-shadow:0 0 0 3px rgba(196,181,253,.48),0 0 26px rgba(139,92,246,.48),0 0 48px rgba(167,139,250,.24);
 }
@@ -1036,21 +1050,21 @@ body.busy .view{opacity:.72;pointer-events:none}
 [data-theme=dark] .msg-owner-badge{color:#d6c7ff;background:rgba(167,139,250,.15);border-color:rgba(167,139,250,.3)}
 .msg-copies-btn.is-on{background:var(--oa-pill);border-color:var(--oa-border);color:var(--oa-ink);font-weight:600}
 .msg-copies{margin-top:6px;padding:0;background:transparent;border:0;display:flex;flex-direction:column;gap:8px}
-/* 对话检索：展开态代表卡与副本卡同样走方案 B 色阶边轨 */
+/* 对话检索：与「会话」卡片统一走方案 A 内嵌胶囊短轨；代表卡与副本卡文字左沿统一在 x=13px（1px 边框 + 12px padding），色轨同起点上下对齐 */
 .msg-res.is-fam-rep{
-  position:relative;border:1.5px solid var(--oa-border);padding:10px 12px 10px 15px;
+  position:relative;border:1px solid var(--oa-border);padding:10px 12px;
   background:linear-gradient(90deg,var(--oa-wash),var(--surface) 30%);
 }
 .msg-res.is-fam-rep::before{
-  content:"";position:absolute;left:0;top:0;bottom:0;width:4px;border-radius:10px 0 0 10px;background:var(--oa-strong);pointer-events:none;
+  content:"";position:absolute;left:4px;top:10px;bottom:10px;width:3px;border-radius:999px;background:var(--oa-strong);pointer-events:none;
 }
 .msg-res.is-fam-rep:hover{border-color:var(--oa-strong)}
 .msg-copies .msg-copy-item.is-fam-copy{
-  position:relative;margin-top:0;padding:9px 10px 9px 12px;border-radius:10px;
-  background:var(--surface);border:1.5px solid var(--oa-border-soft);
+  position:relative;margin-top:0;padding:9px 12px;border-radius:10px;
+  background:var(--surface);border:1px solid var(--oa-border-soft);
 }
 .msg-copies .msg-copy-item.is-fam-copy::before{
-  content:"";position:absolute;left:0;top:0;bottom:0;width:3px;border-radius:8px 0 0 8px;background:var(--oa-border);pointer-events:none;
+  content:"";position:absolute;left:4px;top:9px;bottom:9px;width:3px;border-radius:999px;background:var(--oa-border);pointer-events:none;
 }
 .msg-copies .msg-copy-item.is-fam-copy:hover{border-color:var(--oa-border)}
 .msg-copy-head{display:flex;align-items:center;gap:8px;flex-wrap:wrap;font-size:11.5px}

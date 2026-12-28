@@ -23,6 +23,7 @@
     mg_follow_relay: true,
     mg_show_tech: false,
     ui_hide_client_card: false,
+    ui_show_nav_counts: false,
     share_new_account_policy: "ask",
     lane_protect_minutes: 30,
     default_stats_days: 30
@@ -100,7 +101,7 @@
     out.travel_auto_enabled = src.travel_auto_enabled !== undefined ? !!src.travel_auto_enabled : DEFAULTS.travel_auto_enabled;
     out.travel_time = validTime(src.travel_time);
     out.mg_default_mode = src.mg_default_mode === "move" ? "move" : "copy";
-    ["mg_filter_local", "mg_follow_switch", "mg_follow_relay", "mg_show_tech", "ui_hide_client_card"].forEach(function (k) {
+    ["mg_filter_local", "mg_follow_switch", "mg_follow_relay", "mg_show_tech", "ui_hide_client_card", "ui_show_nav_counts"].forEach(function (k) {
       out[k] = src[k] !== undefined ? !!src[k] : DEFAULTS[k];
     });
     var ex = (src.mg_extras && typeof src.mg_extras === "object") ? src.mg_extras : {};
@@ -303,10 +304,19 @@
     }
   }
 
+  function serverRenderedVer() {
+    try {
+      var el = document.getElementById("verLbl");
+      var t = el && String(el.textContent || "").replace(/^v/, "").trim();
+      if (t && /^\d+\.\d+\.\d+/.test(t)) return t;
+    } catch (e) {}
+    return "";
+  }
+
   function currentVerText() {
     var st = null, b = bridge();
     try { if (b && typeof b.getState === "function") st = b.getState(); } catch (e) {}
-    var v = (st && st.version) || (st && st.data && st.data.version) || "1.6.7";
+    var v = (st && st.version) || (st && st.data && st.data.version) || serverRenderedVer() || "1.6.8";
     v = String(v);
     return v.charAt(0) === "v" ? v : ("v" + v);
   }
@@ -745,6 +755,10 @@
         }
         var curDesc = document.getElementById("stAutostartDesc");
         if (curDesc && document.contains(curDesc)) curDesc.textContent = a.summary || (want ? "已开启开机自启" : "已关闭开机自启");
+        // 同步全局 /api/state 缓存（总览页「开机自启」卡片等立即读取最新状态）
+        if (b && typeof b.loadState === "function") {
+          try { Promise.resolve(b.loadState({ force: true })).catch(function () {}); } catch (e0) {}
+        }
         toast(r.report || "开机自启设置已保存", "ok");
       } else {
         restoreAutostartUi();
@@ -914,7 +928,7 @@
       } else if (act === "reset-migration") {
         readDomIntoDraft(draft, document.getElementById("stContent"));
         var def = clone(DEFAULTS);
-        ["mg_default_mode", "mg_filter_local", "mg_extras", "mg_follow_switch", "mg_follow_relay", "mg_show_tech", "ui_hide_client_card", "share_new_account_policy", "lane_protect_minutes"].forEach(function (k) {
+        ["mg_default_mode", "mg_filter_local", "mg_extras", "mg_follow_switch", "mg_follow_relay", "mg_show_tech", "ui_hide_client_card", "ui_show_nav_counts", "share_new_account_policy", "lane_protect_minutes"].forEach(function (k) {
           draft[k] = clone(def[k]);
         });
         renderTabContent();
@@ -1078,6 +1092,7 @@
           '<div class="st-card">' +
             switchHtml("mg_show_tech", "显示技术细节（编号、哈希值等）", "默认关闭即简洁模式：列表里不显示 L-编号和来源标签，只保留标题、内容和状态", !!draft.mg_show_tech) +
             switchHtml("ui_hide_client_card", "隐藏左下角客户端状态小卡片", "开启后左下角只保留「设置」入口，少一块信息", !!draft.ui_hide_client_card) +
+            switchHtml("ui_show_nav_counts", "显示侧边栏数字气泡（账号数 / 对话数）", "默认关闭，避免把「4 个账号」「52 条对话」误看成未读提醒；鼠标悬停导航项仍可随时查看数量", !!draft.ui_show_nav_counts) +
           "</div></div>" +
         '<div class="st-page-foot">' +
           '<div class="st-page-foot-left"><button type="button" class="link-btn" data-stact="reset-migration">恢复本页默认值</button><span class="st-hint" id="stResetHint"></span></div>' +

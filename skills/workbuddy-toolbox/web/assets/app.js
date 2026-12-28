@@ -1111,10 +1111,11 @@
     $("#sumTokensMeta").textContent = byDay.length ? ((u.totals && u.totals.model_records) || 0) + " 次模型调用" : "暂无本机用量数据";
 
     var au = d.autostart || {};
-    $("#autoVal").textContent = au.installed ? "已开启" : "未开启";
-    $("#autoMeta").textContent = au.installed
-      ? (au.backend === "task" ? "Windows 计划任务 · 登录后与每日 " + (au.travel_time || "08:00") + " 自动签到、派猫猫" : (au.daemon_running ? "守护进程运行中 · 登录自启" : "登录 Windows 后自动启动"))
-      : "未安装开机自启任务";
+    var auOn = au.enabled !== undefined ? !!au.enabled : !!au.installed;
+    $("#autoVal").textContent = auOn ? "已开启" : "未开启";
+    $("#autoMeta").textContent = au.available === false
+      ? (au.summary || "状态暂不可用")
+      : (auOn ? "Windows 计划任务 · 登录 Windows 后自动启动" : "已关闭 · 下次开机不会自动启动");
     return { cSum: cSum, tSum: tSum };
   }
 
@@ -1471,10 +1472,22 @@
     }).join("");
   }
 
+  /* URL 上的一次性定位参数 ?sid= 在定位消费后立即清除，避免刷新或切页时复活定位 */
+  function clearInsUrlSid() {
+    try {
+      var u = new URL(window.location.href);
+      if (u.searchParams.has("sid")) {
+        u.searchParams.delete("sid");
+        history.replaceState(null, "", u.pathname + u.search + (u.hash || ""));
+      }
+    } catch (e) {}
+  }
+
   function openInInsights(sid) {
     if (!sid) { showToast("这条记录没有会话编号，无法定位到洞察页。", "err"); return; }
-    INS.sid = sid;
+    INS.sid = sid;                  // 仅本次定位请求传给后端（保证归档/超 limit 目标能被带回），定位完成后立即清空
     INS.focus = sid;
+    INS.hlSid = sid;                // 视觉紫环标记（纯前端状态，不传给后端），保留到手动收起
     INS._autoPageSid = "";          // 清空已自动定位记录：重复点击同一条会话也重新定位过去
     var sortSel = $("#insSort");
     if (sortSel && INS.sort) sortSel.value = INS.sort;
@@ -1563,6 +1576,7 @@
     box.classList.toggle("pool-grid-4", accts.length === 4);
     $("#poolCountChip").textContent = accts.length > 6 ? (accts.length + " 个绑定 · 可滚动") : (accts.length + " 个绑定");
     $("#navAccounts").textContent = accts.length;
+    applyNavCounts();
     if (!accts.length) {
       box.classList.remove("pool-grid-4");
       var cur = d.account || {};
@@ -2085,7 +2099,7 @@
           state.sessionsError = msgOf(d);
         }
         var navC = $("#navSessions");
-        if (navC) navC.textContent = state.sessions.length;
+        if (navC) { navC.textContent = state.sessions.length; applyNavCounts(); }
         // 搜索输入或行内下拉持有焦点时，静默轮询只刷新数据，不重绘行 DOM
         var busyFocus = silent && (document.activeElement === $("#wbSearch") || isCselActiveIn($("#wbList")) || ($("#wbList") && $("#wbList").contains(document.activeElement)));
         if (state.view === "migration" && MG.tab === "workbench" && !busyFocus) renderSessions();
@@ -2174,7 +2188,7 @@
     var all = state.sessions || [];
     var list = visibleSessions();
     var navC = $("#navSessions");
-    if (navC) navC.textContent = all.length;
+    if (navC) { navC.textContent = all.length; applyNavCounts(); }
     if (state.sessionsLoading && !all.length) {
       box.innerHTML = '<div class="sess-loading"><span class="spin"></span>正在读取该账号的对话记录…</div>';
       $("#wbEmpty").hidden = true;
@@ -4182,6 +4196,7 @@
     var cfg = d.config || {};
     var cc = $("#clientCard");
     if (cc) cc.style.display = (d.config && d.config.ui_hide_client_card) ? "none" : "";
+    applyNavCounts();
     if (d.config && !MG._prefsInitDone) {
       MG._prefsInitDone = true;
       applyMigrationPrefs(d.config, false);
@@ -4281,6 +4296,7 @@
         }
         var cc = $("#clientCard");
         if (cc) cc.style.display = (d.config && d.config.ui_hide_client_card) ? "none" : "";
+        applyNavCounts();
         var lbl = $("#syncLbl");
         if (lbl) lbl.textContent = "更新于 " + clockNow();
         if (state.view !== viewAt || state.days !== daysAt) return; // 已切页/切范围：只更新数据，不重绘当前页面
@@ -4312,6 +4328,26 @@
     var t = Date.parse(st.updated_at || "");
     if (isFinite(t) && Date.now() - t > 10 * 60 * 1000) return;
     watchSwitch(st.name, st.uid, st.id);
+  }
+
+  /* 侧边栏数量气泡默认隐藏（只是账号数/当前来源会话数，不是未读或待办）；可在设置开启，悬停始终可见数量说明 */
+  function applyNavCounts() {
+    var show = !!(state.data && state.data.config && state.data.config.ui_show_nav_counts);
+    var na = $("#navAccounts"), ns = $("#navSessions");
+    if (na) {
+      na.style.display = show ? "" : "none";
+      var nA = parseInt(na.textContent, 10) || 0;
+      na.title = "本地账号总数：" + nA + " 个（数量统计，非待办提醒）";
+      var navA = na.closest ? na.closest(".nav-item") : null;
+      if (navA) navA.title = "账号与接力（当前共 " + nA + " 个账号）";
+    }
+    if (ns) {
+      ns.style.display = show ? "" : "none";
+      var nS = parseInt(ns.textContent, 10) || 0;
+      ns.title = "当前来源账号的对话总数：" + nS + " 条（数量统计，非未读或待迁移提醒）";
+      var navS = ns.closest ? ns.closest(".nav-item") : null;
+      if (navS) navS.title = "对话迁移（当前来源账号共 " + nS + " 条对话）";
+    }
   }
 
   /* ---------- 视图切换 ---------- */
@@ -4366,7 +4402,7 @@
     tab: "sessions", days: 7, start: "", end: "", all: false, uid: "", day: "", skill: "", tool: "", cmd: "", search: "",
     sort: "recent", group: false, mergeDup: true, hideArchived: true, expandedLids: {}, _famByRep: {}, data: null, loading: false, timer: null,
     page: 1, pageSize: 12, _autoPageSid: "",
-    sid: "", focus: "", more: { skill: false, tool: false, cmd: false },
+    sid: "", focus: "", hlSid: "", more: { skill: false, tool: false, cmd: false },
     cal: null, calMonth: "", calPick: false, calPickYear: 0, calCache: {}, calLoading: "",
     beforeDay: null, pending: false,
     openSids: {}, restoreScroll: 0,
@@ -5325,15 +5361,14 @@
       } else {
         box.innerHTML = renderSlice.map(insCardHtml).join("");
       }
-      // 恢复上次展开的会话：刷新 / 定时重拉都不再把展开状态冲掉
-      if (INS.openSids || INS.sid) {
+      // 恢复上次展开的会话与紫环：重绘不把用户手动展开/聚焦的视觉状态冲掉（hlSid 仅前端展示，不触发后端定位）
+      if (INS.openSids || INS.hlSid) {
         var openCards = box.querySelectorAll(".ins-card");
         for (var oi = 0; oi < openCards.length; oi++) {
           var osid = String(openCards[oi].getAttribute("data-ins-sid") || "");
           if (!osid) continue;
           if (INS.openSids && INS.openSids[osid]) openCards[oi].classList.add("open");
-          // 聚焦 sid 在后台刷新后仍保留品牌高亮描边，不被 innerHTML 重绘冲掉
-          if (INS.sid && osid === String(INS.sid)) openCards[oi].classList.add("focus");
+          if (INS.hlSid && osid === String(INS.hlSid)) openCards[oi].classList.add("focus");
         }
       }
       if (INS.focus) {
@@ -5342,8 +5377,14 @@
           if (String(allCards[fi].getAttribute("data-ins-sid")) === want) { target = allCards[fi]; break; }
         }
         if (target) {
+          // 清掉旧卡的紫环，保证同一时刻只有定位目标一颗紫环
+          for (var fo = 0; fo < allCards.length; fo++) allCards[fo].classList.remove("focus");
           target.classList.add("open", "focus");
           INS.openSids[want] = true;
+          INS.hlSid = want;
+          // 后端定位参数用完即清：后续翻页 / 切回页面 / 20 秒轮询不再带 sid 请求，也不再豁免归档隐藏
+          INS.sid = "";
+          clearInsUrlSid();
           // 先在 #insCards 内滚动框里把聚焦卡露出来，再视情况滚动外层窗口
           var br = box.getBoundingClientRect(), tr = target.getBoundingClientRect();
           if (tr.top < br.top + 6 || tr.bottom > br.bottom - 6) {
@@ -5357,6 +5398,9 @@
         } else if (!INS.pending) {
           showToast("没能在这个范围内找到该会话，可放宽时间范围后再试。", "info");
           INS.focus = "";
+          INS.sid = "";
+          INS.hlSid = "";
+          clearInsUrlSid();
         }
       } else if (INS.openFirst) {
         var fc = box.querySelector(".ins-card");
@@ -6134,20 +6178,21 @@
       card.classList.toggle("open");
       var csid = String(card.getAttribute("data-ins-sid") || "");
       if (csid) {
-        if (card.classList.contains("open")) INS.openSids[csid] = true;
-        else delete INS.openSids[csid];
+        // 手动展开/收起只维护视觉态（openSids / hlSid），绝不写后端定位参数 INS.sid
+        if (card.classList.contains("open")) {
+          INS.openSids[csid] = true;
+          INS.hlSid = csid;
+        } else {
+          delete INS.openSids[csid];
+          if (INS.hlSid === csid) INS.hlSid = "";
+        }
         var boxC = $("#insCards");
         if (boxC) {
           var olds = boxC.querySelectorAll(".ins-card.focus");
           for (var oi = 0; oi < olds.length; oi++) if (olds[oi] !== card) olds[oi].classList.remove("focus");
         }
-        if (card.classList.contains("open")) {
-          card.classList.add("focus");
-          INS.sid = csid;
-        } else {
-          card.classList.remove("focus");
-          if (INS.sid === csid) INS.sid = "";
-        }
+        if (card.classList.contains("open")) card.classList.add("focus");
+        else card.classList.remove("focus");
         INS.focus = "";
         INS._autoPageSid = csid;
         insSaveView();
@@ -7030,6 +7075,8 @@
   });
   window.addEventListener("wbt-settings-saved", function (ev) {
     var cfg = ev && ev.detail && ev.detail.config;
+    if (state.data) state.data.config = Object.assign({}, state.data.config || {}, cfg || {});
+    applyNavCounts();
     var dsd = cfg ? Number(cfg.default_stats_days) : 0;
     if ([7, 14, 30].indexOf(dsd) >= 0) {
       state._daysFromUrl = false;
@@ -7037,6 +7084,7 @@
       else state._daysTouched = false;
     }
   });
+  applyNavCounts();
   setView(initView);
   applyInsTab();
   if (MG.pendingPassport) {

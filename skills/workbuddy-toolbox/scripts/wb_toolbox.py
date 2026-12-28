@@ -39,7 +39,7 @@ from datetime import datetime
 from string import Template
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "1.6.7"
+VERSION = "1.6.8"
 # v1.6.0 省心共享配置向导：升级自 1.5.x 的用户引导完成/跳过后写 1.6.0，本版本不再重复弹
 GUIDE_VERSION = "1.6.0"
 
@@ -6831,6 +6831,7 @@ DEFAULT_CONFIG = {
     "mg_follow_switch": True,        # 切号默认跟随开启手动规则的分组（未显式指定时生效）
     "mg_follow_relay": True,         # 积分接力默认跟随开启接力规则的分组（未显式指定时生效）
     "ui_hide_client_card": False,    # 隐藏左下角客户端运行状态卡
+    "ui_show_nav_counts": False,     # 侧边栏常驻显示账号数/对话数气泡（默认关，避免被误认为未读提醒）
     "mg_extras": dict(DEFAULT_MG_EXTRAS),
     # v1.6.0 共享圈与临时车道
     "share_new_account_policy": "ask",   # 新绑定账号共享策略：ask / auto / none
@@ -6874,7 +6875,7 @@ def load_config():
         if raw.get("travel_time"):
             cfg["travel_time"] = norm_hhmm(raw.get("travel_time"), DEFAULT_CONFIG["travel_time"])
         for k in ("auto_checkin", "travel_auto_enabled", "mg_filter_local", "mg_show_tech",
-                  "mg_follow_switch", "mg_follow_relay", "ui_hide_client_card"):
+                  "mg_follow_switch", "mg_follow_relay", "ui_hide_client_card", "ui_show_nav_counts"):
             if isinstance(raw.get(k), bool):
                 cfg[k] = raw[k]
         if raw.get("mg_default_mode") in ("copy", "move"):
@@ -6913,7 +6914,7 @@ def save_settings_payload(payload):
     cfg = load_config()
     try:
         for k in ("auto_checkin", "travel_auto_enabled", "mg_filter_local", "mg_show_tech",
-                  "mg_follow_switch", "mg_follow_relay", "ui_hide_client_card"):
+                  "mg_follow_switch", "mg_follow_relay", "ui_hide_client_card", "ui_show_nav_counts"):
             if k in src:
                 if not isinstance(src[k], bool):
                     raise ToolError("BAD_REQUEST", "设置项 %s 需要布尔值（开/关）" % k)
@@ -8448,6 +8449,56 @@ class _Proc:
         self.stderr = stderr
 
 
+def _decode_console_bytes(b):
+    """解码 Windows 控制台命令输出（schtasks 等）。
+
+    关键约束：GBK 双字节（如「模式」「状态」）常恰好构成合法 UTF-8 序列，若先试 utf-8 会无声解成乱码；
+    同时 Python 在 PYTHONUTF8=1 下 locale.getpreferredencoding(False) 恒为 utf-8，不能代表系统 ANSI 代码页。
+    因此优先处理 UTF-16 BOM / 无 BOM UTF-16 NUL 特征，再按系统真实 ANSI 代码页（GetACP）解码。
+    """
+    if not b:
+        return ""
+    if b.startswith(b"\xff\xfe") or b.startswith(b"\xfe\xff"):
+        try:
+            return b.decode("utf-16")
+        except UnicodeDecodeError:
+            pass
+    if b.startswith(b"\xef\xbb\xbf"):
+        try:
+            return b.decode("utf-8-sig")
+        except UnicodeDecodeError:
+            pass
+    if b.count(b"\x00") > max(4, len(b) // 8):
+        try:
+            return b.decode("utf-16-le")
+        except UnicodeDecodeError:
+            pass
+    encs = []
+    if os.name == "nt":
+        try:
+            import ctypes
+            acp = int(ctypes.windll.kernel32.GetACP())
+            if acp == 65001:
+                encs.append("utf-8")
+            elif acp > 0:
+                encs.append("cp%d" % acp)
+        except Exception:  # noqa: BLE001
+            pass
+        encs.append("mbcs")
+    else:
+        encs.append("utf-8")
+    encs.append("gbk")
+    encs.append("utf-8")
+    for enc in encs:
+        if not enc:
+            continue
+        try:
+            return b.decode(enc)
+        except (UnicodeDecodeError, LookupError):
+            pass
+    return b.decode("utf-8", errors="replace")
+
+
 def _schtasks(args_list):
     """调用 schtasks；在受限环境下被安全策略拒绝时返回失败而不是抛出。"""
     try:
@@ -8457,20 +8508,7 @@ def _schtasks(args_list):
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             check=False,
         )
-        def _dec(b):
-            if not b:
-                return ""
-            import locale
-
-            for enc in ("utf-8", locale.getpreferredencoding(False), "mbcs" if os.name == "nt" else "", "gbk"):
-                if not enc:
-                    continue
-                try:
-                    return b.decode(enc)
-                except (UnicodeDecodeError, LookupError):
-                    pass
-            return b.decode("utf-8", errors="replace")
-        return _Proc(proc.returncode, _dec(proc.stdout), _dec(proc.stderr))
+        return _Proc(proc.returncode, _decode_console_bytes(proc.stdout), _decode_console_bytes(proc.stderr))
     except OSError as e:
         return _Proc(1, "", str(e))
 
@@ -9815,15 +9853,55 @@ def _autostart_fallback(msg="开机自启状态暂不可用"):
     return {"enabled": False, "available": False, "summary": msg, "tasks": []}
 
 
+def _parse_task_enabled_from_xml(xml_text):
+    """从 schtasks /XML 输出判断任务是否启用（语言无关）。
+
+    Windows Task Scheduler XML 规范：Settings/Enabled 缺省即 true（本机实测 schtasks 启用时省略 <Enabled> 标签，
+    禁用时写入 <Enabled>false</Enabled>）。限定在 <Settings> 块内查找，避免误读触发器 <LogonTrigger> 下的 <Enabled>。
+    返回 True / False；无法确认为任务 XML 时返回 None 交给调用方兜底。
+    """
+    t = xml_text or ""
+    if "<task" not in t.lower():
+        return None
+    m = re.search(r"<Settings[^>]*>([\s\S]*?)</Settings>", t, re.IGNORECASE)
+    scope = m.group(1) if m else t
+    em = re.search(r"<Enabled[^>]*>\s*([^<]+?)\s*</Enabled>", scope, re.IGNORECASE)
+    if not em:
+        return True
+    val = em.group(1).strip().lower()
+    if val in ("false", "0"):
+        return False
+    if val in ("true", "1"):
+        return True
+    return None
+
+
 def _parse_task_enabled_from_list(text):
+    """解析 schtasks /FO LIST 文本中的启用状态（兼容中英文不同字段命名）。
+
+    中文 Windows 非 /V 模式该字段叫「模式:」（值：就绪/正在运行/已禁用），/V 模式叫「计划任务状态:」；
+    英文为 Status / Mode / Scheduled Task State。匹配不到明确字段时返回 None（绝不默认当成已开启）。
+    """
     for line in (text or "").splitlines():
-        m = re.match(r"^\s*(状态|Status|Scheduled Task State)\s*[:：]\s*(.*?)\s*$", line, re.IGNORECASE)
-        if m:
-            val = m.group(2).strip().lower()
-            if "已禁用" in val or "disabled" in val:
-                return False
+        m = re.match(
+            r"^\s*(计划任务状态|Scheduled Task State|状态|Status|模式|Mode)\s*[:：]\s*(.*?)\s*$",
+            line,
+            re.IGNORECASE,
+        )
+        if not m:
+            continue
+        val = m.group(2).strip().lower()
+        if not val:
+            continue
+        if "禁用" in val or "disabled" in val:
+            return False
+        if any(k in val for k in ("已启用", "enabled", "就绪", "ready", "正在运行", "running", "queued")):
             return True
-    return True  # rc=0 但未匹配到状态行且非禁用关键字时视为启用
+    # 兜底：有的系统本地化字段名不在上述列表中，但禁用态一定会出现「已禁用 / Disabled」字样
+    low = (text or "").lower()
+    if "已禁用" in low or "disabled" in low:
+        return False
+    return None
 
 
 def _autostart_status_real():
@@ -9835,10 +9913,11 @@ def _autostart_status_real():
 
     def _query_one(name):
         try:
-            proc = _schtasks(["/Query", "/TN", name, "/FO", "LIST"])
-            return name, proc, None
+            # 首选 /XML（标签与 <Enabled> 值不随系统语言本地化）；解析不到再回退 LIST /V 多字段名解析
+            proc_xml = _schtasks(["/Query", "/TN", name, "/XML"])
+            return name, proc_xml, _schtasks, None
         except Exception as e:  # noqa: BLE001
-            return name, None, e
+            return name, None, None, e
 
     names = list(_AUTOSTART_ALL_TASKS)
     try:
@@ -9846,7 +9925,7 @@ def _autostart_status_real():
             results = list(pool.map(_query_one, names))
     except Exception:  # noqa: BLE001
         results = [_query_one(n) for n in names]
-    for name, proc, exc in results:
+    for name, proc, runner, exc in results:
         if exc is not None:
             _ui_log("autostart query exception for %s: %s" % (name, short(exc)))
             available = False
@@ -9860,8 +9939,26 @@ def _autostart_status_real():
             available = False
         if rc != 0:
             tasks.append({"name": name, "exists": False, "enabled": False})
-        else:
-            tasks.append({"name": name, "exists": True, "enabled": bool(_parse_task_enabled_from_list(out))})
+            continue
+        enabled = _parse_task_enabled_from_xml(out)
+        if enabled is None and callable(runner):
+            try:
+                p2 = runner(["/Query", "/TN", name, "/FO", "LIST", "/V"])
+                out2 = (getattr(p2, "stdout", "") or "")
+                blob2 = (out2 + "\n" + (getattr(p2, "stderr", "") or "")).lower()
+                if any(k in blob2 for k in denied_kw):
+                    available = False
+                if getattr(p2, "returncode", 1) == 0:
+                    enabled = _parse_task_enabled_from_list(out2)
+                    if enabled is None:
+                        _ui_log("autostart LIST parse unresolved for %s: %s" % (name, short(out2, 300)))
+            except Exception as e2:  # noqa: BLE001
+                _ui_log("autostart LIST fallback exception for %s: %s" % (name, short(e2)))
+        if enabled is None:
+            # 无法确认状态时绝不谎报为已开启
+            available = False
+            enabled = False
+        tasks.append({"name": name, "exists": True, "enabled": bool(enabled)})
 
     core_map = {t["name"]: t for t in tasks if t["name"] in _AUTOSTART_CORE_TASKS}
     enabled = bool(core_map) and all(t["exists"] and t["enabled"] for t in core_map.values())
@@ -10032,6 +10129,13 @@ def _ui_autostart_set(payload):
         fresh = _autostart_status_real()
         _autostart_store_cache(fresh)
         _invalidate_state_cache()
+        # 如实校验结果：开关目标状态与系统真实状态不一致时如实报错，绝不假报成功
+        if enable and not fresh.get("enabled"):
+            msg = "开启指令已执行，但系统检测到核心自启任务仍未全部启用，请检查计划任务权限或安全软件拦截"
+            return {"ok": False, "autostart": fresh, "error": {"code": "AUTOSTART_VERIFY_FAILED", "message": msg}}
+        if (not enable) and fresh.get("enabled"):
+            msg = "关闭指令已执行，但系统检测到自启任务仍处于启用状态，请稍后重试"
+            return {"ok": False, "autostart": fresh, "error": {"code": "AUTOSTART_VERIFY_FAILED", "message": msg}}
         if enable and created_names:
             report = "已开启开机自启（已自动注册登录启动计划任务）"
         else:
