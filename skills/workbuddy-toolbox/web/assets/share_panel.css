@@ -274,6 +274,25 @@
 .sp-dlink-row { display: flex; align-items: center; justify-content: space-between; gap: 10px; flex-wrap: wrap; margin-top: 4px; }
 .sp-dmeta { font-size: 11.5px; color: var(--text-3); margin-top: 8px; line-height: 1.5; }
 
+/* 最近一次补齐结果与常驻未完成明细 */
+.sp-fillres.is-ok { border-color: var(--brand-line); background: var(--brand-soft); }
+.sp-fillres.is-warn { border-color: rgba(214, 158, 46, .42); background: var(--warm-soft); }
+.sp-fr-ops { display: flex; align-items: center; gap: 10px; }
+.sp-fr-time { font-size: 11px; color: var(--text-3); font-variant-numeric: tabular-nums; }
+.sp-fillres-sum { display: flex; align-items: flex-start; gap: 8px; font-size: 12.3px; color: var(--text); line-height: 1.55; }
+.sp-fillres-dot { width: 7px; height: 7px; border-radius: 50%; flex: none; margin-top: 6px; background: var(--brand); }
+.sp-fillres.is-warn .sp-fillres-dot { background: var(--warm); }
+.sp-fillres.is-warn .sp-fillres-sum { color: var(--warm); }
+.sp-fillres-detail-h { margin-top: 10px; font-size: 11.8px; font-weight: 600; color: var(--text-2); }
+.sp-fillres-list {
+  margin: 6px 0 0; padding: 8px 10px 8px 24px; max-height: 240px; overflow-y: auto;
+  background: var(--surface); border: 1px solid var(--line); border-radius: 9px;
+}
+.sp-fillres-list li { font-size: 12px; color: var(--text-2); line-height: 1.65; word-break: break-word; }
+.sp-fillres-list li::marker { color: var(--warm); }
+.sp-fr-acct { font-weight: 600; color: var(--text); }
+.sp-fr-target { color: var(--text); }
+
 .sp-mc-h { display: flex; align-items: center; gap: 8px; }
 .sp-mc-name { flex: 1; min-width: 0; font-size: 13px; font-weight: 600; color: var(--text); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; display: flex; align-items: center; gap: 6px; }
 .sp-mc-num { font-size: 12px; color: var(--text-2); white-space: nowrap; font-variant-numeric: tabular-nums; }

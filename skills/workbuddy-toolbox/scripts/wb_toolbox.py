@@ -39,7 +39,7 @@ from datetime import datetime
 from string import Template
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "1.6.8"
+VERSION = "1.6.9"
 # v1.6.0 省心共享配置向导：升级自 1.5.x 的用户引导完成/跳过后写 1.6.0，本版本不再重复弹
 GUIDE_VERSION = "1.6.0"
 
@@ -73,6 +73,10 @@ _TOKEN_REDACT_RE = re.compile(r"[A-Za-z0-9._~+/-]{40,}={0,2}")
 _INSIGHTS_MOD = None
 _LINEAGE_MOD = None
 _SHARE_MOD = None
+_TOKEN_BACKOFF_LOCK = threading.Lock()
+_SHARE_AUTO_FILL_QUEUE_LOCK = threading.Lock()
+_SHARE_AUTO_FILL_TICK_LOCK = threading.Lock()
+_VERIFY_EVENT_HOLD_SEC = 2.0
 
 
 class _NamedMutex:
@@ -4377,7 +4381,7 @@ def _killable_client_pids():
 
 
 def _kill_client():
-    """逐个按 PID 精确终止 WorkBuddy 客户端进程。
+    """按 PID 分批精确终止 WorkBuddy 客户端进程（每批最多 32 个 PID，失败回退单 PID）。
 
     - 绝不使用 `/T`（终止进程树）：那会连带杀死 UI 服务进程与切换 worker 自身。
     - 仅针对 WorkBuddy-app.exe / WorkBuddy.exe 镜像，其它进程一律不碰。
@@ -4388,18 +4392,50 @@ def _kill_client():
         return [], []
     targets, skipped = _killable_client_pids()
     issued = []
-    for pid in targets:
+    cflags = getattr(subprocess, "CREATE_NO_WINDOW", 0)
+
+    def _kill_one(pid):
         try:
             subprocess.run(
                 ["taskkill", "/F", "/PID", str(pid)],
                 stdout=subprocess.DEVNULL,
                 stderr=subprocess.DEVNULL,
-                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                creationflags=cflags,
                 check=False,
             )
-            issued.append(pid)
+            return True
         except OSError:
-            pass
+            return False
+
+    for start in range(0, len(targets), 32):
+        batch = list(targets[start:start + 32])
+        if not batch:
+            continue
+        argv = ["taskkill", "/F"]
+        for pid in batch:
+            argv.extend(["/PID", str(pid)])
+        ok_batch = False
+        completed = False
+        try:
+            proc = subprocess.run(
+                argv,
+                stdout=subprocess.DEVNULL,
+                stderr=subprocess.DEVNULL,
+                creationflags=cflags,
+                check=False,
+            )
+            completed = True
+            ok_batch = (int(getattr(proc, "returncode", 0) or 0) == 0)
+        except OSError:
+            ok_batch = False
+        if ok_batch:
+            issued.extend(batch)
+        elif len(batch) > 1:
+            for pid in batch:
+                if _kill_one(pid):
+                    issued.append(pid)
+        elif completed and batch:
+            issued.append(batch[0])
     try:
         _switch_log("kill_client: issued=%s skipped_protected=%s" % (
             ",".join(str(p) for p in issued) or "-",
@@ -4601,8 +4637,8 @@ LOGOUT_ORIGIN_SUFFIX = ".logout-origin.json"
 DEVICE_REPORT_SUFFIX = ".device-report"
 
 
-def _auth_sidecar_paths(auth_path):
-    """返回某个 auth 文件需要一并清理的旁路文件路径列表。
+def _auth_sidecar_paths(auth_path, for_backup=False):
+    """返回某个 auth 文件相关的旁路文件路径列表。
 
     - `<auth>.logged-out`：登出标记。客户端 FileAuthenticationStorage.restore() 在读取
       .info 之前先判断该文件是否存在，存在即 `logoutMarkerHit`，直接忽略存储的会话并
@@ -4611,26 +4647,54 @@ def _auth_sidecar_paths(auth_path):
       marker 文件内容与其 marker 字段比对，残留会造成归因错乱。
     - `<auth 去扩展名>.device-report`：会话在线上报指纹缓存（deviceId|deviceName|uid|
       enterpriseId）。切换账号后不清理，SessionPresenceService 会因指纹命中而跳过上报。
+    - for_backup=True 时额外收集 observation.json / .migrated（含带 hash 中段的实际文件名），
+      仅供切号备份补全使用；默认列表仍只返回切号必须清理的核心 marker。
     """
     base = auth_path
     for ext in (".info",):
         if base.lower().endswith(ext):
             base = base[: -len(ext)]
             break
-    return [
+    core = [
         auth_path + LOGOUT_MARKER_SUFFIX,
         auth_path + LOGOUT_ORIGIN_SUFFIX,
         base + DEVICE_REPORT_SUFFIX,
     ]
+    if not for_backup:
+        return core
+    extra = []
+    for pat in (
+        auth_path + ".observation.json",
+        auth_path + ".*.observation.json",
+        auth_path + ".migrated",
+        auth_path + ".*.migrated",
+    ):
+        for p in sorted(glob.glob(pat)):
+            if os.path.isfile(p) and p not in extra:
+                extra.append(p)
+    return core + [p for p in extra if p not in core]
 
 
 def _clear_auth_sidecars(auth_path, stamp=None):
-    """备份并删除 auth 旁路文件。返回 (已删除列表, 备份失败列表)。"""
+    """备份并删除 auth 旁路文件。返回 (已删除列表, 核心清理失败列表)。
+
+    observation.json / .migrated 先备份：`.migrated` 按 sidecar 惯例清理；primary 的
+    observation.json 属于客户端诊断观测文件，保留给客户端自行更新，mirror 残留的
+    observation.json 随 mirror sidecar 一并清理（删除失败不阻断切号）。
+    """
     removed = []
     failed = []
     if stamp is None:
         stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
-    for path in _auth_sidecar_paths(auth_path):
+    core_paths = _auth_sidecar_paths(auth_path)
+    all_backup = _auth_sidecar_paths(auth_path, for_backup=True)
+    primary_auth = None
+    try:
+        primary_auth = find_auth_file()
+    except Exception:  # noqa: BLE001
+        primary_auth = None
+    is_primary = bool(primary_auth and os.path.abspath(primary_auth) == os.path.abspath(auth_path))
+    for path in all_backup:
         if not os.path.exists(path):
             continue
         try:
@@ -4642,11 +4706,18 @@ def _clear_auth_sidecars(auth_path, stamp=None):
                 f.write(old)
         except OSError:
             pass
+    for path in all_backup:
+        if not os.path.exists(path):
+            continue
+        is_core = path in core_paths
+        if not is_core and is_primary and "observation.json" in os.path.basename(path):
+            continue  # primary observation.json 只备份不强制删除
         try:
             os.remove(path)
             removed.append(path)
         except OSError as e:
-            failed.append((path, short(e)))
+            if is_core:
+                failed.append((path, short(e)))
     return removed, failed
 
 
@@ -4765,6 +4836,144 @@ def _snapshot_uid_of(obj):
     return str(acc.get("uid") or "") if isinstance(acc, dict) else ""
 
 
+def _token_value_present(val):
+    """判断 AT/RT 字段是否非空（明文串或加密信封均可，不打印令牌内容）。"""
+    if isinstance(val, str):
+        return bool(val.strip())
+    if isinstance(val, dict):
+        return bool(str(val.get("envelope") or "").strip() or val)
+    return False
+
+
+def _sync_client_to_snapshot(uid, reason=""):
+    """把当前客户端已落盘的有效凭据字节安全同步回它自己的账号快照。
+
+    安全约束：仅绑定账号；uid 一致且 AT/RT 非空；未被登出 marker 覆盖；仅在客户端
+    .info 比快照更新时覆盖；覆盖前必须成功备份旧快照。绝不触发在线 refresh。
+    返回字符串状态：synced / unchanged / skipped:<原因> / error:<原因>。
+    """
+    uid_s = str(uid or "").strip()
+    if not uid_s:
+        return "skipped:empty_uid"
+    try:
+        reg = load_registry()
+        if not any(str(e.get("uid")) == uid_s for e in (reg.get("accounts") or [])):
+            return "skipped:not_bound"
+        auth_file = find_auth_file()
+        if not auth_file or not os.path.isfile(auth_file):
+            return "skipped:no_client_auth"
+        with open(auth_file, "rb") as f:
+            raw = f.read()
+        obj = json.loads(raw.decode("utf-8"))
+        if not isinstance(obj, dict):
+            return "skipped:bad_json"
+        acc = obj.get("account") if isinstance(obj.get("account"), dict) else {}
+        if str(acc.get("uid") or "") != uid_s:
+            return "skipped:uid_mismatch"
+        auth = obj.get("auth") if isinstance(obj.get("auth"), dict) else {}
+        if not (_token_value_present(auth.get("accessToken")) and _token_value_present(auth.get("refreshToken"))):
+            return "skipped:no_token"
+
+        mt_info = os.path.getmtime(auth_file)
+        p_logout = auth_file + LOGOUT_MARKER_SUFFIX
+        p_origin = auth_file + LOGOUT_ORIGIN_SUFFIX
+        if os.path.exists(p_logout):
+            try:
+                if os.path.getmtime(p_logout) >= mt_info - 0.01:
+                    return "skipped:logged_out"
+            except OSError:
+                return "skipped:logged_out"
+        if os.path.exists(p_origin):
+            try:
+                if mt_info <= os.path.getmtime(p_origin) + 0.05:
+                    return "skipped:logout_origin_newer"
+            except OSError:
+                return "skipped:logout_origin_error"
+
+        snap = snapshot_path(uid_s)
+        mt_snap = 0.0
+        if os.path.isfile(snap):
+            with open(snap, "rb") as f:
+                old_raw = f.read()
+            try:
+                s_obj = json.loads(old_raw.decode("utf-8"))
+            except Exception:  # noqa: BLE001
+                s_obj = None
+            if isinstance(s_obj, dict) and isinstance(s_obj.get("auth"), dict):
+                s_auth = s_obj["auth"]
+                if (s_auth.get("accessToken") == auth.get("accessToken")
+                        and s_auth.get("refreshToken") == auth.get("refreshToken")):
+                    return "unchanged"
+            mt_snap = os.path.getmtime(snap)
+        if os.path.isfile(snap) and mt_info <= mt_snap:
+            return "skipped:client_older"
+
+        # 覆盖前必须先成功备份旧快照；备份失败绝不覆盖。
+        if os.path.isfile(snap):
+            stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+            bk_dir = os.path.join(data_dir(), "backups")
+            ensure_dir(bk_dir)
+            bk_path = os.path.join(bk_dir, "pre-sync-%s-%s.info" % (stamp, uid_s[:8]))
+            with open(snap, "rb") as f:
+                old_bytes = f.read()
+            write_bytes_atomic(bk_path, old_bytes)
+        write_bytes_atomic(snap, raw)
+        _switch_log("sync client to snapshot ok uid=%s reason=%s" % (uid_s[:8], short(reason or "-", 40)))
+        return "synced"
+    except Exception as e:  # noqa: BLE001
+        try:
+            _switch_log("sync client to snapshot failed uid=%s reason=%s err=%s" % (
+                uid_s[:8], short(reason or "-", 40), "%s: %s" % (type(e).__name__, short(e))))
+        except Exception:  # noqa: BLE001
+            pass
+        return "error:%s" % type(e).__name__
+
+
+def _token_backoff_path():
+    return os.path.join(data_dir(), "auth-refresh-backoff.json")
+
+
+def _set_token_backoff(uid, seconds=600.0):
+    """记录某 uid 的 RT 退避截止时间（秒），写失败静默返回 False。"""
+    try:
+        uid_s = str(uid or "").strip()
+        if not uid_s:
+            return False
+        with _TOKEN_BACKOFF_LOCK:
+            now = time.time()
+            obj = read_json(_token_backoff_path(), None)
+            bo = obj.get("backoff") if isinstance(obj, dict) and isinstance(obj.get("backoff"), dict) else {}
+            bo = {k: float(v) for k, v in bo.items() if isinstance(v, (int, float)) and float(v) > now}
+            bo[uid_s] = now + float(seconds)
+            write_json_atomic(_token_backoff_path(), {"backoff": bo})
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _in_token_backoff(uid):
+    """判断 uid 是否处于令牌退避期；顺带惰性清理已过期条目，避免文件膨胀。"""
+    try:
+        uid_s = str(uid or "").strip()
+        if not uid_s:
+            return False
+        with _TOKEN_BACKOFF_LOCK:
+            now = time.time()
+            obj = read_json(_token_backoff_path(), None)
+            bo = obj.get("backoff") if isinstance(obj, dict) and isinstance(obj.get("backoff"), dict) else {}
+            clean = {k: float(v) for k, v in bo.items()
+                     if isinstance(v, (int, float)) and not isinstance(v, bool) and float(v) > now}
+            until = clean.get(uid_s)
+            if len(clean) != len(bo):
+                try:
+                    write_json_atomic(_token_backoff_path(), {"backoff": clean})
+                except Exception:  # noqa: BLE001
+                    pass
+            return bool(until and float(until) > now)
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _refresh_token_plain(auth):
     """取出快照里的 refreshToken 明文（加密信封走客户端助手解密）；取不到返回 None。"""
     rt = auth.get("refreshToken")
@@ -4822,7 +5031,8 @@ def _encrypt_pair(at, rt):
     )
 
 
-def _probe_snapshot_refresh(raw_snapshot_bytes, name=None, uid=None, snap_path=None, allow_unverified=False):
+def _probe_snapshot_refresh(raw_snapshot_bytes, name=None, uid=None, snap_path=None, allow_unverified=False,
+                            respect_backoff=True):
     """切换前向服务端验证目标快照的 refreshToken，并写回轮换后的新令牌。
 
     这是本次失效的根因所在：WorkBuddy 的 refreshToken 是一次性轮换的，客户端在
@@ -4847,6 +5057,9 @@ def _probe_snapshot_refresh(raw_snapshot_bytes, name=None, uid=None, snap_path=N
         _switch_log("precheck UNVERIFIED for %s: %s" % (name or "target", reason))
         return {"status": "UNVERIFIED", "payload": raw_snapshot_bytes, "reason": reason}
 
+    if respect_backoff and _in_token_backoff(uid or ""):
+        return _unverified("处于切号后 10 分钟令牌退避保护期，暂不主动轮换令牌")
+
     try:
         obj = json.loads(raw_snapshot_bytes.decode("utf-8"))
     except Exception:  # noqa: BLE001
@@ -4854,6 +5067,8 @@ def _probe_snapshot_refresh(raw_snapshot_bytes, name=None, uid=None, snap_path=N
     if not isinstance(obj, dict) or not isinstance(obj.get("auth"), dict):
         return _unverified("快照结构异常")
     auth = obj["auth"]
+    if respect_backoff and not uid and _in_token_backoff(_snapshot_uid_of(obj)):
+        return _unverified("处于切号后 10 分钟令牌退避保护期，暂不主动轮换令牌")
 
     lock = _refresh_lock(uid or _snapshot_uid_of(obj))
     with lock:
@@ -4928,8 +5143,12 @@ def _probe_snapshot_refresh(raw_snapshot_bytes, name=None, uid=None, snap_path=N
                     "reason": "令牌已轮换但无法重新封装（%s），请重新登录该账号" % type(e).__name__}
         # 与客户端 refreshSession（r = data）一致：把服务端返回的 domain/sessionState/scope 等字段同步进快照，
         # 避免只更新 expiresIn 导致快照残留旧的 domain 或丢失 sessionState。
+        # 只更新快照 auth 已有的键，不新增/删除响应里多出来的键（保持键集合完全不变）。
         for k, v in data.items():
-            if k in ("accessToken", "refreshToken", "lastRefreshTime", "expiresAt", "refreshExpiresAt"):
+            if k not in auth:
+                continue
+            if k in ("accessToken", "refreshToken", "lastRefreshTime", "expiresAt", "refreshExpiresAt",
+                     "expiresIn", "refreshExpiresIn"):
                 continue
             if isinstance(v, (str, int, float, bool)):
                 auth[k] = v
@@ -4937,11 +5156,30 @@ def _probe_snapshot_refresh(raw_snapshot_bytes, name=None, uid=None, snap_path=N
             auth["domain"] = CN_WORKBUDDY_DOMAIN
             auth.pop("endpoint", None)
         now_ms = int(time.time() * 1000)
-        auth["lastRefreshTime"] = now_ms
-        if isinstance(data.get("expiresIn"), (int, float)):
-            auth["expiresAt"] = now_ms + int(data["expiresIn"]) * 1000
-        if isinstance(data.get("refreshExpiresIn"), (int, float)):
-            auth["refreshExpiresAt"] = now_ms + int(data["refreshExpiresIn"]) * 1000
+        exp_in = data.get("expiresIn")
+        if not isinstance(exp_in, (int, float)) or isinstance(exp_in, bool):
+            exp_in = data.get("expires_in")
+        rexp_in = data.get("refreshExpiresIn")
+        if not isinstance(rexp_in, (int, float)) or isinstance(rexp_in, bool):
+            rexp_in = data.get("refresh_expires_in")
+        exp_at = data.get("expiresAt") or data.get("expires_at")
+        rexp_at = data.get("refreshExpiresAt") or data.get("refresh_expires_at")
+        if "lastRefreshTime" in auth:
+            auth["lastRefreshTime"] = now_ms
+        if isinstance(exp_in, (int, float)) and not isinstance(exp_in, bool):
+            if "expiresIn" in auth:
+                auth["expiresIn"] = int(exp_in)
+            if "expiresAt" in auth:
+                auth["expiresAt"] = now_ms + int(exp_in) * 1000
+        elif isinstance(exp_at, (int, float)) and not isinstance(exp_at, bool) and "expiresAt" in auth:
+            auth["expiresAt"] = int(exp_at if exp_at > 1e11 else exp_at * 1000)
+        if isinstance(rexp_in, (int, float)) and not isinstance(rexp_in, bool):
+            if "refreshExpiresIn" in auth:
+                auth["refreshExpiresIn"] = int(rexp_in)
+            if "refreshExpiresAt" in auth:
+                auth["refreshExpiresAt"] = now_ms + int(rexp_in) * 1000
+        elif isinstance(rexp_at, (int, float)) and not isinstance(rexp_at, bool) and "refreshExpiresAt" in auth:
+            auth["refreshExpiresAt"] = int(rexp_at if rexp_at > 1e11 else rexp_at * 1000)
         try:
             payload = json.dumps(obj, ensure_ascii=False).encode("utf-8")
         except Exception as e:  # noqa: BLE001
@@ -4974,7 +5212,8 @@ def _apply_switch(raw_snapshot_bytes, target_uid, name=None, allow_unverified=Fa
     if not skip_precheck:
         probe = _probe_snapshot_refresh(
             raw_snapshot_bytes, name=name, uid=target_uid,
-            snap_path=snapshot_path(target_uid), allow_unverified=allow_unverified)
+            snap_path=snapshot_path(target_uid), allow_unverified=allow_unverified,
+            respect_backoff=False)
         status = probe.get("status")
         if status == "EXPIRED":
             return False, "SNAPSHOT_EXPIRED", probe.get("reason") or ""
@@ -4999,14 +5238,13 @@ def _apply_switch(raw_snapshot_bytes, target_uid, name=None, allow_unverified=Fa
     # 仅当当前凭据确实带 accessToken 时才回写：客户端处于「已登出」状态时 .info 可能
     # 只剩空壳或被 marker 屏蔽，此时回写会用无效凭据污染该账号的快照。
     try:
-        cur_uid = info.get("current_uid")
-        if cur_uid and cur_uid != str(target_uid) and _auth_bytes_have_token(current_bytes):
-            reg = load_registry()
-            if any(e.get("uid") == cur_uid for e in reg.get("accounts", [])):
-                write_bytes_atomic(snapshot_path(cur_uid), current_bytes)
-                _switch_log("pre-switch sync: current credentials saved back to snapshot uid=%s" % cur_uid[:8])
-        elif cur_uid and cur_uid != str(target_uid):
-            _switch_log("pre-switch sync skipped: current auth has no access token (uid=%s)" % cur_uid[:8])
+        cur_uid = info.get("current_uid") or current_uid()
+        if cur_uid:
+            st_sync = _sync_client_to_snapshot(cur_uid, reason="pre-switch")
+            if st_sync == "synced":
+                _switch_log("pre-switch sync: current credentials saved back to snapshot uid=%s" % str(cur_uid)[:8])
+            elif st_sync != "unchanged" and not str(st_sync).startswith("skipped:not_bound"):
+                _switch_log("pre-switch sync result uid=%s: %s" % (str(cur_uid)[:8], st_sync))
     except Exception as e:  # noqa: BLE001
         _switch_log("pre-switch sync skipped: %s: %s" % (type(e).__name__, short(e)))
     stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
@@ -5057,6 +5295,7 @@ def _apply_switch(raw_snapshot_bytes, target_uid, name=None, allow_unverified=Fa
     if failed:
         _switch_log("sidecar re-clear failed: %s" % ",".join(os.path.basename(p) for p, _ in failed))
         return False, "SIDECAR_CLEAR_FAILED", "写入后仍无法清除登出标记：%s" % short(failed[0][1])
+    _set_token_backoff(target_uid, 600.0)
     return True, None, ""
 
 
@@ -5096,9 +5335,296 @@ def _ensure_ui_service(port=8765):
     return True
 
 
+def _prepare_share_follow_member_sids(target_uid, kind):
+    """P2-B：切号/接力前按「目标缺失 lid」动态同步共享圈分组 member_sids_json。
+
+    只写入目标当前尚未拥有的逻辑家族代表源 sid，避免目标已有家族因 hash 分叉触发
+    keep_both 多复制；目标全齐时写入 []（已核实空 member_sids + 空 filter 解析为 0 项）。
+    任何异常捕获记日志并降级返回，绝不阻断切号/接力主流程。
+    """
+    uid_s = str(target_uid or "").strip()
+    try:
+        sh = _share()
+        circle = sh.normalize_circle_config(load_config().get("share_circle_config"), strict=False)
+        if not circle or not circle.get("group_id"):
+            return {"ok": True, "skipped": True, "reason": "disabled"}
+        if kind == "switch" and circle.get("follow_switch") is not True:
+            return {"ok": True, "skipped": True, "reason": "disabled"}
+        if kind == "relay" and circle.get("follow_relay") is not True:
+            return {"ok": True, "skipped": True, "reason": "disabled"}
+        if kind not in ("switch", "relay") or not uid_s:
+            return {"ok": True, "skipped": True, "reason": "disabled"}
+
+        lg = _lineage()
+        dataset = sh._load_dataset(lg)
+        pool_items, member_lids, _member_rows, lid_owner_sids = sh._build_pool(
+            dataset, circle["content_mode"], circle["spaces"], circle["session_ids"],
+            circle["pool_owner_uids"], lg=lg)
+        owners = circle.get("pool_owner_uids") or circle.get("account_uids") or []
+        t_lids = member_lids.get(uid_s, set()) or member_lids.get(target_uid, set()) or set()
+        missing_src_sids = []
+        missing_lids = 0
+        for it in pool_items:
+            lid = it.get("lid")
+            if not lid or lid in t_lids:
+                continue
+            missing_lids += 1
+            s = sh._source_sid_for_item(it, uid_s, owners, lid_owner_sids)
+            if s and s not in missing_src_sids:
+                missing_src_sids.append(s)
+
+        gid = circle["group_id"]
+        con = lg._open_lineage(True)
+        try:
+            exists = con.execute("SELECT 1 FROM tool_group WHERE group_id=?", (str(gid),)).fetchone()
+            if not exists:
+                return {"ok": False, "skipped": True, "message": "共享圈分组不存在，已按原配置继续"}
+            con.execute("BEGIN IMMEDIATE")
+            try:
+                con.execute(
+                    "UPDATE tool_group SET member_sids_json=?, updated_at=? WHERE group_id=?",
+                    (json.dumps(missing_src_sids, ensure_ascii=False), now_iso(), str(gid)))
+                con.execute("COMMIT")
+            except Exception:
+                with contextlib.suppress(Exception):
+                    con.execute("ROLLBACK")
+                raise
+        finally:
+            con.close()
+        summary = {
+            "ok": True,
+            "skipped": False,
+            "group_id": str(gid),
+            "member_count": len(missing_src_sids),
+            "missing_lids": int(missing_lids),
+        }
+        _switch_log("share follow member_sids synced kind=%s uid=%s members=%d missing_lids=%d" % (
+            kind, uid_s[:8], len(missing_src_sids), missing_lids))
+        return summary
+    except Exception as e:  # noqa: BLE001
+        try:
+            _switch_log("share follow member_sids prepare failed kind=%s uid=%s: %s: %s (fallback static)" % (
+                kind, uid_s[:8] or "-", type(e).__name__, short(e)))
+        except Exception:  # noqa: BLE001
+            pass
+        return {"ok": False, "skipped": True, "message": "%s: %s" % (type(e).__name__, short(e))}
+
+
+def _share_auto_fill_queue_path():
+    return os.path.join(data_dir(), "share-auto-fill-queue.json")
+
+
+def _share_auto_fill_enabled_for(kind):
+    circle = _share().normalize_circle_config(load_config().get("share_circle_config"), strict=False)
+    if not circle:
+        return False
+    if kind == "switch":
+        return circle.get("follow_switch") is True
+    if kind == "relay":
+        return circle.get("follow_relay") is True
+    return False
+
+
+def _share_auto_fill_enqueue(target_uid, op_id, kind, delay_seconds=20.0):
+    """切号/接力完成后把延迟共享补缺任务写入队列文件（幂等合并同 uid 待办）。"""
+    uid_s = str(target_uid or "").strip()
+    try:
+        if not uid_s or kind not in ("switch", "relay"):
+            return False
+        if not _share_auto_fill_enabled_for(kind):
+            return False
+        now = time.time()
+        with _SHARE_AUTO_FILL_QUEUE_LOCK:
+            q = read_json(_share_auto_fill_queue_path(), None)
+            items = q.get("items") if isinstance(q, dict) and isinstance(q.get("items"), list) else []
+            items = [it for it in items if isinstance(it, dict)]
+            merged = False
+            for it in items:
+                if not it.get("done") and str(it.get("uid") or "") == uid_s:
+                    try:
+                        old_nb = float(it.get("not_before") or now)
+                    except (TypeError, ValueError):
+                        old_nb = now
+                    it["not_before"] = min(old_nb, now + float(delay_seconds))
+                    op_ids = list(it.get("op_ids") or ([it["op_id"]] if it.get("op_id") else []))
+                    if op_id and str(op_id) not in [str(x) for x in op_ids]:
+                        op_ids.append(str(op_id))
+                    it["op_ids"] = op_ids[-10:]
+                    if not it.get("op_id") and op_id:
+                        it["op_id"] = str(op_id)
+                    merged = True
+                    break
+            if not merged:
+                items.append({
+                    "op_id": str(op_id or ""),
+                    "uid": uid_s,
+                    "kind": kind,
+                    "not_before": now + float(delay_seconds),
+                    "attempts": 0,
+                    "done": False,
+                    "created_at": now_iso(),
+                    "result": None,
+                })
+            unfinished = [it for it in items if not it.get("done")]
+            finished = [it for it in items if it.get("done")]
+            keep_fin = max(0, 20 - len(unfinished))
+            items = (finished[-keep_fin:] if keep_fin > 0 else []) + unfinished
+            write_json_atomic(_share_auto_fill_queue_path(), {"items": items})
+        return True
+    except Exception as e:  # noqa: BLE001
+        try:
+            _switch_log("share auto fill enqueue failed uid=%s: %s: %s" % (uid_s[:8] or "-", type(e).__name__, short(e)))
+        except Exception:  # noqa: BLE001
+            pass
+        return False
+
+
+def _switch_stage_busy_age(st):
+    """返回非终态切号状态距最后的秒数；终态或无状态返回 None。ISO 解析失败用状态文件 mtime 兜底。"""
+    if not isinstance(st, dict) or st.get("stage") in ("done", "failed"):
+        return None
+    for k in ("updated_at", "started_at"):
+        v = st.get(k)
+        if isinstance(v, (int, float)) and v > 0:
+            return max(0.0, time.time() - float(v))
+        if isinstance(v, str) and v:
+            try:
+                dt = datetime.fromisoformat(v.replace("Z", "+00:00"))
+                if dt.tzinfo is None:
+                    return max(0.0, (datetime.now() - dt).total_seconds())
+                return max(0.0, (datetime.now().astimezone() - dt).total_seconds())
+            except Exception:  # noqa: BLE001
+                pass
+    try:
+        return max(0.0, time.time() - os.path.getmtime(switch_state_path()))
+    except OSError:
+        return 0.0
+
+
+def _share_auto_fill_queue_tick():
+    """daemon 消费共享补缺队列：非阻塞防重入、切号中不消费、先落 processing 标记再执行。"""
+    if not _SHARE_AUTO_FILL_TICK_LOCK.acquire(blocking=False):
+        return False
+    try:
+        age = _switch_stage_busy_age(read_switch_state())
+        if age is not None and age < 1800.0:
+            return False
+        selected = []
+        with _SHARE_AUTO_FILL_QUEUE_LOCK:
+            q = read_json(_share_auto_fill_queue_path(), None)
+            items = q.get("items") if isinstance(q, dict) and isinstance(q.get("items"), list) else []
+            now = time.time()
+            seen_uids = set()
+            dirty = False
+            for it in items:
+                if not isinstance(it, dict):
+                    continue
+                if it.get("done") or it.get("processing"):
+                    continue
+                try:
+                    nb = float(it.get("not_before") or 0)
+                except (TypeError, ValueError):
+                    nb = 0.0
+                if nb > now:
+                    continue
+                uid_s = str(it.get("uid") or "")
+                if not uid_s or uid_s in seen_uids:
+                    continue
+                seen_uids.add(uid_s)
+                it["processing"] = True
+                try:
+                    it["attempts"] = int(it.get("attempts") or 0) + 1
+                except (TypeError, ValueError):
+                    it["attempts"] = 1
+                selected.append(dict(it))
+                dirty = True
+                if len(selected) >= 2:
+                    break
+            if dirty:
+                write_json_atomic(_share_auto_fill_queue_path(), {"items": items})
+
+        for sel in selected:
+            uid_s = str(sel.get("uid") or "")
+            attempts = int(sel.get("attempts") or 1)
+            created_at = sel.get("created_at")
+            ok_full = False
+            report_txt = ""
+            err_txt = ""
+            try:
+                r = _ui_share_lane_action("share_fill_now", {
+                    "to_uids": [uid_s],
+                    "reason_kind": "share_fill_auto_switch",
+                })
+                if isinstance(r, dict):
+                    report_txt = short(r.get("report") or "", 120)
+                    errs = r.get("errors") or []
+                    ok_full = bool(r.get("ok")) and not errs
+                    if not ok_full:
+                        err_txt = report_txt or short("errors=%d" % len(errs) if errs else "share_fill_now failed", 120)
+                else:
+                    err_txt = "invalid share_fill_now result"
+            except Exception as e:  # noqa: BLE001
+                err_txt = "%s: %s" % (type(e).__name__, short(e))
+
+            with _SHARE_AUTO_FILL_QUEUE_LOCK:
+                q = read_json(_share_auto_fill_queue_path(), None)
+                items = q.get("items") if isinstance(q, dict) and isinstance(q.get("items"), list) else []
+                target = None
+                for it in items:
+                    if isinstance(it, dict) and str(it.get("uid") or "") == uid_s and it.get("created_at") == created_at:
+                        target = it
+                        break
+                if target is None:
+                    for it in items:
+                        if isinstance(it, dict) and str(it.get("uid") or "") == uid_s and it.get("processing"):
+                            target = it
+                            break
+                if target is not None:
+                    target["processing"] = False
+                    if ok_full:
+                        target["done"] = True
+                        target["result"] = "ok: " + (report_txt or "ok")
+                        target["finished_at"] = now_iso()
+                    elif attempts >= 3:
+                        target["done"] = True
+                        target["result"] = "failed: " + (err_txt or "failed")
+                        target["finished_at"] = now_iso()
+                    else:
+                        target["done"] = False
+                        target["not_before"] = time.time() + 40.0
+                        target["result"] = "retry: " + (err_txt or "failed")
+                    write_json_atomic(_share_auto_fill_queue_path(), {"items": items})
+
+            try:
+                if ok_full:
+                    _ui_log("share auto fill ok uid=%s op=%s: %s" % (uid_s[:8], sel.get("op_id") or "-", report_txt))
+                elif attempts >= 3:
+                    _ui_log("share auto fill FAILED after %d attempts uid=%s op=%s: %s" % (
+                        attempts, uid_s[:8], sel.get("op_id") or "-", err_txt))
+                else:
+                    _ui_log("share auto fill retry later (%d/3) uid=%s op=%s: %s" % (
+                        attempts, uid_s[:8], sel.get("op_id") or "-", err_txt))
+                _invalidate_state_cache()
+            except Exception:  # noqa: BLE001
+                pass
+        return True
+    except Exception as e:  # noqa: BLE001
+        try:
+            _ui_log("share auto fill queue tick error: %s: %s" % (type(e).__name__, e))
+        except Exception:  # noqa: BLE001
+            pass
+        return False
+    finally:
+        _SHARE_AUTO_FILL_TICK_LOCK.release()
+
+
 def _run_group_follow_stage(target_uid, target_name, follow_group_ids, op_id=None, log=None):
     """在客户端已确认退出后执行分组随迁（原子一批），返回汇总 dict；失败抛 ToolError。"""
     log = log or _switch_log
+    try:
+        _prepare_share_follow_member_sids(target_uid, "switch")
+    except Exception as e:  # noqa: BLE001
+        log("prepare share follow member_sids skipped in worker: %s" % short(e))
     plan = _lineage().plan_groups(
         trigger="manual", target_uid=target_uid, target_name=target_name,
         from_uid=current_uid() or None, group_ids=follow_group_ids or None)
@@ -5339,6 +5865,12 @@ def _switch_worker_locked(name, delay, launch=True, op_id=None, allow_unverified
             if op_id:
                 switch_state_set(op_id, "done", ok=True, code=None, message=None,
                                  **({"lane_note": lane_note} if lane_note else {}))
+            try:
+                st_kind = (read_switch_state() or {}).get("kind")
+                kind_fill = "relay" if st_kind in ("relay", "auto_relay") else "switch"
+                _share_auto_fill_enqueue(entry["uid"], op_id, kind_fill, delay_seconds=20.0)
+            except Exception as e:  # noqa: BLE001
+                log("share auto fill enqueue skipped: %s" % short(e))
             return 0
         if not ensure_current():
             return 1
@@ -5401,6 +5933,12 @@ def _switch_worker_locked(name, delay, launch=True, op_id=None, allow_unverified
             if op_id:
                 switch_state_set(op_id, "done", ok=True, code=None, message=None,
                                  **({"lane_note": lane_note} if lane_note else {}))
+            try:
+                st_kind = (read_switch_state() or {}).get("kind")
+                kind_fill = "relay" if st_kind in ("relay", "auto_relay") else "switch"
+                _share_auto_fill_enqueue(entry["uid"], op_id, kind_fill, delay_seconds=20.0)
+            except Exception as e:  # noqa: BLE001
+                log("share auto fill enqueue skipped: %s" % short(e))
             return 0
         log("switch FAILED -> %s: client rejected the session; "
             "re-login this account in WorkBuddy then run accounts bind --force" % name)
@@ -5413,40 +5951,87 @@ def _switch_worker_locked(name, delay, launch=True, op_id=None, allow_unverified
         return 1
 
 
+def _rt_fingerprint(val):
+    """refreshToken 指纹（支持明文字符串与加密信封 dict），只用于内部比对不打印。"""
+    try:
+        if isinstance(val, str) and val:
+            return hashlib.sha256(val.encode("utf-8")).hexdigest()
+        if isinstance(val, dict) and val:
+            return hashlib.sha256(json.dumps(val, sort_keys=True).encode("utf-8")).hexdigest()
+    except Exception:  # noqa: BLE001
+        pass
+    return None
+
+
 def _verify_client_login_state(target_uid, name, log, settle=14.0, interval=1.0, grace=40.0):
     """客户端重启后复核实际登录态，结果写入 switch.log。
 
-    这里必须等够时间：实测客户端启动后约 2 秒发起 refresh、约 5 秒在 refresh 失败后
-    主动登出并写出登出标记。早期版本只等 1 秒就判定成功，于是把「客户端随后登出」
-    误报成 switch done。现在要求登录态连续稳定 settle 秒才算成功。
+    优先事件确认：客户端启动后主动 refresh 成功并回写新 RT（RT 指纹变化 + mtime 变新），
+    且该状态连续稳定 2 秒即提前判成功；若客户端一直未回写新 RT，则完整走原 settle 秒
+    无登出标记稳定窗口兜底，兜底行为与原逻辑一致。
 
-    判定三件事：
-      1. 登出标记是否被客户端写出（说明客户端判定凭据失效）；
-      2. .info 里的 uid 是否仍是目标账号（说明没有被客户端回写覆盖）；
-      3. 客户端进程是否存活。
+    判定三件事（任何成功分支都必须满足）：
+      1. 登出标记未被客户端写出（marker 检查优先级最高，一出现立即失败）；
+      2. .info 里的 uid 仍是目标账号；
+      3. 客户端进程存活。
     """
     primary, _mirrors = _auth_write_targets()
     marker = primary + LOGOUT_MARKER_SUFFIX
+    t0 = time.time()
+    base_rt_sha = None
+    base_mtime = 0.0
+    try:
+        base_mtime = os.path.getmtime(primary)
+        with open(primary, "rb") as f:
+            bobj = json.loads(f.read().decode("utf-8"))
+        if isinstance(bobj, dict) and isinstance(bobj.get("auth"), dict):
+            base_rt_sha = _rt_fingerprint(bobj["auth"].get("refreshToken"))
+    except Exception:  # noqa: BLE001
+        base_mtime = 0.0
+        base_rt_sha = None
+
     deadline = time.time() + max(1.0, float(grace))
     stable_since = None
+    event_ok_since = None
     last_reason = "timeout"
     while time.time() < deadline:
-        time.sleep(interval)
+        time.sleep(min(interval, 0.5) if interval else 0.5)
         try:
             if os.path.exists(marker):
                 log("verify FAILED -> %s: client published logout marker (session rejected)" % name)
                 return False
             with open(primary, "rb") as f:
-                obj = json.loads(f.read().decode("utf-8"))
+                raw_cur = f.read()
+            obj = json.loads(raw_cur.decode("utf-8"))
+            try:
+                mt_cur = os.path.getmtime(primary)
+            except OSError:
+                mt_cur = 0.0
             uid = str((obj.get("account") or {}).get("uid") or "")
             if uid != str(target_uid):
                 last_reason = "auth file uid changed to %s" % (uid[:8] or "<none>")
                 stable_since = None
+                event_ok_since = None
                 continue
             if not _client_running():
                 last_reason = "client not running yet"
                 stable_since = None
+                event_ok_since = None
                 continue
+            # 事件驱动提前确认：客户端自己 refresh 轮换并回写了新 RT，且连续稳定满 2s
+            cur_rt_sha = _rt_fingerprint((obj.get("auth") or {}).get("refreshToken")
+                                         if isinstance(obj.get("auth"), dict) else None)
+            if (base_rt_sha and cur_rt_sha and cur_rt_sha != base_rt_sha
+                    and mt_cur > base_mtime + 1e-4 and not os.path.exists(marker)):
+                if event_ok_since is None:
+                    event_ok_since = time.time()
+                    log("verify event candidate -> %s (client rotated and rewrote token, observing 2s)" % name)
+                elif (time.time() - event_ok_since) >= _VERIFY_EVENT_HOLD_SEC:
+                    log("verify 事件确认通过：客户端已轮换并回写令牌（耗时 %.1fs）" % (time.time() - t0))
+                    return True
+            else:
+                event_ok_since = None
+
             if stable_since is None:
                 stable_since = time.time()
             elif (time.time() - stable_since) >= settle:
@@ -5456,6 +6041,7 @@ def _verify_client_login_state(target_uid, name, log, settle=14.0, interval=1.0,
         except Exception as e:  # noqa: BLE001
             last_reason = "%s: %s" % (type(e).__name__, short(e))
             stable_since = None
+            event_ok_since = None
     log("verify FAILED -> %s: %s" % (name, last_reason))
     return False
 
@@ -5522,9 +6108,47 @@ def cmd_accounts_switch(args):
     allow_unverified = bool(getattr(args, "allow_unverified", False))
     with open(snap, "rb") as f:
         probe_raw = f.read()
-    probe = _probe_snapshot_refresh(
-        probe_raw, name=entry["name"], uid=entry["uid"], snap_path=snap,
-        allow_unverified=allow_unverified)
+
+    def _do_precheck():
+        return _probe_snapshot_refresh(
+            probe_raw, name=entry["name"], uid=entry["uid"], snap_path=snap,
+            allow_unverified=allow_unverified, respect_backoff=False)
+
+    fg_flag = getattr(args, "follow_groups", None)
+    follow_groups = bool(load_config().get("mg_follow_switch", True)) if fg_flag is None else bool(fg_flag)
+
+    def _do_group_plan():
+        b_sum = _prepare_share_follow_member_sids(entry["uid"], "switch")
+        try:
+            _switch_log("precheck share member_sids: %s" % short(json.dumps(b_sum, ensure_ascii=False), 200))
+        except Exception:  # noqa: BLE001
+            pass
+        return _lineage().plan_groups(
+            trigger="manual", target_uid=entry["uid"], target_name=entry["name"], from_uid=cur_uid)
+
+    fg_plan = None
+    if follow_groups:
+        # 在线令牌预检与分组计划相互独立（连接各自在线程内打开），并行执行节省串行等待。
+        with concurrent.futures.ThreadPoolExecutor(max_workers=2) as ex:
+            future_pre = ex.submit(_do_precheck)
+            future_plan = ex.submit(_do_group_plan)
+            pre_err = plan_err = None
+            probe = None
+            try:
+                probe = future_pre.result()
+            except Exception as e:  # noqa: BLE001
+                pre_err = e
+            try:
+                fg_plan = future_plan.result()
+            except Exception as e:  # noqa: BLE001
+                plan_err = e
+        if pre_err is not None:
+            raise pre_err
+        if plan_err is not None:
+            raise plan_err
+    else:
+        probe = _do_precheck()
+
     status = probe.get("status")
     if status in ("EXPIRED", "WRITE_FAILED"):
         code = "SNAPSHOT_EXPIRED" if status == "EXPIRED" else "SNAPSHOT_WRITE_FAILED"
@@ -5533,13 +6157,9 @@ def cmd_accounts_switch(args):
         raise ToolError("PRECHECK_UNVERIFIED", _switch_error("PRECHECK_UNVERIFIED", probe.get("reason") or "", entry["name"]))
     precheck_sha = hashlib.sha256(probe["payload"]).hexdigest() if isinstance(probe.get("payload"), (bytes, bytearray)) else None
 
-    fg_flag = getattr(args, "follow_groups", None)
-    follow_groups = bool(load_config().get("mg_follow_switch", True)) if fg_flag is None else bool(fg_flag)
     follow_group_ids = None
     if follow_groups:
-        fg_plan = _lineage().plan_groups(
-            trigger="manual", target_uid=entry["uid"], target_name=entry["name"], from_uid=cur_uid)
-        sm = fg_plan.get("summary") or {}
+        sm = (fg_plan or {}).get("summary") or {}
         if int(sm.get("pause_blocked") or 0) > 0:
             raise ToolError(
                 "GROUP_CONFLICT_PAUSE",
@@ -5592,6 +6212,10 @@ def cmd_accounts_switch(args):
                                          skip_precheck=bool(precheck_sha and hashlib.sha256(raw).hexdigest() == precheck_sha))
         if not ok:
             raise ToolError(code or "SWITCH_FAILED", _switch_error(code, detail, entry["name"]))
+        try:
+            _share_auto_fill_enqueue(entry["uid"], "sw_sync_" + _uuid.uuid4().hex[:10], "switch", delay_seconds=20.0)
+        except Exception:  # noqa: BLE001
+            pass
         lane_note = _apply_lane_plan(lane_plan)
         report = "已切换到「%s」：WorkBuddy 当前未运行，登录态已就绪，下次打开即以此账号登录" % entry["name"]
         if fg_summary:
@@ -7456,12 +8080,42 @@ def _account_full(ctx, name, active, bound):
         item["needs_relogin"] = False
         item["checked_at"] = now_iso()
     except ToolError as e:
+        # 4.1-B：当前客户端登录账号积分查询 401 时，先用客户端已落盘的新凭据修复快照再重试一次。
+        if e.code == "AUTH_REJECTED":
+            try:
+                cur_u = current_uid()
+            except Exception:  # noqa: BLE001
+                cur_u = None
+            if cur_u and str(cur_u) == str(ctx.get("uid")):
+                st_sync = _sync_client_to_snapshot(ctx["uid"], reason="probe401")
+                if st_sync == "synced":
+                    try:
+                        ctx = load_ctx(snapshot_path(ctx["uid"]), name=name)
+                        item["credits"] = fetch_credits_snapshot(ctx)
+                        item["ok"] = True
+                        item["error"] = None
+                        item["error_code"] = None
+                        item["state"] = ACCOUNT_STATE_OK
+                        item["needs_relogin"] = False
+                        item["checked_at"] = now_iso()
+                        return item
+                    except ToolError as e2:
+                        e = e2
+                    except Exception as e2:  # noqa: BLE001
+                        e = ToolError("AUTH_PROBE_FAILED", short(e2))
         item["error"] = e.message
         item["error_code"] = e.code
         item["checked_at"] = now_iso()
         if e.code == "AUTH_REJECTED":
-            item["state"] = ACCOUNT_STATE_UNAUTHORIZED
-            item["needs_relogin"] = True
+            if _in_token_backoff(ctx["uid"]):
+                # 切号后 10 分钟退避期内不误标确认未授权，前端继续用 last_credits 展示。
+                item["state"] = ACCOUNT_STATE_UNCHECKED
+                item["needs_relogin"] = False
+                item["error"] = None
+                item["notice"] = "切号后令牌退避保护中，暂不判定授权失效"
+            else:
+                item["state"] = ACCOUNT_STATE_UNAUTHORIZED
+                item["needs_relogin"] = True
         else:
             item["state"] = ACCOUNT_STATE_FAILED
     return item
@@ -7887,14 +8541,15 @@ def cmd_relay_plan(args):
     })
 
 
-def _probe_target_before_switch(target_uid, target_name, allow_unverified=False, purpose=""):
+def _probe_target_before_switch(target_uid, target_name, allow_unverified=False, purpose="", respect_backoff=True):
     """在迁移/关闭客户端之前在线预检目标快照 refreshToken（401/撤销直接拦截，数据 0 改动）。"""
     snap = snapshot_path(target_uid)
     if not os.path.isfile(snap):
         raise ToolError("SNAPSHOT_MISSING", "目标账号「%s」的登录态快照缺失，请重新登录绑定；%s未执行" % (target_name, purpose))
     with open(snap, "rb") as f:
         raw = f.read()
-    probe = _probe_snapshot_refresh(raw, name=target_name, uid=target_uid, snap_path=snap, allow_unverified=allow_unverified)
+    probe = _probe_snapshot_refresh(raw, name=target_name, uid=target_uid, snap_path=snap,
+                                    allow_unverified=allow_unverified, respect_backoff=respect_backoff)
     status = probe.get("status")
     if status in ("EXPIRED", "WRITE_FAILED"):
         code = "SNAPSHOT_EXPIRED" if status == "EXPIRED" else "SNAPSHOT_WRITE_FAILED"
@@ -8055,6 +8710,7 @@ def _relay_handoff_core(args, auto=False):
     relay_probe = _probe_target_before_switch(
         target_uid, target_name, allow_unverified=allow_unverified,
         purpose=("自动接力" if auto else "积分接力"),
+        respect_backoff=bool(auto),
     )
     relay_precheck_sha = (hashlib.sha256(relay_probe["payload"]).hexdigest()
                           if isinstance(relay_probe.get("payload"), (bytes, bytearray)) else None)
@@ -8084,6 +8740,11 @@ def _relay_handoff_core(args, auto=False):
     follow_groups = bool(cfg.get("mg_follow_relay", True)) if fg_flag is None else bool(fg_flag)
     plan = None
     if follow_groups:
+        try:
+            b_sum = _prepare_share_follow_member_sids(target_uid, "relay")
+            _switch_log("relay share member_sids: %s" % short(json.dumps(b_sum, ensure_ascii=False), 200))
+        except Exception as e:  # noqa: BLE001
+            _switch_log("relay prepare share member_sids skipped: %s" % short(e))
         plan = _lineage().plan_groups(trigger="relay", target_uid=target_uid, target_name=target_name, from_uid=source_uid)
         sm = plan.get("summary") or {}
         if int(sm.get("pause_blocked") or 0) > 0:
@@ -8832,6 +9493,10 @@ def cmd_daemon(args):
             except Exception as e:  # noqa: BLE001
                 _daemon_log("daily checkin/travel error: %s: %s" % (type(e).__name__, e))
             travel_login_tick = False
+            try:
+                _share_auto_fill_queue_tick()
+            except Exception as e:  # noqa: BLE001
+                _daemon_log("share auto fill tick error: %s: %s" % (type(e).__name__, e))
         except Exception as e:  # noqa: BLE001
             _daemon_log("daemon loop error: %s: %s" % (type(e).__name__, e))
         time.sleep(20)
@@ -10573,7 +11238,7 @@ def ui_action(payload):
         return _run_cli_json(["accounts", "bind", name])
     if action == "switch":
         name = str(payload.get("name") or "").strip()
-        argv = ["accounts", "switch", name, "--delay", "1.2"]
+        argv = ["accounts", "switch", name, "--delay", "0.5"]
         if payload.get("launch") is False:
             argv.append("--no-launch")
         if payload.get("allow_unverified") is True:
@@ -10899,11 +11564,14 @@ def _ui_share_lane_action(action, payload):
             }
         if action == "share_fill_now":
             to_uids = payload.get("to_uids") if isinstance(payload.get("to_uids"), list) else None
+            reason_kind = payload.get("reason_kind")
+            reason_kind = reason_kind.strip() if isinstance(reason_kind, str) and reason_kind.strip() else "share_fill"
             out = sh.share_fill_now(
                 load_config(), tdir, _lineage(), active_uid=active_uid,
                 to_uids=to_uids,
                 pair_from_uid=payload.get("pair_from_uid") or None,
-                pair_to_uid=payload.get("pair_to_uid") or None)
+                pair_to_uid=payload.get("pair_to_uid") or None,
+                reason_kind=reason_kind)
             _invalidate_state_cache()
             return out
         if action == "share_inherit_apply":
@@ -11155,6 +11823,15 @@ def _ui_handler_class():
                 except Exception as e:  # noqa: BLE001
                     _ui_log("state error: %s: %s" % (type(e).__name__, e))
                     return self._json(200, {"ok": False, "error": {"code": "STATE_ERROR", "message": "读取状态失败：%s" % short(e)}})
+            if path == "/api/switch-state":
+                if not self._token_ok():
+                    return self._json(401, {"ok": False, "error": {"code": "UNAUTHORIZED", "message": "缺少或无效的访问令牌"}})
+                st = read_switch_state()
+                try:
+                    uid = current_uid()
+                except Exception:  # noqa: BLE001
+                    uid = None
+                return self._json(200, {"ok": True, "switch_state": st, "account": {"uid": uid}})
             if path == "/api/sessions":
                 if not self._token_ok():
                     return self._json(401, {"ok": False, "error": {"code": "UNAUTHORIZED", "message": "缺少或无效的访问令牌"}})
@@ -11799,7 +12476,8 @@ def _ui_batch_retry_switch(payload):
     target_uid = str(entry["uid"])
     allow_unverified = bool(payload.get("allow_unverified"))
     try:
-        retry_probe = _probe_target_before_switch(target_uid, entry["name"], allow_unverified=allow_unverified, purpose="重试切换")
+        retry_probe = _probe_target_before_switch(target_uid, entry["name"], allow_unverified=allow_unverified,
+                                                  purpose="重试切换", respect_backoff=False)
     except ToolError as e:
         return e.to_dict()
     retry_precheck_sha = (hashlib.sha256(retry_probe["payload"]).hexdigest()
@@ -11951,7 +12629,7 @@ def build_parser():
     b.add_argument("--force", action="store_true", help="覆盖同名/同身份绑定")
     s = asub.add_parser("switch", help="一键切换到指定账号（客户端会自动重启）")
     s.add_argument("name")
-    s.add_argument("--delay", type=float, default=1.5, help="延迟秒数，默认 1.5")
+    s.add_argument("--delay", type=float, default=0.5, help="延迟秒数，默认 0.5")
     s.add_argument("--no-launch", action="store_true", help="只写入目标登录态，不关闭/启动 WorkBuddy（适用客户端未运行）")
     s.add_argument("--allow-unverified", action="store_true",
                    help="预检结果不明（网络不可达/无法解密）时仍按原快照继续；默认暂停切换")
@@ -12075,7 +12753,7 @@ def build_parser():
 
     w = sub.add_parser("_switch-worker", help=argparse.SUPPRESS)
     w.add_argument("name")
-    w.add_argument("--delay", type=float, default=1.5)
+    w.add_argument("--delay", type=float, default=0.5)
     w.add_argument("--no-launch", action="store_true")
     w.add_argument("--launch", action="store_true")
     w.add_argument("--op", default="")

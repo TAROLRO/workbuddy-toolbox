@@ -90,6 +90,13 @@ def _default_state():
         "last_fill_text": "",
         "last_fill_at": "",
         "last_inherit_text": "",
+        "last_fill_ok": None,
+        "last_report": "",
+        "last_errors": [],
+        "last_fill_kind": "",
+        "last_copied": 0,
+        "last_skipped": 0,
+        "last_incomplete": 0,
     }
 
 
@@ -98,10 +105,33 @@ def _load_state(toolbox_dir):
     st = _default_state()
     if isinstance(raw, dict):
         st["dismissed_new_uids"] = _uniq_str(raw.get("dismissed_new_uids"))
-        for k in ("last_fill_text", "last_fill_at", "last_inherit_text"):
+        for k in ("last_fill_text", "last_fill_at", "last_inherit_text", "last_report", "last_fill_kind"):
             if isinstance(raw.get(k), str):
                 st[k] = raw[k]
+        if isinstance(raw.get("last_fill_ok"), bool):
+            st["last_fill_ok"] = raw["last_fill_ok"]
+        if isinstance(raw.get("last_errors"), list):
+            st["last_errors"] = [e for e in raw["last_errors"] if isinstance(e, dict)][:200]
+        for k in ("last_copied", "last_skipped", "last_incomplete"):
+            v = raw.get(k)
+            if isinstance(v, (int, float)) and not isinstance(v, bool):
+                st[k] = max(0, int(v))
     return st
+
+
+def _share_log(toolbox_dir, text):
+    """向 logs/share.log 追加一行共享圈日志；失败静默忽略，不影响业务。"""
+    try:
+        log_dir = os.path.join(toolbox_dir, "logs")
+        if not os.path.isdir(log_dir):
+            os.makedirs(log_dir, exist_ok=True)
+        line = str(text or "")
+        if len(line) > 2000:
+            line = line[:1997] + "..."
+        with open(os.path.join(log_dir, "share.log"), "a", encoding="utf-8") as f:
+            f.write("%s %s\n" % (_now_iso(), line))
+    except Exception:  # noqa: BLE001
+        pass
 
 
 def _save_state(toolbox_dir, st):
@@ -401,20 +431,28 @@ def _target_has_lid(lg, target_uid, lid):
                     pass
 
 
-def _run_fill_batches(lg, src_sids, target_uid, kind, lid_by_sid=None):
+def _is_existing_skip_reason(reason):
+    s = str(reason or "")
+    return ("无需重复" in s or "完全相同" in s or "幂等跳过" in s or "已存在" in s or "已有相同" in s)
+
+
+def _run_fill_batches(lg, src_sids, target_uid, kind, lid_by_sid=None, title_by_sid=None):
     """执行单个目标账号的补齐批次。
 
     - strict=False：预检阶段已明确不可执行的单项（如转录缺失、冲突未决）按跳过处理，不拖垮整批。
     - 整批抛异常时：execute_transfer 已回滚（或已提交但收尾失败），降级逐条隔离执行，保证其余健康会话仍能补齐。
-    返回 (copied, skipped, client_restart_hint, errors, op_ids)。
+    返回 dict：copied、skipped_existing、skipped_precheck、client_restart_hint、errors（真实异常）、
+    precheck_incomplete（预检跳过明细）、op_ids。
     """
-    copied, skipped, cr_hint, errors, op_ids = 0, 0, "", [], []
+    res = {
+        "copied": 0, "skipped_existing": 0, "skipped_precheck": 0,
+        "client_restart_hint": "", "errors": [], "precheck_incomplete": [], "op_ids": [],
+    }
     src_sids = _uniq_str(src_sids or [])
     if not src_sids:
-        return copied, skipped, cr_hint, errors, op_ids
+        return res
 
     def _one(ids):
-        nonlocal copied, skipped, cr_hint
         r = lg.execute_transfer({
             "mode": "copy",
             "ids": ids,
@@ -422,12 +460,53 @@ def _run_fill_batches(lg, src_sids, target_uid, kind, lid_by_sid=None):
             "kind": kind,
             "strict": False,
         }) or {}
-        copied += int(r.get("copied") or 0)
-        skipped += int(r.get("skipped") or 0)
+        res["copied"] += int(r.get("copied") or 0)
+        sk_total = int(r.get("skipped") or 0)
+        raw_items = [x for x in (r.get("skipped_items") or []) if isinstance(x, dict)]
+        if r.get("skipped_precheck") is not None:
+            sk_pre = int(r.get("skipped_precheck") or 0)
+        elif raw_items:
+            sk_pre = sum(1 for x in raw_items if not _is_existing_skip_reason(x.get("reason")))
+        else:
+            sk_pre = 0
+        sk_pre = max(0, min(sk_pre, sk_total))
+        res["skipped_existing"] += max(0, sk_total - sk_pre)
+        res["skipped_precheck"] += sk_pre
+        if sk_pre > 0:
+            flagged = [x for x in raw_items if x.get("precheck") is True]
+            fallback_non_exist = [
+                x for x in raw_items
+                if x.get("precheck") is not True and not _is_existing_skip_reason(x.get("reason"))
+            ]
+            picked, seen_ids = [], set()
+            for x in flagged + fallback_non_exist:
+                if len(picked) >= sk_pre:
+                    break
+                if id(x) in seen_ids:
+                    continue
+                seen_ids.add(id(x))
+                picked.append(x)
+            for x in picked:
+                sid = x.get("src_sid") or ""
+                res["precheck_incomplete"].append({
+                    "to_uid": target_uid,
+                    "src_sid": sid,
+                    "title": x.get("title") or (title_by_sid or {}).get(sid) or "",
+                    "category": "precheck_skipped",
+                    "message": "预检跳过未补齐：" + (str(x.get("reason") or "") or "未满足执行条件"),
+                })
+            for _ in range(max(0, sk_pre - len(picked))):
+                res["precheck_incomplete"].append({
+                    "to_uid": target_uid,
+                    "src_sid": "",
+                    "title": "",
+                    "category": "precheck_skipped",
+                    "message": "预检跳过未补齐：未满足执行条件（预检共跳过 %d 项）" % sk_pre,
+                })
         if r.get("client_restart_hint"):
-            cr_hint = r["client_restart_hint"]
+            res["client_restart_hint"] = r["client_restart_hint"]
         if r.get("op_id"):
-            op_ids.append(r["op_id"])
+            res["op_ids"].append(r["op_id"])
 
     try:
         _one(src_sids)
@@ -436,19 +515,26 @@ def _run_fill_batches(lg, src_sids, target_uid, kind, lid_by_sid=None):
         for s in src_sids:
             lid = (lid_by_sid or {}).get(s)
             if lid and _target_has_lid(lg, target_uid, lid):
-                skipped += 1
+                res["skipped_existing"] += 1
                 continue
             try:
                 _one([s])
             except Exception as item_exc:  # noqa: BLE001
-                fallback_errs.append({"to_uid": target_uid, "src_sid": s, "message": str(item_exc)})
+                fallback_errs.append({
+                    "to_uid": target_uid, "src_sid": s,
+                    "title": (title_by_sid or {}).get(s) or "",
+                    "category": "exception", "message": str(item_exc),
+                })
         if fallback_errs:
-            errors.extend(fallback_errs)
-        elif not errors and not op_ids:
+            res["errors"].extend(fallback_errs)
+        elif not res["errors"] and not res["op_ids"]:
             # 全部条目已在回滚/提交中覆盖或跳过，且无新执行批次记录时兜底报告一次批次异常
-            if copied == 0 and skipped == 0:
-                errors.append({"to_uid": target_uid, "message": str(batch_exc)})
-    return copied, skipped, cr_hint, errors, op_ids
+            if res["copied"] == 0 and res["skipped_existing"] == 0 and res["skipped_precheck"] == 0:
+                res["errors"].append({
+                    "to_uid": target_uid, "src_sid": "", "title": "",
+                    "category": "exception", "message": str(batch_exc),
+                })
+    return res
 
 
 def _format_fill_errors(errors, label_map=None, max_show=2):
@@ -643,18 +729,29 @@ def apply_share_setup(settings, toolbox_dir, lg, current_config, mark_guide_done
                     src_sids.append(s)
             if not src_sids:
                 continue
-            cp, sk, crh, errs, op_ids = _run_fill_batches(
+            fr = _run_fill_batches(
                 lg, src_sids, t, "share_init_fill", lid_by_sid=lid_by_sid
             )
-            fill["copied"] += cp
-            fill["skipped"] += sk
-            if crh:
-                fill["client_restart_hint"] = crh
-            fill["batch_ids"].extend(op_ids)
-            fill["errors"].extend(errs)
-        last_fill_text = "刚刚（首次自动补齐）"
+            fill["copied"] += fr["copied"]
+            fill["skipped"] += fr["skipped_existing"]
+            if fr["client_restart_hint"]:
+                fill["client_restart_hint"] = fr["client_restart_hint"]
+            fill["batch_ids"].extend(fr["op_ids"])
+            fill["errors"].extend(fr["errors"] + fr["precheck_incomplete"])
+        last_fill_text = "刚刚（首次自动补齐）" if not fill["errors"] else "刚刚首次补齐（部分未完成）"
         state["last_fill_text"] = last_fill_text
         state["last_fill_at"] = _now_iso()
+        state["last_fill_ok"] = not fill["errors"]
+        state["last_report"] = (
+            "首次补齐完成：新复制 %d 份对话" % fill["copied"]
+            if not fill["errors"] else
+            "首次补齐部分完成：新复制 %d 份，未完成 %d 项" % (fill["copied"], len(fill["errors"]))
+        )
+        state["last_errors"] = fill["errors"][:200]
+        state["last_fill_kind"] = "auto"
+        state["last_copied"] = fill["copied"]
+        state["last_skipped"] = fill["skipped"]
+        state["last_incomplete"] = len(fill["errors"])
         _save_state(toolbox_dir, state)
 
     circle = normalize_circle_config({
@@ -705,6 +802,18 @@ def apply_share_setup(settings, toolbox_dir, lg, current_config, mark_guide_done
     }
 
 
+def _last_fill_status_fields(state):
+    le = state.get("last_errors")
+    return {
+        "last_sync_text": state.get("last_fill_text") or "",
+        "last_fill_at": state.get("last_fill_at") or "",
+        "last_fill_ok": state.get("last_fill_ok") if isinstance(state.get("last_fill_ok"), bool) else None,
+        "last_report": state.get("last_report") or "",
+        "last_errors": le if isinstance(le, list) else [],
+        "last_fill_kind": state.get("last_fill_kind") or "",
+    }
+
+
 def compute_share_status(current_config, toolbox_dir, lg, active_uid=""):
     cfg = current_config or {}
     policy = cfg.get("share_new_account_policy")
@@ -717,7 +826,7 @@ def compute_share_status(current_config, toolbox_dir, lg, active_uid=""):
 
     circle = normalize_circle_config(cfg.get("share_circle_config"), strict=False)
     if circle is None:
-        return {
+        early = {
             "ok": True,
             "enabled": False,
             "configured": False,
@@ -736,8 +845,9 @@ def compute_share_status(current_config, toolbox_dir, lg, active_uid=""):
             "rows": [],
             "new_accounts": [],
             "unjoined": [{"uid": u, "label": label_map[u]} for u in bound_uids],
-            "last_sync_text": state.get("last_fill_text") or "",
         }
+        early.update(_last_fill_status_fields(state))
+        return early
 
     dataset = _load_dataset(lg)
     pool_items, member_lids, member_rows, _lid_owner_sids = _build_pool(
@@ -805,12 +915,14 @@ def compute_share_status(current_config, toolbox_dir, lg, active_uid=""):
         "rows": rows,
         "new_accounts": new_accounts,
         "unjoined": unjoined,
-        "last_sync_text": state.get("last_fill_text") or "",
+        **_last_fill_status_fields(state),
     }
 
 
 def share_fill_now(current_config, toolbox_dir, lg, active_uid="", to_uids=None, pair_from_uid=None, pair_to_uid=None, reason_kind="share_fill"):
     client_restart_hint = ""
+    reason_kind = reason_kind or "share_fill"
+    fill_kind = "manual" if reason_kind in ("share_fill", "manual") else "auto"
     cfg = current_config or {}
     circle = normalize_circle_config(cfg.get("share_circle_config"), strict=False)
     if circle is None:
@@ -833,18 +945,20 @@ def share_fill_now(current_config, toolbox_dir, lg, active_uid="", to_uids=None,
         plan = [(t, None) for t in targets]
 
     lid_by_sid = {}
+    title_by_sid = {}
     for it in pool_items:
         lid_by_sid.setdefault(it["sid"], it["lid"])
+        title_by_sid.setdefault(it["sid"], it.get("title") or "")
         for ou, osid in (it.get("owners") or {}).items():
             lid_by_sid.setdefault(osid, it["lid"])
+            title_by_sid.setdefault(osid, it.get("title") or "")
     for lsid, per in (lid_owner_sids or {}).items():
         for ou, osid in (per or {}).items():
             lid_by_sid.setdefault(osid, lsid)
 
-    copied, skipped = 0, 0
+    copied, skipped_existing, skipped_precheck = 0, 0, 0
     errors = []
-    attempted_targets = 0
-    failed_targets = set()
+    precheck_incomplete = []
     for t, prefer in plan:
         t_lids = member_lids.get(t, set())
         src_sids = []
@@ -860,42 +974,82 @@ def share_fill_now(current_config, toolbox_dir, lg, active_uid="", to_uids=None,
                 src_sids.append(s)
         if not src_sids:
             continue
-        attempted_targets += 1
-        cp, sk, crh, errs, _op_ids = _run_fill_batches(
-            lg, src_sids, t, reason_kind or "share_fill", lid_by_sid=lid_by_sid
+        fr = _run_fill_batches(
+            lg, src_sids, t, reason_kind, lid_by_sid=lid_by_sid, title_by_sid=title_by_sid
         )
-        copied += cp
-        skipped += sk
-        if crh:
-            client_restart_hint = crh
-        if errs:
-            failed_targets.add(t)
-            errors.extend(errs)
-
-    state = _load_state(toolbox_dir)
-    state["last_fill_text"] = "刚刚（手动补齐）"
-    state["last_fill_at"] = _now_iso()
-    _save_state(toolbox_dir, state)
+        copied += fr["copied"]
+        skipped_existing += fr["skipped_existing"]
+        skipped_precheck += fr["skipped_precheck"]
+        if fr["client_restart_hint"]:
+            client_restart_hint = fr["client_restart_hint"]
+        errors.extend(fr["errors"])
+        precheck_incomplete.extend(fr["precheck_incomplete"])
 
     label_map = {a["uid"]: a["label"] for a in _bound_accounts(toolbox_dir)}
-    err_summary = _format_fill_errors(errors, label_map) if errors else ""
-    total_failure = bool(errors) and (attempted_targets == 0 or (len(failed_targets) == attempted_targets and not copied))
+    for e in errors + precheck_incomplete:
+        tuid = str(e.get("to_uid") or "")
+        e["account_label"] = label_map.get(tuid) or (tuid[:8] if tuid else "")
+        if not e.get("title") and e.get("src_sid"):
+            e["title"] = title_by_sid.get(e["src_sid"]) or ""
 
-    if errors and not (copied or skipped):
-        report = "补齐失败：%s" % err_summary
-    elif copied or skipped:
-        report = "补齐完成：新复制 %d 份对话，跳过 %d 份已有的" % (copied, skipped)
-        if errors:
-            report = "部分补齐：新复制 %d 份、跳过 %d 份；未完成项——%s" % (copied, skipped, err_summary)
+    all_issues = errors + precheck_incomplete
+    incomplete_count = len(all_issues)
+    last_fill_ok = (incomplete_count == 0)
+    ok = last_fill_ok or (copied > 0)
+
+    if last_fill_ok:
+        last_fill_text = "刚刚（手动补齐）" if fill_kind == "manual" else "刚刚（自动补齐）"
+    elif copied > 0:
+        last_fill_text = "刚刚部分补齐（成功 %d 份，未完成 %d 项）" % (copied, incomplete_count)
     else:
+        last_fill_text = "刚刚补齐失败（未完成 %d 项）" % incomplete_count
+
+    err_summary = _format_fill_errors(all_issues, label_map, max_show=4) if all_issues else ""
+    skip_part = ("，跳过 %d 份已有的" % skipped_existing) if skipped_existing > 0 else ""
+    if copied > 0 and not all_issues:
+        report = ("补齐完成：新复制 %d 份对话，跳过 %d 份已有的" % (copied, skipped_existing)) if skipped_existing > 0 else (
+            "补齐完成：新复制 %d 份对话，其余均已是最新" % copied
+        )
+    elif copied == 0 and not all_issues:
         report = "已检查共享范围，当前需要的内容都已在目标账号上（本次新增复制 0 份）"
+    elif copied > 0 and all_issues:
+        report = "部分补齐：新复制 %d 份%s；未完成 %d 项——%s" % (copied, skip_part, incomplete_count, err_summary)
+    else:
+        report = "补齐未完成：%s" % err_summary
+
+    state = _load_state(toolbox_dir)
+    state["last_fill_text"] = last_fill_text
+    state["last_fill_at"] = _now_iso()
+    state["last_fill_ok"] = last_fill_ok
+    state["last_report"] = report
+    state["last_errors"] = all_issues[:200]
+    state["last_fill_kind"] = fill_kind
+    state["last_copied"] = copied
+    state["last_skipped"] = skipped_existing
+    state["last_incomplete"] = incomplete_count
+    _save_state(toolbox_dir, state)
+
+    issue_brief = " | ".join(
+        "%s:%s" % (
+            (e.get("account_label") or e.get("to_uid") or "")[:20],
+            str(e.get("message") or "")[:200],
+        )
+        for e in all_issues[:5]
+    )
+    _share_log(toolbox_dir, (
+        "share_fill_now kind=%s reason_kind=%s copied=%d skipped_existing=%d skipped_precheck=%d incomplete=%d issues: %s"
+        % (fill_kind, reason_kind, copied, skipped_existing, skipped_precheck, incomplete_count, issue_brief)
+    ))
 
     status = compute_share_status(cfg, toolbox_dir, lg, active_uid=active_uid)
     out = {
-        "ok": not total_failure,
+        "ok": ok,
         "copied": copied,
-        "skipped": skipped,
-        "errors": errors,
+        "skipped": skipped_existing + skipped_precheck,
+        "skipped_existing": skipped_existing,
+        "skipped_precheck": skipped_precheck,
+        "incomplete_count": incomplete_count,
+        "errors": all_issues,
         "report": report,
         "client_restart_hint": client_restart_hint,
         "status": status,

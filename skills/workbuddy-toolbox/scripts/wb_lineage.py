@@ -156,9 +156,28 @@ def lineage_db_path():
     return os.environ.get("WORKBUDDY_LINEAGE_DB") or os.path.join(data_dir(), "lineage.db")
 
 
+def _win_lp(p):
+    """Windows 长路径（\\?\\）前缀包装。
+
+    仅在真实文件系统 IO 调用点传入（open/stat/listdir/copytree/rmtree/rename/remove 等）；
+    返回的路径不要写回 DB、JSON manifest 或日志。兼容 str / Path / os.DirEntry（用 os.fspath）。
+    """
+    if not p:
+        return p
+    s = os.fspath(p)
+    if os.name != "nt":
+        return s
+    s = os.path.abspath(s).replace("/", "\\")
+    if s.startswith("\\\\?\\"):
+        return s
+    if s.startswith("\\\\"):
+        return "\\\\?\\UNC\\" + s.lstrip("\\")
+    return "\\\\?\\" + s
+
+
 def ensure_dir(path):
     if path:
-        os.makedirs(path, exist_ok=True)
+        os.makedirs(_win_lp(path), exist_ok=True)
     return path
 
 
@@ -413,6 +432,7 @@ CREATE TABLE IF NOT EXISTS instance (
     file_mtime REAL,
     file_size INTEGER,
     messages INTEGER DEFAULT 0,
+    fp_mask_hash TEXT,
     is_clone INTEGER DEFAULT 0,
     cloned_from_sid TEXT,
     origin_kind TEXT DEFAULT 'existing',
@@ -536,6 +556,8 @@ def _open_lineage(init=True):
                     con.executescript(SCHEMA_SQL)
             if "tool_group" in _tables(con) and "allowed_target_uids_json" not in _cols(con, "tool_group"):
                 con.execute("ALTER TABLE tool_group ADD COLUMN allowed_target_uids_json TEXT DEFAULT '[]'")
+            if "instance" in _tables(con) and "fp_mask_hash" not in _cols(con, "instance"):
+                con.execute("ALTER TABLE instance ADD COLUMN fp_mask_hash TEXT")
     return con
 
 
@@ -702,11 +724,13 @@ def _hash_seq(seq):
     return hashlib.sha256("".join(seq).encode("utf-8")).hexdigest()
 
 
-def _normalize_line(line, rx):
+def _normalize_line(line, rx, is_origin=None):
     s = line.rstrip("\r\n")
     if not s.strip():
         return None
-    if ORIGIN_RE.search(s):
+    if is_origin is None:
+        is_origin = bool(ORIGIN_RE.search(s))
+    if is_origin:
         return None
     if rx is not None:
         s = rx.sub("<WB_SID>", s)
@@ -731,9 +755,10 @@ def _fingerprint_file(path, mask_sids, with_raw=False):
                 line = bline.decode("utf-8", errors="replace")
                 if with_raw:
                     raw_lines.append(line)
-                if ORIGIN_RE.search(line):
+                is_origin = bool(ORIGIN_RE.search(line))
+                if is_origin:
                     continue
-                h = _normalize_line(line, rx)
+                h = _normalize_line(line, rx, is_origin=False)
                 if h is None:
                     continue
                 seq.append(h)
@@ -755,32 +780,154 @@ def _fingerprint_file(path, mask_sids, with_raw=False):
     return ch, seq, info
 
 
-def _compute_for_sids(sid, extra_sids=(), with_raw=False, con_l=None):
+def _mask_key(mask_sids):
+    """家族遮蔽 sid 集合的稳定哈希（排序去重后 sha1），用于校验缓存是否对应同一遮蔽口径。"""
+    joined = "\n".join(sorted({str(s) for s in (mask_sids or ()) if s}))
+    return hashlib.sha1(joined.encode("utf-8")).hexdigest()
+
+
+def _save_fingerprint_cache_batch(rows, con_l=None):
+    """批量写回 instance 指纹缓存（best-effort，失败整体 rollback 不影响主流程）。"""
+    if not rows:
+        return
+    sql = (
+        "UPDATE instance SET content_hash=?, seq_json=?, file_mtime=?, file_size=?, "
+        "messages=?, fp_mask_hash=? WHERE sid=?"
+    )
+    if con_l is not None:
+        if getattr(con_l, "in_transaction", False):
+            # 调用方显式事务内：直接随事务写入，不自行 COMMIT/ROLLBACK。
+            try:
+                con_l.executemany(sql, rows)
+            except Exception:  # noqa: BLE001
+                pass
+            return
+        try:
+            con_l.execute("BEGIN IMMEDIATE")
+            con_l.executemany(sql, rows)
+            con_l.execute("COMMIT")
+        except Exception:  # noqa: BLE001
+            with contextlib.suppress(Exception):
+                con_l.execute("ROLLBACK")
+        return
+    con = None
+    try:
+        con = _open_lineage(True)
+        with contextlib.suppress(Exception):
+            con.execute("PRAGMA busy_timeout=3000")
+        con.execute("BEGIN IMMEDIATE")
+        con.executemany(sql, rows)
+        con.execute("COMMIT")
+    except Exception:  # noqa: BLE001
+        if con is not None:
+            with contextlib.suppress(Exception):
+                con.execute("ROLLBACK")
+    finally:
+        if con is not None:
+            with contextlib.suppress(Exception):
+                con.close()
+
+
+def _fingerprint_many_cached(con_l, entries, with_raw=False):
+    """批量按缓存计算指纹。entries 为 [(sid, path, mask_sids), ...]，返回平行列表 [(ch, seq, info), ...]。
+
+    一次批量 IN 查询预读缓存（每批 <=400 占位符），仅当 mtime/size 与 mask_hash 同时匹配才命中；
+    miss 调 _fingerprint_file 真算并批量写回 instance。with_raw=True 一律绕过缓存直算。
+    """
+    results = [None] * len(entries)
+    uniq_sids = list(dict.fromkeys([e[0] for e in entries if e and e[0]]))
+    cache_rows = {}
+    if con_l is not None and uniq_sids and not with_raw:
+        has_mask_col = False
+        with contextlib.suppress(Exception):
+            has_mask_col = "fp_mask_hash" in _cols(con_l, "instance")
+        sel_extra = ", fp_mask_hash" if has_mask_col else ", NULL"
+        for i in range(0, len(uniq_sids), 400):
+            chunk = uniq_sids[i:i + 400]
+            ph = ",".join("?" * len(chunk))
+            try:
+                rows = con_l.execute(
+                    "SELECT sid, content_hash, seq_json, file_mtime, file_size, messages%s "
+                    "FROM instance WHERE sid IN (%s)" % (sel_extra, ph),
+                    chunk,
+                ).fetchall()
+            except Exception:  # noqa: BLE001
+                continue
+            for r in rows:
+                cache_rows[r[0]] = r[1:]
+
+    miss_writes = []
+    for idx, (sid, path, mask_sids) in enumerate(entries):
+        mk = _mask_key(mask_sids)
+        hit = None
+        if not with_raw and path:
+            st = None
+            with contextlib.suppress(OSError):
+                st = os.stat(_win_lp(path))
+            crow = cache_rows.get(sid) if st is not None else None
+            if crow:
+                ch_c, seq_c, fm, fs, msgs, fmh = crow
+                if (ch_c and seq_c and fmh and fmh == mk and fs is not None and fm is not None
+                        and int(fs) == st.st_size and abs(float(fm) - st.st_mtime) <= 1e-4):
+                    try:
+                        seq_obj = json.loads(seq_c)
+                    except Exception:  # noqa: BLE001
+                        seq_obj = None
+                    if isinstance(seq_obj, list):
+                        hit = (ch_c, seq_obj, {
+                            "raw_lines": None,
+                            "messages": int(msgs or 0),
+                            "size_bytes": st.st_size,
+                            "mtime": st.st_mtime,
+                            "fp_mask_hash": mk,
+                        })
+        if hit is not None:
+            results[idx] = hit
+            continue
+        ch, seq, info = _fingerprint_file(path, mask_sids, with_raw=with_raw)
+        info["fp_mask_hash"] = mk
+        results[idx] = (ch, seq, info)
+        if not with_raw and ch is not None and info.get("mtime") is not None and info.get("size_bytes") is not None:
+            miss_writes.append((
+                ch, _j(seq), info.get("mtime"), info.get("size_bytes"),
+                int(info.get("messages") or 0), mk, sid,
+            ))
+    if miss_writes:
+        _save_fingerprint_cache_batch(miss_writes, con_l=con_l)
+    return results
+
+
+def _compute_for_sids(sid, extra_sids=(), with_raw=False, con_l=None, use_cache=True):
     own = con_l is None
     con = con_l or _open_lineage(True)
     try:
         lid = _logical_for_sid(con, sid)
         mask = _family_sids(con, lid) | {sid} | set(extra_sids or ())
         row = con.execute("SELECT cwd FROM instance WHERE sid=?", (sid,)).fetchone()
+        cwd = row[0] if row else None
+        p = _find_jsonl(sid, cwd)
+        if use_cache and not with_raw:
+            ch, seq, info = _fingerprint_many_cached(con, [(sid, p, mask)], with_raw=False)[0]
+        else:
+            ch, seq, info = _fingerprint_file(p, mask, with_raw=with_raw)
+            info["fp_mask_hash"] = _mask_key(mask)
     finally:
         if own:
             con.close()
-    cwd = row[0] if row else None
-    p = _find_jsonl(sid, cwd)
-    ch, seq, info = _fingerprint_file(p, mask, with_raw=with_raw)
     info["path"] = p
     info["logical_id"] = lid
     return ch, seq, info
 
 
-def _save_instance_hash(sid, ch, seq, info):
+def _save_instance_hash(sid, ch, seq, info, mask_sids=None):
     con = _open_lineage(True)
     try:
+        fp_mh = _mask_key(mask_sids) if mask_sids is not None else (info or {}).get("fp_mask_hash")
         con.execute("BEGIN IMMEDIATE")
         con.execute(
-            "UPDATE instance SET content_hash=?, seq_json=?, file_mtime=?, file_size=?, messages=? WHERE sid=?",
+            "UPDATE instance SET content_hash=?, seq_json=?, file_mtime=?, file_size=?, messages=?, fp_mask_hash=? WHERE sid=?",
             (ch, _j(seq) if seq is not None else None, info.get("mtime"), info.get("size_bytes"),
-             info.get("messages", 0), sid),
+             info.get("messages", 0), fp_mh, sid),
         )
         con.execute("COMMIT")
     except Exception:
@@ -995,13 +1142,16 @@ def _upsert_instance_row(con, sid, logical_id, row, **extra):
         "updated_at_iso": now_iso(),
     }
     vals.update(extra)
+    if "content_hash" in vals and "fp_mask_hash" not in vals:
+        # 外部直接写入 content_hash 而不同步 mtime/size/mask 时，清掉旧 mask_hash 防止误命中缓存。
+        vals["fp_mask_hash"] = None
     if existing:
         # 增量更新：保留 content_hash/is_clone/origin_kind/cloned_from_sid/recycled_at 等未显式传入字段。
         sets = ",".join("%s=?" % k for k in vals)
         con.execute("UPDATE instance SET %s WHERE sid=?" % sets, list(vals.values()) + [sid])
     else:
         defaults = {
-            "content_hash": None, "seq_json": None, "file_mtime": None, "file_size": None,
+            "content_hash": None, "seq_json": None, "file_mtime": None, "file_size": None, "fp_mask_hash": None,
             "messages": 0, "is_clone": 0, "cloned_from_sid": None,
             "origin_kind": "existing", "exclude_usage": 1, "recycled_at": None, "first_preview": "",
         }
@@ -2207,7 +2357,7 @@ def _write_clone_jsonl(src_path, dst_path, src_sid, new_sid, logical_id):
     标记位于继承历史末尾：标记前为继承历史（不计新用量），标记后为用户新追加消息（计新用量）。
     """
     ensure_dir(os.path.dirname(dst_path) or ".")
-    with open(src_path, "rb") as f_in, open(dst_path, "w", encoding="utf-8", newline="\n") as f_out:
+    with open(_win_lp(src_path), "rb") as f_in, open(_win_lp(dst_path), "w", encoding="utf-8", newline="\n") as f_out:
         for bline in f_in:
             line = bline.decode("utf-8", errors="surrogateescape").rstrip("\r\n")
             if not line.strip():
@@ -2223,24 +2373,37 @@ def _write_clone_jsonl(src_path, dst_path, src_sid, new_sid, logical_id):
             pass
 
 
+def _move_path(src, dst):
+    """优先用带长路径前缀的 os.rename（同卷原子移动），跨卷或失败回退原生 shutil.move。"""
+    try:
+        os.rename(_win_lp(src), _win_lp(dst))
+    except OSError:
+        shutil.move(src, dst)
+
+
+def _rmtree_lp(path):
+    if path:
+        shutil.rmtree(_win_lp(path), ignore_errors=True)
+
+
 def _move_to_recycle(src_path, subdir=""):
     """把文件/目录移动到 data_dir()/recycle/... 下（同名加序号，绝不硬删）。"""
-    if not src_path or not os.path.exists(src_path):
+    if not src_path or not os.path.exists(_win_lp(src_path)):
         return None
     base = os.path.join(data_dir(), "recycle", subdir) if subdir else os.path.join(data_dir(), "recycle")
     ensure_dir(base)
     name = os.path.basename(src_path.rstrip("\\/")) or ("item-" + uuid.uuid4().hex[:6])
     dst = os.path.join(base, name)
-    if os.path.exists(dst):
+    if os.path.exists(_win_lp(dst)):
         stem, ext = os.path.splitext(name)
         n = 1
-        while os.path.exists(os.path.join(base, "%s-%d%s" % (stem, n, ext))):
+        while os.path.exists(_win_lp(os.path.join(base, "%s-%d%s" % (stem, n, ext)))):
             n += 1
         dst = os.path.join(base, "%s-%d%s" % (stem, n, ext))
     try:
-        shutil.move(src_path, dst)
+        _move_path(src_path, dst)
         return dst
-    except OSError:
+    except Exception:  # noqa: BLE001
         return None
 
 
@@ -2645,15 +2808,27 @@ def _build_plan(spec, compute_gates=True):
 
         fp_cache = {}
 
+        def _mask_for(sid, extra_mask_lid=None):
+            lid_v = lid_of.get(sid)
+            return set(family_mask.get(extra_mask_lid or lid_v) or family_mask.get(lid_v) or set()) | {sid}
+
         def _fp(sid, extra_mask_lid=None):
             if sid in fp_cache:
                 return fp_cache[sid]
-            lid_v = lid_of.get(sid)
-            mask = set(family_mask.get(extra_mask_lid or lid_v) or family_mask.get(lid_v) or set()) | {sid}
             fpath = _find_jsonl(sid)
-            ch, sq, inf = _fingerprint_file(fpath, mask, with_raw=False)
+            ch, sq, inf = _fingerprint_many_cached(con_l, [(sid, fpath, _mask_for(sid, extra_mask_lid))])[0]
             fp_cache[sid] = (ch, sq, inf, fpath)
             return fp_cache[sid]
+
+        # 预批量预热本地候选指纹（单连接批量 IN 查询 + miss 批量算 + 批量写回）。
+        warm_sids = _uniq(
+            [s for s in selected_ids if ((rows_by_id.get(s) or {}).get("transport") or "local") == "local"]
+            + [tr["id"] for tr in target_local if (tr.get("transport") or "local") == "local"]
+        )
+        warm_entries = [(_s, _find_jsonl(_s), _mask_for(_s)) for _s in warm_sids if _s not in fp_cache]
+        if warm_entries:
+            for _e, (_ch, _sq, _inf) in zip(warm_entries, _fingerprint_many_cached(con_l, warm_entries)):
+                fp_cache[_e[0]] = (_ch, _sq, _inf, _e[1])
 
         target_by_lid = collections.defaultdict(list)
         target_titles = collections.defaultdict(list)
@@ -2998,47 +3173,55 @@ def _backup_db_to(dst_path):
 
 def _prepare_staging(src_sid, new_sid, logical_id, op_id, idx, dst_sid_override=None):
     src_path = _find_jsonl(src_sid)
-    if not src_path or not os.path.isfile(src_path):
+    if not src_path or not os.path.isfile(_win_lp(src_path)):
         _raise("TRANSCRIPT_MISSING", "未找到会话 %s 的本地 JSONL 转录文件，已取消写入" % src_sid[:16])
     target_dir = os.path.dirname(src_path)
     ensure_dir(target_dir)
     dst_sid = dst_sid_override or new_sid
     dst_jsonl = os.path.join(target_dir, dst_sid + ".jsonl")
     stage_jsonl = os.path.join(target_dir, ".wbt-stage-%s-%d.tmp" % (op_id, idx))
-    _write_clone_jsonl(src_path, stage_jsonl, src_sid, dst_sid, logical_id)
-
     stage_dir = None
-    dst_dir = os.path.join(target_dir, dst_sid)
-    src_att = os.path.join(target_dir, src_sid)
-    if os.path.isdir(src_att):
-        stage_dir = os.path.join(target_dir, ".wbt-stagedir-%s" % dst_sid)
-        if os.path.exists(stage_dir):
-            stage_dir = os.path.join(target_dir, ".wbt-stagedir-%s-%s" % (dst_sid, uuid.uuid4().hex[:6]))
-        shutil.copytree(src_att, stage_dir)
-    acp_data = None
-    src_acp = os.path.join(target_dir, src_sid + ".acp-session.json")
-    dst_acp = os.path.join(target_dir, dst_sid + ".acp-session.json")
-    if os.path.isfile(src_acp):
-        acp_data = _read_json(src_acp, None)
-        if isinstance(acp_data, dict):
-            acp_data = dict(acp_data)
-            acp_data["acpSessionId"] = dst_sid
-        else:
-            acp_data = None
-    return {
-        "src_jsonl": src_path, "stage_jsonl": stage_jsonl, "dst_jsonl": dst_jsonl,
-        "stage_dir": stage_dir, "dst_dir": dst_dir, "dst_acp": dst_acp if acp_data is not None else None,
-        "acp_data": acp_data, "target_dir": target_dir,
-    }
+    try:
+        _write_clone_jsonl(src_path, stage_jsonl, src_sid, dst_sid, logical_id)
+        dst_dir = os.path.join(target_dir, dst_sid)
+        src_att = os.path.join(target_dir, src_sid)
+        if os.path.isdir(_win_lp(src_att)):
+            stage_dir = os.path.join(target_dir, ".wbt-stagedir-%s" % dst_sid)
+            if os.path.exists(_win_lp(stage_dir)):
+                stage_dir = os.path.join(target_dir, ".wbt-stagedir-%s-%s" % (dst_sid, uuid.uuid4().hex[:6]))
+            shutil.copytree(_win_lp(src_att), _win_lp(stage_dir))
+        acp_data = None
+        src_acp = os.path.join(target_dir, src_sid + ".acp-session.json")
+        dst_acp = os.path.join(target_dir, dst_sid + ".acp-session.json")
+        if os.path.isfile(_win_lp(src_acp)):
+            acp_data = _read_json(src_acp, None)
+            if isinstance(acp_data, dict):
+                acp_data = dict(acp_data)
+                acp_data["acpSessionId"] = dst_sid
+            else:
+                acp_data = None
+        return {
+            "src_jsonl": src_path, "stage_jsonl": stage_jsonl, "dst_jsonl": dst_jsonl,
+            "stage_dir": stage_dir, "dst_dir": dst_dir, "dst_acp": dst_acp if acp_data is not None else None,
+            "acp_data": acp_data, "target_dir": target_dir,
+        }
+    except Exception:
+        # 暂存准备中途失败时自清理本次创建的暂存文件/目录（绝不触碰源文件），再原样抛出异常。
+        with contextlib.suppress(Exception):
+            _rmtree_lp(stage_dir)
+        with contextlib.suppress(Exception):
+            if os.path.exists(_win_lp(stage_jsonl)):
+                os.remove(_win_lp(stage_jsonl))
+        raise
 
 
 def _place_staged_files(st, placed_files):
-    if os.path.exists(st["dst_jsonl"]) and not os.path.exists(st["stage_jsonl"]):
+    if os.path.exists(_win_lp(st["dst_jsonl"])) and not os.path.exists(_win_lp(st["stage_jsonl"])):
         return
-    os.replace(st["stage_jsonl"], st["dst_jsonl"])
+    os.replace(_win_lp(st["stage_jsonl"]), _win_lp(st["dst_jsonl"]))
     placed_files.append(st["dst_jsonl"])
-    if st.get("stage_dir") and os.path.isdir(st["stage_dir"]) and not os.path.exists(st["dst_dir"]):
-        shutil.move(st["stage_dir"], st["dst_dir"])
+    if st.get("stage_dir") and os.path.isdir(_win_lp(st["stage_dir"])) and not os.path.exists(_win_lp(st["dst_dir"])):
+        _move_path(st["stage_dir"], st["dst_dir"])
         placed_files.append(st["dst_dir"])
     if st.get("acp_data") is not None and st.get("dst_acp"):
         _write_json_atomic(st["dst_acp"], st["acp_data"])
@@ -3049,8 +3232,12 @@ def _cleanup_staging(st_list):
     for st in st_list or []:
         for key in ("stage_jsonl", "stage_dir"):
             p = st.get(key)
-            if p and os.path.exists(p):
-                _move_to_recycle(p, "quarantine-staging")
+            if p and os.path.exists(_win_lp(p)):
+                moved = _move_to_recycle(p, "quarantine-staging")
+                if not moved and key == "stage_dir" and os.path.exists(_win_lp(p)):
+                    # 隔离区移动失败时至少确保暂存副本不留在项目目录里。
+                    with contextlib.suppress(Exception):
+                        _discard_staging_files([{"stage_dir": p}])
 
 
 def _discard_staging_files(st_list):
@@ -3059,12 +3246,12 @@ def _discard_staging_files(st_list):
         for key in ("stage_jsonl", "stage_dir"):
             p = st.get(key)
             try:
-                if p and os.path.exists(p):
-                    if os.path.isdir(p):
-                        shutil.rmtree(p, ignore_errors=True)
+                if p and os.path.exists(_win_lp(p)):
+                    if os.path.isdir(_win_lp(p)):
+                        shutil.rmtree(_win_lp(p), ignore_errors=True)
                     else:
-                        os.remove(p)
-            except OSError:
+                        os.remove(_win_lp(p))
+            except Exception:  # noqa: BLE001
                 pass
 
 
@@ -3113,12 +3300,12 @@ def _abort_uncommitted_prep(st_list, created_alias_sids):
 def _cleanup_quarantine_staging(max_age_days=7):
     """清理隔离暂存区中超过保留期（默认 7 天）的历史失败暂存垃圾。"""
     qdir = os.path.join(data_dir(), "recycle", "quarantine-staging")
-    if not os.path.isdir(qdir):
+    if not os.path.isdir(_win_lp(qdir)):
         return 0
     cutoff = time.time() - max(1, int(max_age_days)) * 86400
     removed = 0
     try:
-        names = os.listdir(qdir)
+        names = os.listdir(_win_lp(qdir))
     except OSError:
         return 0
     for name in names:
@@ -3126,12 +3313,12 @@ def _cleanup_quarantine_staging(max_age_days=7):
             continue
         p = os.path.join(qdir, name)
         try:
-            if os.path.getmtime(p) > cutoff:
+            if os.path.getmtime(_win_lp(p)) > cutoff:
                 continue
-            if os.path.isdir(p):
-                shutil.rmtree(p, ignore_errors=True)
+            if os.path.isdir(_win_lp(p)):
+                shutil.rmtree(_win_lp(p), ignore_errors=True)
             else:
-                os.remove(p)
+                os.remove(_win_lp(p))
             removed += 1
         except OSError:
             pass
@@ -3196,6 +3383,8 @@ def _result_from_manifest(m, mpath, replay=False):
         "op_id": m.get("op_id"), "report": m.get("report") or "已处理该批次",
         "moved": m.get("moved") or 0, "copied": m.get("copied") or 0,
         "skipped": len(m.get("skipped_items") or []) if isinstance(m.get("skipped_items"), list) else (m.get("skipped") or 0),
+        "skipped_precheck": int(m.get("skipped_precheck") or 0),
+        "skipped_items": m.get("skipped_items") or [],
         "summary": summary_data or summary, "items": items_out,
         "warnings": m.get("warnings") or [], "manifest": mpath, "manifest_path": mpath,
         "manifest_data": m, "db_backup": m.get("db_backup"),
@@ -3247,10 +3436,28 @@ def execute_transfer(spec):
             if it["planned_action"] in ("copy", "move") and it.get("executable") and not it.get("blocked")
         ]
         skipped_plan_items = [it for it in plan["items"] if it not in exec_items]
+        # 预检不可执行（blocked / 非 executable 且非策略性 skip）与正常同 hash/同 lid 跳过区分统计。
+        skipped_precheck_n = sum(
+            1 for it in skipped_plan_items
+            if it.get("blocked") or it.get("planned_action") == "blocked"
+            or (not it.get("executable") and it.get("planned_action") != "skip")
+        )
+        skipped_items_out = [
+            {
+                "src_sid": x.get("src_sid"), "title": x.get("title"), "reason": x.get("reason"),
+                "precheck": bool(
+                    x.get("blocked") or x.get("planned_action") == "blocked"
+                    or (not x.get("executable") and x.get("planned_action") != "skip")
+                ),
+            }
+            for x in skipped_plan_items
+        ]
         if not exec_items:
             return {
                 "ok": True, "result": "TRANSFER_DONE", "op_id": None, "moved": 0, "copied": 0,
-                "skipped": len(skipped_plan_items), "items": [], "warnings": ["没有需要写入的会话（已全部跳过）"],
+                "skipped": len(skipped_plan_items),
+                "skipped_precheck": skipped_precheck_n, "skipped_items": skipped_items_out,
+                "items": [], "warnings": ["没有需要写入的会话（已全部跳过）"],
                 "report": "没有需要写入的新内容，0 写入", "summary": plan.get("summary"),
                 "spaces_changed": False, "client_restart_hint": "",
             }
@@ -3511,7 +3718,7 @@ def execute_transfer(spec):
                     e["switch_ids"] = switch_ids
                     e["post_row_json"] = dict(e["pre_row_json"], user_id=e["to_uid"], space_id=mapped_sp, unread=0)
                     # 目标文件 hash 重新实测（含家族遮蔽）。
-                    e["post_hash"] = _compute_for_sids(e["src_sid"], extra_sids=(e["src_sid"],))[0] or e["pre_hash"]
+                    e["post_hash"] = _compute_for_sids(e["src_sid"], extra_sids=(e["src_sid"],), use_cache=False)[0] or e["pre_hash"]
                 elif action == "copy":
                     src_sp = _space_row_for(con_w, e["pre_row_json"].get("space_id"))
                     mapped_sp = _map_space_id(con_w, e["to_uid"], e["pre_row_json"].get("space_id"), src_space_row=src_sp)
@@ -3571,7 +3778,7 @@ def execute_transfer(spec):
                         "user_id": pr[0], "space_id": pr[1], "updated_at": pr[2],
                         "title": pr[3], "custom_title": pr[4], "unread": pr[5],
                     }
-                    e["post_hash"] = _compute_for_sids(e["dst_sid"], extra_sids=(e["src_sid"], e["dst_sid"]))[0] or e["pre_hash"]
+                    e["post_hash"] = _compute_for_sids(e["dst_sid"], extra_sids=(e["src_sid"], e["dst_sid"]), use_cache=False)[0] or e["pre_hash"]
                 elif action == "overwrite_clone":
                     # 覆盖工具克隆副本：先 os.replace 文件，再更新目标行。备份已在事务前做好。
                     real_target = e["files"]["dst_jsonl"]
@@ -3581,7 +3788,7 @@ def execute_transfer(spec):
                         "UPDATE sessions SET title=?, custom_title=?, updated_at=?, status=CASE WHEN status IN ('working','running','pending','in_progress','error') THEN 'completed' ELSE status END WHERE id=? AND user_id=?",
                         (e["pre_row_json"].get("title"), e["pre_row_json"].get("custom_title"), t_ms, e["dst_sid"], e["to_uid"]),
                     )
-                    e["post_hash"] = _compute_for_sids(e["dst_sid"], extra_sids=(e["src_sid"], e["dst_sid"]))[0] or e["pre_hash"]
+                    e["post_hash"] = _compute_for_sids(e["dst_sid"], extra_sids=(e["src_sid"], e["dst_sid"]), use_cache=False)[0] or e["pre_hash"]
                     e["post_row_json"] = dict(e["pre_row_json"], updated_at=t_ms)
 
             # COMMIT 前把 lineage 标记 committing 并写入 post_hash / post_row_json。
@@ -3730,7 +3937,8 @@ def execute_transfer(spec):
             "sessions": [{"id": e["src_sid"], "title": e["title"]} for e in committed_entries],
             "moved": moved_n, "copied": copied_n, "written": written_n,
             "skipped": len(skipped_plan_items),
-            "skipped_items": [{"src_sid": x["src_sid"], "title": x.get("title"), "reason": x.get("reason")} for x in skipped_plan_items],
+            "skipped_precheck": skipped_precheck_n,
+            "skipped_items": skipped_items_out,
             "switch_event_ids": _uniq([sid for e in committed_entries for sid in (e.get("switch_ids") or [])]),
             "moved_spaces": moved_spaces_all, "merged_spaces": merged_spaces_all,
             "skipped_spaces": skipped_spaces_all, "copied_spaces": copied_spaces_all,
@@ -3801,15 +4009,15 @@ def execute_transfer(spec):
                     src_h = e.get("pre_hash") or e.get("post_hash")
                     if src_h:
                         if con_l.execute("SELECT 1 FROM instance WHERE sid=?", (e["src_sid"],)).fetchone():
-                            con_l.execute("UPDATE instance SET content_hash=? WHERE sid=?", (src_h, e["src_sid"]))
+                            con_l.execute("UPDATE instance SET content_hash=?, fp_mask_hash=NULL WHERE sid=?", (src_h, e["src_sid"]))
                         elif src_r_now:
                             _upsert_instance_row(con_l, e["src_sid"], lid, src_r_now, content_hash=src_h)
                 elif e["action"] == "overwrite_clone":
-                    con_l.execute("UPDATE instance SET content_hash=?, last_uid=?, updated_at_iso=? WHERE sid=?",
+                    con_l.execute("UPDATE instance SET content_hash=?, fp_mask_hash=NULL, last_uid=?, updated_at_iso=? WHERE sid=?",
                                   (e["post_hash"], e["to_uid"], now_iso(), e["dst_sid"]))
                 else:
                     con_l.execute(
-                        "UPDATE instance SET last_uid=?, space_id=?, content_hash=?, updated_at_iso=? WHERE sid=?",
+                        "UPDATE instance SET last_uid=?, space_id=?, content_hash=?, fp_mask_hash=NULL, updated_at_iso=? WHERE sid=?",
                         (e["to_uid"], (e["post_row_json"] or {}).get("space_id"), e["post_hash"], now_iso(), e["src_sid"]),
                     )
                     # 若 instance 尚未存在（如极端手工数据），兜底插入。
@@ -3875,6 +4083,7 @@ def execute_transfer(spec):
         return {
             "ok": True, "result": result_str, "op_id": op_id, "report": report,
             "moved": moved_n, "copied": copied_n, "skipped": len(skipped_plan_items),
+            "skipped_precheck": skipped_precheck_n, "skipped_items": skipped_items_out,
             "written": written_n, "summary": plan.get("summary"),
             "items": manifest["items"], "warnings": warnings,
             "manifest": resp_manifest_path, "manifest_path": resp_manifest_path, "manifest_data": manifest,
@@ -4014,7 +4223,7 @@ def fast_forward(from_sid, to_sid):
                  _j(item["post_row_json"]), dst_pre_hash, post_hash, "[]", _j(item["files"]), "{}"),
             )
             con_l.execute(
-                "UPDATE instance SET content_hash=?, file_mtime=?, file_size=?, messages=?, updated_at_iso=? WHERE sid=?",
+                "UPDATE instance SET content_hash=?, fp_mask_hash=NULL, file_mtime=?, file_size=?, messages=?, updated_at_iso=? WHERE sid=?",
                 (post_hash, post_inf.get("mtime"), post_inf.get("size_bytes"), post_inf.get("messages", 0), now_i, to_sid),
             )
             _insert_event(con_l, event_key="op:%s:ff" % op_id, logical_id=la, type_="fast_forward",
@@ -4256,26 +4465,26 @@ def _move_session_files_to_recycle(sid, op_id):
         candidates.append(os.path.join(os.path.dirname(p), sid))
         candidates.append(os.path.join(os.path.dirname(p), sid + ".acp-session.json"))
     for src in candidates:
-        if src and os.path.exists(src):
+        if src and os.path.exists(_win_lp(src)):
             try:
                 ensure_dir(rdir)
                 dst = os.path.join(rdir, os.path.basename(src.rstrip("\\/")))
-                if os.path.exists(dst):
+                if os.path.exists(_win_lp(dst)):
                     dst = os.path.join(rdir, uuid.uuid4().hex[:6] + "-" + os.path.basename(src))
-                shutil.move(src, dst)
+                _move_path(src, dst)
                 moved_pairs.append((dst, src))
-            except OSError as e:
+            except Exception as e:  # noqa: BLE001
                 warns.append("会话 %s 的文件 %s 移动回收区失败（DB 已软删，文件保留原处）：%s" % (sid[:10], os.path.basename(src), e))
     return moved_pairs, warns
 
 
 def _restore_moved_pairs(moved_pairs):
     for dst, orig in reversed(moved_pairs):
-        if os.path.exists(dst):
+        if os.path.exists(_win_lp(dst)):
             try:
                 ensure_dir(os.path.dirname(orig))
-                shutil.move(dst, orig)
-            except OSError:
+                _move_path(dst, orig)
+            except Exception:  # noqa: BLE001
                 pass
 
 
@@ -4721,7 +4930,7 @@ def _rollback_v3(batch, items, m, mpath, dry_run):
                               (now_i, now_i, it.get("dst_sid") or p["sid"]))
             elif ia in ("restore_fast_forward", "restore_overwrite"):
                 rec_h = _compute_for_sids(it.get("dst_sid") or p["sid"], extra_sids=(it.get("src_sid"),))[0]
-                con_l.execute("UPDATE instance SET content_hash=?, updated_at_iso=? WHERE sid=?",
+                con_l.execute("UPDATE instance SET content_hash=?, fp_mask_hash=NULL, updated_at_iso=? WHERE sid=?",
                               (rec_h, now_i, it.get("dst_sid") or p["sid"]))
 
             if ia in ("revert_move", "recycle_clone", "clone_to_source", "restore_fast_forward", "restore_overwrite"):
@@ -5563,17 +5772,23 @@ def plan_groups(trigger="manual", target_uid="", from_uid=None, target_name=None
                 for ek in DEFAULT_EXTRAS:
                     a["extras"][ek] = bool(a["extras"][ek] or g_extras.get(ek))
 
-        # 一次性计算涉及家族指纹（同家族统一遮蔽集）。
+        # 一次性批量计算涉及家族指纹（同家族统一遮蔽集，instance 缓存命中直接复用）。
         fp_by_lid = {}
+        fam_batch = []
+        fam_batch_meta = []  # [(lid, row_id), ...] 与 fam_batch 结果平行
         for (lid, _tu) in list(agg.keys()):
+            if lid in fp_by_lid:
+                continue
             fam_local = by_lid.get(lid) or []
             mask = _family_sids(con_l, lid) | {r["id"] for r in fam_local}
-            fdict = {}
+            fp_by_lid[lid] = {}
             for r in fam_local:
                 fpath = _find_jsonl(r["id"], r.get("cwd"))
-                ch, sq, inf = _fingerprint_file(fpath, mask, with_raw=False)
-                fdict[r["id"]] = (ch, sq, inf.get("messages") or 0)
-            fp_by_lid[lid] = fdict
+                fam_batch.append((r["id"], fpath, mask))
+                fam_batch_meta.append((lid, r["id"]))
+        if fam_batch:
+            for (lid, rid), (ch, sq, inf) in zip(fam_batch_meta, _fingerprint_many_cached(con_l, fam_batch)):
+                fp_by_lid[lid][rid] = (ch, sq, (inf or {}).get("messages") or 0)
 
         items_out = []
         pause_blocked = 0

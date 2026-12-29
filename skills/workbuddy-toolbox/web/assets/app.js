@@ -289,38 +289,46 @@
     });
   }
 
-  function doAction(payload, pendingText, afterOk) {
-    if (state.busy) return;
+  function doAction(payload, pendingText, afterOk, opts) {
+    opts = opts || {};
+    if (state.busy) { if (typeof opts.onBusy === "function") opts.onBusy(); return null; }
     setBusy(true);
-    var toast = showToast(pendingText || "处理中…", "info", true);
-    req("/api/action", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) })
+    var toast = opts.toast || showToast(pendingText || "处理中…", "info", true);
+    if (opts.toast) toast = updateToast(toast, pendingText || "处理中…", "info", true);
+    return req("/api/action", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify(payload) })
       .then(function (d) {
         setBusy(false);
         var ok = !!(d && d.ok);
         var partial = !!(d && d.result === "RELAY_PARTIAL");
         var kind = ok ? "ok" : (partial ? "info" : "err");
         if (ok && d.state && d.state !== "ok") kind = "err";
+        if (!ok && !partial && typeof opts.onFail === "function") {
+          try { opts.onFail(d); } catch (e0) {}
+        }
         // 切号预检/启动失败时常伴随解释与处理建议，保持提示条不自动消失，避免用户漏看
         var keepVisible = (kind === "err" && (payload.action === "switch" || payload.action === "relay"));
-        updateToast(toast, msgOf(d), kind, keepVisible);
+        toast = updateToast(toast, msgOf(d), kind, keepVisible);
         if (d && ok && payload.action === "launch_client") {
           setTimeout(loadState, 2500);
           setTimeout(loadState, 9000);
-          return;
+          return d;
         }
         // 接力部分成功（对话已迁移、但切换没排上）也要把迁移结果和切换失败分开交代
         if (d && (ok || partial) && typeof afterOk === "function") {
           afterOk(d);
           if (d.result !== "RESTART_SCHEDULED") loadState();
-          return;
+          return d;
         }
         var liveSwitch = payload.action === "switch" && payload.launch !== false;
-        if (d && ok && !liveSwitch && d.result !== "RELAY_SCHEDULED" && d.result !== "RESTART_SCHEDULED") return loadState();
+        if (d && ok && !liveSwitch && d.result !== "RELAY_SCHEDULED" && d.result !== "RESTART_SCHEDULED") { loadState(); return d; }
+        return d;
       })
       .catch(function (e) {
         setBusy(false);
-        if (e && e.unauthorized) return handleUnauthorized();
-        updateToast(toast, "无法连接本地服务：" + e, "err");
+        if (typeof opts.onNetErr === "function") { try { opts.onNetErr(e); } catch (e1) {} }
+        if (e && e.unauthorized) { handleUnauthorized(); return null; }
+        toast = updateToast(toast, "无法连接本地服务：" + e, "err");
+        return null;
       });
   }
 
@@ -341,14 +349,19 @@
     state.watch = null;
   }
 
-  function watchSwitch(name, uid, opId) {
+  function watchSwitch(name, uid, opId, opts) {
+    opts = opts || {};
     stopWatch();
     var label = name || "目标账号";
-    var tries = 0, max = 150;              // 1.2s 一次，最多约 3 分钟
+    var tries = 0, max = 180;              // 轻量轮询（前 15 次 1s、之后 1.5s），最多约 4.5 分钟
     var down = 0, lastStage = "", lastHint = "", migrationShown = false;
     var t0 = Date.now();
-    var toast = showToast("已排队：正在切换到「" + label + "」…", "info", true);
-    var W = { timer: 0, cancelled: false, opId: opId || "" };
+    var pendingText = opts.pendingText || ("已排队：正在切换到「" + label + "」…");
+    var toast = showToast(pendingText, "info", true);
+    var W = {
+      timer: 0, cancelled: false, opId: opId || "", toast: toast,
+      early: !!opts.early, baseId: "", baseChecked: false
+    };
     state.watch = W;
     // 提示条上加「停止等待」：只停止轮询，后台流程可能仍在进行
     var oldX = $(".t-x", toast);
@@ -357,18 +370,24 @@
     cancelBtn.type = "button";
     cancelBtn.textContent = "停止等待";
     toast.insertBefore(cancelBtn, oldX || null);
-    cancelBtn.addEventListener("click", function () {
-      if (W.cancelled) return;
+    function cleanupTimers() {
       W.cancelled = true;
       if (W.timer) clearTimeout(W.timer);
       if (state.watch === W) state.watch = null;
       if (cancelBtn.parentNode) cancelBtn.parentNode.removeChild(cancelBtn);
+    }
+    W.cancelLocal = cleanupTimers;
+    W.setPending = function (t) { pendingText = t || pendingText; lastHint = ""; };
+    cancelBtn.addEventListener("click", function () {
+      if (W.cancelled) return;
+      cleanupTimers();
       req("/api/action", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "switch_cancel", op_id: W.opId }) })
         .catch(function () {});
-      updateToast(toast, "已停止等待（后台流程可能仍在进行，不会自动撤销）。可点刷新查看当前状态。", "info");
+      toast = updateToast(toast, "已停止等待（后台流程可能仍在进行，不会自动撤销）。可点刷新查看当前状态。", "info");
+      W.toast = toast;
     });
 
-    function nextDelay() { return tries <= 12 ? 1200 : 2000; }
+    function nextDelay() { return tries <= 15 ? 1000 : 1500; }
     function finish() {
       if (W.timer) clearTimeout(W.timer);
       if (state.watch === W) state.watch = null;
@@ -390,70 +409,96 @@
       tries++;
       if (tries > max) {
         finish();
-        updateToast(toast, down > 0
+        toast = updateToast(toast, down > 0
           ? "切换到「" + label + "」后本地服务未恢复，页面无法确认结果。请手动刷新页面；若仍异常，请查看 switch.log。"
-          : "已等待约 3 分钟，仍未收到「" + label + "」的切换完成信号。请手动刷新页面确认。", "err", true);
+          : "已等待约 4.5 分钟，仍未收到「" + label + "」的切换完成信号。请手动刷新页面确认。", "err", true);
+        W.toast = toast;
         return;
       }
-      req("/api/state?days=" + encodeURIComponent(state.days)).then(function (d) {
+      req("/api/switch-state").then(function (d) {
         if (W.cancelled) return;
         if (!d || !d.ok) { W.timer = setTimeout(tick, nextDelay()); return; }
         down = 0;
-        if (state.view === "overview" || state.view === "accounts") {
-          state.data = d;
-          render(d);
-          var lbl = $("#syncLbl");
-          if (lbl) lbl.textContent = "更新于 " + clockNow();
-          lastLoadedAt = Date.now();
-        }
         var st = d.switch_state || null;
-        var mine = st && (!W.opId || String(st.id) === String(W.opId));
+        var mine;
+        if (W.early && !W.opId) {
+          // 预检+计划阶段 worker 尚未写出新状态文件：记录点击时旧状态 id 并排除，避免误读上一次切号结果
+          if (!W.baseChecked) { W.baseId = st ? String(st.id || "") : ""; W.baseChecked = true; }
+          if (st && String(st.id || "") && String(st.id || "") !== W.baseId) {
+            mine = true;  // 新 worker 已写入新 op_id 的状态，直接接管并锁定
+          } else {
+            mine = false;
+            if (pendingText && pendingText !== lastHint) {
+              lastHint = pendingText;
+              toast = updateToast(toast, pendingText, "info", true);
+              W.toast = toast;
+            }
+            W.timer = setTimeout(tick, nextDelay());
+            return;
+          }
+        } else {
+          mine = st && (!W.opId || String(st.id) === String(W.opId));
+        }
         if (mine) {
           W.opId = st.id || W.opId;
           if (st.kind === "relay") showMigration(st.migration);
           var stage = st.stage || "queued";
           if (stage === "failed") {
             finish();
-            updateToast(toast, "切换到「" + label + "」失败：" + (st.message || st.code || "未知原因"), "err", true);
+            toast = updateToast(toast, "切换到「" + label + "」失败：" + (st.message || st.code || "未知原因"), "err", true);
+            W.toast = toast;
+            loadState();
             return;
           }
           if (stage === "done") {
             finish();
             var secs = Math.max(1, Math.round((Date.now() - t0) / 1000));
             if (st.code === "RUNTIME_NOT_FOUND") {
-              updateToast(toast, "登录态已写入，但未找到 WorkBuddy 启动器，请手动打开客户端（用时约 " + secs + " 秒）。", "warn", true);
+              toast = updateToast(toast, "登录态已写入，但未找到 WorkBuddy 启动器，请手动打开客户端（用时约 " + secs + " 秒）。", "warn", true);
             } else {
-              updateToast(toast, "账号已切换到「" + label + "」（用时约 " + secs + " 秒）。", "ok");
+              toast = updateToast(toast, "账号已切换到「" + label + "」（用时约 " + secs + " 秒）。", "ok");
             }
+            W.toast = toast;
             loadState();
             return;
           }
           lastStage = stage;
-          updateToast(toast, "正在切换到「" + label + "」→ " + stageLabel(st) + "…", "info", true);
+          toast = updateToast(toast, "正在切换到「" + label + "」→ " + stageLabel(st) + "…", "info", true);
+          W.toast = toast;
           W.timer = setTimeout(tick, nextDelay());
           return;
         }
-        // 没有匹配的操作状态（例如旧版服务或状态文件被清理）：退回按当前登录账号判断
+        // 仅在服务端完全没有 switch-state 记录（旧版服务或状态文件被清理）且已完成 early 确认时，
+        // 才退回按当前登录账号判断；只要有正在进行的切换状态或已知其它 id 的状态，绝不因「当前已是目标 uid」提前判成功。
         var cur = (d.account || {}).uid;
-        if (uid && String(cur) === String(uid)) {
+        if (!st && (!W.early || !!W.opId) && uid && String(cur) === String(uid)) {
           finish();
           var secs2 = Math.max(1, Math.round((Date.now() - t0) / 1000));
-          updateToast(toast, "账号已切换到「" + label + "」（用时约 " + secs2 + " 秒）。", "ok");
+          toast = updateToast(toast, "账号已切换到「" + label + "」（用时约 " + secs2 + " 秒）。", "ok");
+          W.toast = toast;
+          loadState();
           return;
         }
-        var hint = "正在切换到「" + label + "」…等待客户端完成";
-        if (hint !== lastHint) { lastHint = hint; updateToast(toast, hint, "info", true); }
+        var hint = pendingText || ("正在切换到「" + label + "」…等待客户端完成");
+        if (W.opId) hint = "正在切换到「" + label + "」…等待客户端完成";
+        if (hint !== lastHint) {
+          lastHint = hint;
+          toast = updateToast(toast, hint, "info", true);
+          W.toast = toast;
+        }
         W.timer = setTimeout(tick, nextDelay());
       }).catch(function () {
         if (W.cancelled) return;
         down++;
         if (down === 3) {
-          updateToast(toast, "本地服务暂时失联（客户端正在重启）。正在等待恢复…若超过 3 分钟无响应，请手动刷新页面。", "err", true);
+          toast = updateToast(toast, "本地服务暂时失联（客户端正在重启）。正在等待恢复…若超过 3 分钟无响应，请手动刷新页面。", "err", true);
+          W.toast = toast;
         }
         W.timer = setTimeout(tick, nextDelay());
       });
     }
-    W.timer = setTimeout(tick, 900);
+    W.timer = setTimeout(tick, opts.immediate === false ? 900 : 120);
+    return W;
   }
 
   /* ---------- OAuth 重新登录（浏览器授权 + 本地轮询核对账号） ---------- */
@@ -3907,16 +3952,44 @@
       : "确认切换到「" + name + "」？\n\n点击确认后，会先自动预检目标账号登录态，通过后直接改用该账号登录态（WorkBuddy 当前未运行，无需重启）。";
     var defaultFollow = !d0.config || d0.config.mg_follow_switch !== false;
     var launchSwitch = function (follow) {
+      if (state.busy) return;
       var payload = { action: "switch", name: name, launch: running, follow_groups: !!follow };
       if (laneProtectVal !== undefined) payload.lane_protect = laneProtectVal;
       var pending = running
         ? "已确认切换：正在预检目标登录态" + (follow ? "与随切分组" : "") + "…"
         : "已确认切换：正在预检并写入登录态…";
+      var targetUid0 = (targetAcc0 && targetAcc0.uid) || "";
+      // O8：POST 发出后立即启动轻量轮询（不等预检响应），消除预检阶段的进度盲区；复用同一提示条
+      var earlyW = watchSwitch(name, targetUid0, "", { early: true, pendingText: pending });
       doAction(payload, pending, function (d) {
-        if (d && (d.result === "ALREADY_ACTIVE" || d.result === "SWITCHED")) return;
-        var target = poolAccounts(state.data || {}).filter(function (a) { return a.name === name; })[0] ||
-          accountItems(state.data || {}).filter(function (a) { return a.name === name; })[0];
-        watchSwitch(name, target && target.uid, d && d.op_id);
+        if (!earlyW || earlyW.cancelled) return;
+        if (d && (d.result === "ALREADY_ACTIVE" || d.result === "SWITCHED")) {
+          // 未进入后台 worker（已是当前账号或同步直切完成）：停止本地轮询，保留 doAction 结果提示
+          earlyW.cancelLocal();
+          return;
+        }
+        if (d && d.op_id) {
+          earlyW.opId = String(d.op_id);
+        } else {
+          // 有 ok 但未返回 op_id 的旧路径：退回常规匹配，避免卡在 early 等待
+          earlyW.early = false;
+        }
+      }, {
+        toast: earlyW.toast,
+        onFail: function () {
+          // 预检失败（未启动后台 worker）：停止提前启动的轮询，doAction 随后会把同一 toast 更新为具体失败原因
+          if (earlyW && !earlyW.cancelled) earlyW.cancelLocal();
+        },
+        onNetErr: function () {
+          // 网络异常时后台 worker 可能已在运行：保持 early 忽略旧状态 id，worker 写入新 op_id 后自动接管
+          if (earlyW && !earlyW.cancelled) earlyW.setPending("正在切换到「" + name + "」…正在重新连接本地服务确认进度");
+        },
+        onBusy: function () {
+          if (earlyW && !earlyW.cancelled) {
+            earlyW.cancelLocal();
+            if (earlyW.toast && earlyW.toast.parentNode) earlyW.toast.parentNode.removeChild(earlyW.toast);
+          }
+        }
       });
     };
     uiConfirmCheck(qs, "确认切换", "按分组规则随迁会话（有暂停冲突时会安全拦截）", defaultFollow, true, { extraHtml: laneExtraHtml, beforeClose: beforeCloseLane }).then(function (r) {

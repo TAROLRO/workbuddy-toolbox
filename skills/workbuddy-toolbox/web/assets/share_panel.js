@@ -12,6 +12,7 @@
   var mountObserver = null;
   var lastData = null;
   var lastOuterView = "";
+  var dismissedFillReportSig = "";
 
   function bridge() { return window.WBTBridge || null; }
 
@@ -232,6 +233,7 @@
     }
     if (tab === "sync") {
       extra.push(ss.rows.map(function (r) { return r.missing_titles; }));
+      extra.push([ss.last_fill_at || "", ss.last_report || "", ss.last_fill_ok, ss.last_errors || [], dismissedFillReportSig]);
     }
     return base + "#" + tab + "#" + JSON.stringify(extra);
   }
@@ -511,6 +513,7 @@
         "</div>" +
         '<div class="sp-dmeta">共享范围：' + esc(ss.scope_desc || "全部本地对话") + " · 复制副本 · 最近补齐：" + esc(ss.last_sync_text || "尚未执行") + "</div>" +
       "</div>";
+      html += fillReportHtml(d);
 
       ss.rows.forEach(function (r) {
         var pct = Math.max(0, Math.min(100, num(r.pct, 0)));
@@ -547,6 +550,43 @@
       '<div class="sp-dlink-row"><button type="button" class="sp-pill-link" data-sp-act="go-relay">去接力设置 →</button></div>' +
     "</div>";
     return html;
+  }
+
+  function fillReportHtml(d) {
+    var st = getShareStatus(d);
+    var fs = (st.last_errors !== undefined || !st.share_status) ? st : st.share_status;
+    var lastReport = String(fs.last_report || "");
+    var lastErrors = Array.isArray(fs.last_errors) ? fs.last_errors : [];
+    if (!lastReport && !lastErrors.length) return "";
+    var sig = String(fs.last_fill_at || "") + "|" + lastReport;
+    if (dismissedFillReportSig && dismissedFillReportSig === sig) return "";
+
+    var isBad = (fs.last_fill_ok === false) || lastErrors.length > 0;
+    var at = String(fs.last_fill_at || "").slice(0, 16);
+    var html = '<div class="sp-dcard sp-fillres ' + (isBad ? "is-warn" : "is-ok") + '">' +
+      '<div class="sp-dc-h"><h4>最近一次补齐结果</h4><div class="sp-fr-ops">' +
+        (at ? '<span class="sp-fr-time">' + esc(at) + "</span>" : "") +
+        '<button type="button" class="sp-pill-link" data-sp-act="dismiss-fill-report">清除提示</button>' +
+      "</div></div>" +
+      '<div class="sp-fillres-sum"><i class="sp-fillres-dot"></i><span>' + esc(lastReport || "最近一次补齐存在未完成项") + "</span></div>";
+
+    if (lastErrors.length) {
+      var itemsHtml = lastErrors.map(function (e) {
+        e = e || {};
+        var who = String(e.account_label || (e.to_uid ? String(e.to_uid).slice(0, 8) : "") || "");
+        var title = String(e.title || "").trim();
+        var sid = String(e.src_sid || "");
+        var targetTxt = title ? ("「" + title + "」") : (sid ? ("会话 " + sid.slice(0, 8)) : "未指明会话");
+        var msg = String(e.message || "未知原因");
+        return "<li>" +
+          (who ? '<span class="sp-fr-acct">' + esc(who) + "</span> " : "") +
+          '<span class="sp-fr-target">' + esc(targetTxt) + "</span>：" + esc(msg) +
+          "</li>";
+      }).join("");
+      html += '<div class="sp-fillres-detail-h">未完成明细（' + lastErrors.length + " 项）</div>" +
+        '<ul class="sp-fillres-list">' + itemsHtml + "</ul>";
+    }
+    return html + "</div>";
   }
 
   function drawerRelayHtml(d) {
@@ -801,7 +841,7 @@
       if (!r || r.ok !== true) {
         var msg = (r && r.error && r.error.message) || (r && r.report) || (r && r.message) || "操作未完成";
         toast(msg, "err");
-        return r;
+        return loadAndRefresh().then(function () { return r; }, function () { return r; });
       }
       var hasErrs = !!(r.errors && r.errors.length);
       if (!opts.silentToast) toast(r.report || opts.okText || "已完成", hasErrs ? "warn" : "ok");
@@ -877,6 +917,13 @@
       case "go-groups": goGroups(); break;
       case "go-relay": goRelay(); break;
       case "close-drawer": closeDrawer(); break;
+      case "dismiss-fill-report": {
+        var ssNow = getShareStatus(getData());
+        dismissedFillReportSig = String(ssNow.last_fill_at || "") + "|" + String(ssNow.last_report || "");
+        renderDrawer(getData());
+        DRAWER_SIG = drawerSig(getData(), drawerTab);
+        break;
+      }
       case "close-inherit": closeInherit(); break;
       default: break;
     }
