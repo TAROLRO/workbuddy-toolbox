@@ -18,3 +18,9 @@ docs/技术细节.md
 
 # 运行时产物（本机生成，不应提交）
 *.log
+
+# 本地测试研究产物、备份与本地设计笔记（含真实账号截图，严禁入库）
+/backups/
+/docs/research/
+/docs/prototypes/
+/docs/*.md

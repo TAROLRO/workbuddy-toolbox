@@ -9,6 +9,7 @@
 <link rel="stylesheet" href="/assets/app.css">
 <link rel="stylesheet" href="/assets/settings.css">
 <link rel="stylesheet" href="/assets/share_panel.css">
+<link rel="stylesheet" href="/assets/titles.css">
 </head>
 <body>
 <div class="app">
@@ -344,6 +345,7 @@
         <div class="seg mg-subnav ins-subnav" role="tablist" aria-label="上下文洞察二级页签">
           <button type="button" class="seg-btn active" role="tab" data-instab="sessions" aria-selected="true">会话与检索</button>
           <button type="button" class="seg-btn" role="tab" data-instab="charts" aria-selected="false">用量与统计图表</button>
+          <button type="button" class="seg-btn" role="tab" data-instab="titles" aria-selected="false">命名与整理</button>
         </div>
 
 <div class="ins-status" id="insStatus" hidden>
@@ -461,6 +463,8 @@
           </article>
         </div>
         </div>
+
+        <div class="ins-pane" id="insPane-titles" hidden></div>
       </section>
 
       <!-- 对话迁移 -->
@@ -700,11 +704,14 @@
     <div class="login-box">
       <a class="login-link" id="loginLink" target="_blank" rel="noopener noreferrer"></a>
     </div>
+    <div class="login-warn-box" id="loginWarnBox">安全提醒：若网页自动显示为上一个账号（浏览器记住了登录态），请勿点击网页上的「退出登录」！退出会在服务端注销整个会话，连带作废本工具箱与客户端已保存的同一会话凭据。请直接关闭那个标签页，改点下方「无痕窗口打开（推荐）」。</div>
     <p class="login-status" id="loginStatus">等待浏览器授权…</p>
     <div class="modal-actions">
-      <button class="btn ghost" id="loginClose">关闭</button>
+      <button class="btn primary" id="loginOpenIncognito">无痕窗口打开（推荐）</button>
+      <button class="btn" id="loginOpenNormal">普通窗口打开</button>
+      <button class="btn ghost" id="loginClose" title="仅关闭此弹窗（不撤销服务端登录申请）">关闭弹窗</button>
       <button class="btn" id="loginCopy">复制链接</button>
-      <button class="btn primary" id="loginCancel">取消登录</button>
+      <button class="btn ghost" id="loginCancel" title="撤销本次登录申请并关闭">取消登录</button>
     </div>
   </div>
 </div>
@@ -765,5 +772,6 @@
 <script src="/assets/app.js"></script>
 <script src="/assets/settings.js"></script>
 <script src="/assets/share_panel.js"></script>
+<script src="/assets/titles.js"></script>
 </body>
 </html>

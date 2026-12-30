@@ -601,6 +601,99 @@ def _saved_group_result(res, fallback_group):
     return fallback_group
 
 
+def _plan_initial_fill_srcs(account_uids, pool_items, member_lids, lid_owner_sids):
+    """纯计算：各目标账号补齐需要的源代表 sid 列表（目标已有 lid 跳过）。apply 与 preview 共用。"""
+    out = {}
+    for t in account_uids or []:
+        t_lids = member_lids.get(t, set())
+        src_sids = []
+        for it in pool_items:
+            if it["lid"] in t_lids:
+                continue
+            s = _source_sid_for_item(it, t, account_uids, lid_owner_sids)
+            if s:
+                src_sids.append(s)
+        out[t] = src_sids
+    return out
+
+
+def preview_share_setup(settings, toolbox_dir, lg, current_config=None):
+    """只读预演：返回去重后的真实共享池规模与各账号缺口/预计新补副本数，不写规则、不复制、不落盘。"""
+    settings = dict(settings or {})
+    scope_mode = settings.get("scope_mode", "all")
+    if scope_mode not in ("all", "custom", "none"):
+        raise ShareError("BAD_REQUEST", "不支持的共享范围模式")
+    content_mode = settings.get("content_mode", "all")
+    if content_mode not in ("all", "spaces", "manual"):
+        raise ShareError("BAD_REQUEST", "不支持的共享内容模式")
+    initial_fill = settings.get("initial_fill", True)
+    if not isinstance(initial_fill, bool):
+        initial_fill = bool(initial_fill)
+
+    if scope_mode == "none":
+        return {
+            "ok": True,
+            "pool_total": 0,
+            "scope_desc": "暂不自动共享",
+            "initial_fill": initial_fill,
+            "missing_total": 0,
+            "planned_copies_total": 0,
+            "rows": [],
+        }
+
+    bound = _bound_accounts(toolbox_dir)
+    bound_set = set(a["uid"] for a in bound)
+    label_map = {a["uid"]: a["label"] for a in bound}
+    raw_uids = settings.get("account_uids")
+    if scope_mode == "all" and not (isinstance(raw_uids, list) and raw_uids):
+        account_uids = [u for u in (a["uid"] for a in bound) if u in bound_set]
+    else:
+        account_uids = [u for u in _uniq_str(raw_uids if isinstance(raw_uids, list) else []) if u in bound_set]
+
+    spaces = _uniq_str(settings.get("spaces") if isinstance(settings.get("spaces"), list) else [])
+    session_ids = _uniq_str(settings.get("session_ids") if isinstance(settings.get("session_ids"), list) else [])
+
+    dataset = _load_dataset(lg)
+    pool_items, member_lids, _member_rows, lid_owner_sids = _build_pool(
+        dataset, content_mode, spaces, session_ids, account_uids, lg=lg
+    )
+    pool_total = len(pool_items)
+    pool_lids = set(it["lid"] for it in pool_items)
+    plan_srcs = _plan_initial_fill_srcs(account_uids, pool_items, member_lids, lid_owner_sids)
+
+    rows = []
+    for uid in account_uids:
+        have = len(member_lids.get(uid, set()) & pool_lids)
+        planned = len(plan_srcs.get(uid) or [])
+        rows.append({
+            "uid": uid,
+            "label": _label_of(label_map, uid),
+            "have": have,
+            "target": pool_total,
+            "missing": max(0, pool_total - have),
+            "planned": planned,
+        })
+
+    if content_mode == "spaces":
+        scope_desc = ("空间：" + "、".join(spaces)) if spaces else "按空间挑选（未选空间）"
+    elif content_mode == "manual":
+        scope_desc = "手动挑选对话"
+    else:
+        scope_desc = "全部本地对话"
+
+    missing_total = sum(r["missing"] for r in rows)
+    planned_copies_total = sum(r["planned"] for r in rows) if initial_fill else 0
+    return {
+        "ok": True,
+        "pool_total": pool_total,
+        "scope_desc": scope_desc,
+        "initial_fill": initial_fill,
+        "missing_total": missing_total,
+        "planned_copies_total": planned_copies_total,
+        "rows": rows,
+    }
+
+
 # ---------------------------------------------------------------------------
 # 公开共享函数
 # ---------------------------------------------------------------------------
@@ -718,15 +811,9 @@ def apply_share_setup(settings, toolbox_dir, lg, current_config, mark_guide_done
         for it in pool_items:
             for ou, osid in (it.get("owners") or {}).items():
                 lid_by_sid.setdefault(osid, it["lid"])
+        plan_srcs = _plan_initial_fill_srcs(account_uids, pool_items, member_lids, lid_owner_sids)
         for t in account_uids:
-            t_lids = member_lids.get(t, set())
-            src_sids = []
-            for it in pool_items:
-                if it["lid"] in t_lids:
-                    continue
-                s = _source_sid_for_item(it, t, account_uids, lid_owner_sids)
-                if s:
-                    src_sids.append(s)
+            src_sids = plan_srcs.get(t) or []
             if not src_sids:
                 continue
             fr = _run_fill_batches(

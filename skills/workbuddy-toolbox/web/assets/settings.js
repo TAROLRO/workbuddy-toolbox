@@ -6,7 +6,7 @@
   var TABS = [
     { key: "general", label: "通用", sub: "界面主题、开机自启、默认统计时间与版本更新" },
     { key: "overview", label: "签到与派猫", sub: "自动签到、派猫猫旅行开关与默认派出时间" },
-    { key: "accounts", label: "账号与接力", sub: "账号绑定、切换与积分接力入口" },
+    { key: "accounts", label: "账号与接力", sub: "浏览器添加账号、凭据切换与共享/接力偏好" },
     { key: "insights", label: "上下文洞察", sub: "全文搜索、工作区统计与用量入口" },
     { key: "migration", label: "对话迁移", sub: "默认搬运方式、默认带过去的数据与界面显示偏好" }
   ];
@@ -39,11 +39,367 @@
   var currentTab = "general";
   var lastTab = "general";
   var draft = null;
+  var acctUi = { addOpen: false, addName: "", addVariant: "cn", prefsOpen: false };
+  var acctTimer = null;
+
+  function stopAcctLiveTimer() {
+    if (acctTimer) { clearTimeout(acctTimer); acctTimer = null; }
+  }
+  function scheduleAcctLiveRefresh() {
+    stopAcctLiveTimer();
+    acctTimer = setTimeout(function () {
+      acctTimer = null;
+      if (!isSettingsOpen() || currentTab !== "accounts") return;
+      var b = bridge();
+      if (b && typeof b.loadState === "function") {
+        Promise.resolve(b.loadState()).then(function () { refreshAcctLiveBox(); scheduleAcctLiveRefresh(); }, function () { scheduleAcctLiveRefresh(); });
+      } else {
+        scheduleAcctLiveRefresh();
+      }
+    }, 12000);
+  }
+  function refreshAcctLiveBox() {
+    var box = document.getElementById("stAcctLiveBox");
+    if (!box || currentTab !== "accounts" || !isSettingsOpen()) return;
+    if (box.querySelector("details.st-acct-more[open]")) return;
+    box.innerHTML = acctLiveHtml();
+  }
+
+  function acctPoolItems() {
+    var d = getData();
+    var out = [];
+    var idxByUid = {};
+    var pool = (d.pool && Array.isArray(d.pool.accounts)) ? d.pool.accounts : [];
+    var full = Array.isArray(d.accounts_full) ? d.accounts_full : [];
+    function pushItem(a) {
+      if (!a || !a.uid) return;
+      var u = String(a.uid);
+      if (Object.prototype.hasOwnProperty.call(idxByUid, u)) {
+        var k = idxByUid[u];
+        var prev = out[k];
+        var merged = {};
+        Object.keys(prev).forEach(function (kk) { merged[kk] = prev[kk]; });
+        Object.keys(a).forEach(function (j) { if (a[j] !== undefined && a[j] !== null) merged[j] = a[j]; });
+        if (!merged.credits && prev.credits) merged.credits = prev.credits;
+        if (!merged.last_credits && prev.last_credits) merged.last_credits = prev.last_credits;
+        out[k] = merged;
+        return;
+      }
+      idxByUid[u] = out.length;
+      out.push(a);
+    }
+    full.forEach(pushItem);
+    pool.forEach(pushItem);
+    var deskUid = (d.desktop_logged_in !== false && d.account && d.account.uid) ? String(d.account.uid) : "";
+    return out.filter(function (a) { return a.bound || (deskUid && String(a.uid) === deskUid); });
+  }
+
+  function acctStatusText(a) {
+    var st = a.state || (a.ok ? "ok" : (a.error ? "failed" : "unchecked"));
+    if (a.active) return { text: "桌面当前登录", cls: "ok" };
+    if (!a.bound) return { text: "桌面登录中 · 未保存到账号池", cls: "warn" };
+    if (st === "ok" && a.ok) return { text: "凭据可用", cls: "ok" };
+    if (st === "unauthorized") return { text: "访问令牌失效（可切号预检或重登恢复）", cls: "warn" };
+    if (st === "failed") return { text: "本次查询失败 · 凭据已保存在本机", cls: "warn" };
+    return { text: "凭据已保存", cls: "muted" };
+  }
+
+  function fmtNum(v) {
+    var n = Number(v);
+    if (!isFinite(n)) return String(v == null ? "" : v);
+    return n.toLocaleString("zh-CN", { maximumFractionDigits: 2 });
+  }
+
+  function fmtShortTime(iso) {
+    if (!iso) return "";
+    var t = Date.parse(iso);
+    if (!isFinite(t)) return String(iso).slice(5, 16);
+    var d = new Date(t);
+    function p(n) { return (n < 10 ? "0" : "") + n; }
+    return p(d.getMonth() + 1) + "-" + p(d.getDate()) + " " + p(d.getHours()) + ":" + p(d.getMinutes());
+  }
+
+  function acctCreditLine(a) {
+    var c = a.credits;
+    if (c && c.total !== undefined && c.total !== null) {
+      return '<span class="st-acct-credit">' + esc(fmtNum(c.total)) + ' 积分</span><span class="st-acct-sub"> · 实时读取</span>';
+    }
+    var lc = a.last_credits;
+    if (lc && lc.total !== undefined && lc.total !== null) {
+      var at = a.last_ok_at || lc.checked_at || "";
+      return '<span class="st-acct-credit">' + esc(fmtNum(lc.total)) + ' 积分</span><span class="st-acct-sub"> · 上次读到' + (at ? "（" + esc(fmtShortTime(at)) + "）" : "") + "</span>";
+    }
+    return '<span class="st-acct-sub">暂未读到积分</span>';
+  }
+
+  function acctLiveHtml() {
+    var d = getData();
+    var running = !!d.client_running;
+    var logged = d.desktop_logged_in !== false && !!(d.account && d.account.uid);
+    var statusTitle = (running ? "WorkBuddy 桌面端运行中" : "WorkBuddy 桌面端未运行") + (logged ? " · 当前登录：" + (d.account.nickname || d.account.name || "已登录") : " · 桌面端当前未登录");
+    var statusSub = running
+      ? (logged ? "工具箱独立运行；积分查询、签到、共享设置与切号均可正常使用。" : "桌面端已退出登录：已保存的账号仍可凭本地快照查积分、签到与切号；共享与本地设置不受影响。")
+      : "工具箱独立运行：已保存账号的积分查询、签到、共享设置与本地规则照常可用。";
+
+    var sh = d.share_status || {};
+    var unjoined = {};
+    if (Array.isArray(sh.unjoined)) sh.unjoined.forEach(function (u) { if (u && u.uid) unjoined[String(u.uid)] = true; });
+
+    var listHtml = "";
+    var items = acctPoolItems();
+    items.forEach(function (a) {
+      var stInfo = acctStatusText(a);
+      var label = a.name || a.nickname || String(a.uid).slice(0, 8);
+      var subName = (a.nickname && a.nickname !== a.name) ? ('<span class="st-acct-nick">' + esc(a.nickname) + "</span>") : "";
+      var srcTag = a.auth_source === "external_oauth" ? '<span class="st-acct-tag">浏览器授权</span>' : "";
+      var actsHtml = "";
+      if (a.active) {
+        actsHtml += '<span class="st-acct-current-pill">当前登录</span>';
+      } else if (a.bound) {
+        actsHtml += '<button type="button" class="btn small primary" data-stact="acct-switch" data-name="' + esc(a.name) + '">切换到此账号</button>';
+      } else {
+        actsHtml += '<button type="button" class="btn small primary" data-stact="acct-bind-current">保存到账号池</button>';
+      }
+      var menuItems = "";
+      if (a.bound) {
+        menuItems += '<button type="button" class="st-acct-menu-item" data-stact="acct-probe" data-name="' + esc(a.name) + '">重新查询积分与签到</button>';
+        menuItems += '<button type="button" class="st-acct-menu-item" data-stact="acct-relogin" data-name="' + esc(a.name) + '">' + (a.state === "unauthorized" ? "重新登录更新凭据" : "浏览器重新登录") + "</button>";
+        if (sh.enabled && (!Array.isArray(sh.unjoined) || unjoined[String(a.uid)])) {
+          menuItems += '<button type="button" class="st-acct-menu-item" data-stact="acct-inherit" data-uid="' + esc(a.uid) + '">同步共享策略到此账号</button>';
+        }
+        menuItems += '<button type="button" class="st-acct-menu-item danger" data-stact="acct-remove" data-name="' + esc(a.name) + '">移除绑定（删除本地快照）</button>';
+      }
+      var moreHtml = menuItems
+        ? '<details class="st-acct-more"><summary class="btn small ghost" title="更多操作" aria-label="更多操作">⋯</summary><div class="st-acct-menu">' + menuItems + "</div></details>"
+        : "";
+      listHtml += '<div class="st-acct-item">' +
+        '<div class="st-acct-ava">' + esc(String(label).slice(0, 1)) + "</div>" +
+        '<div class="st-acct-main">' +
+          '<div class="st-acct-name-row"><span class="st-acct-name">' + esc(label) + "</span>" + subName + srcTag + '<span class="st-acct-state ' + stInfo.cls + '">' + esc(stInfo.text) + "</span></div>" +
+          '<div class="st-acct-meta">' + acctCreditLine(a) + "</div>" +
+        "</div>" +
+        '<div class="st-acct-actions">' + actsHtml + moreHtml + "</div>" +
+      "</div>";
+    });
+    if (!items.length) {
+      listHtml = '<div class="st-acct-empty">还没有已保存的账号。点下方「+ 添加账号」在浏览器登录一次即可保存凭据。</div>';
+    }
+
+    return '<div class="st-card st-acct-status-card">' +
+      '<div class="st-acct-status-left"><div class="st-row-title">' + esc(statusTitle) + '</div><div class="st-row-desc">' + esc(statusSub) + "</div></div>" +
+      '<button type="button" class="btn small" data-stact="acct-refresh">刷新</button>' +
+      "</div>" +
+      '<div class="st-sec"><div class="st-acct-list-head"><h4 class="st-sec-title">我的账号</h4><span class="st-hint">已保存 ' + items.filter(function (x) { return x.bound; }).length + ' 个 · 凭据加密保存在本机</span></div>' +
+      '<div class="st-acct-list">' + listHtml + "</div></div>";
+  }
+
+  function acctPrefSwitch(id, title, desc, checked) {
+    return '<div class="st-row"><div class="st-row-txt"><div class="st-row-title">' + esc(title) + '</div><div class="st-row-desc">' + esc(desc) + '</div></div>' +
+      '<label class="switch st-switch"><input type="checkbox" id="' + esc(id) + '"' + (checked ? " checked" : "") + ' aria-label="' + esc(title) + '"><span></span></label></div>';
+  }
+
+  function accountsTabHtml() {
+    var cfg = getConfig();
+    var prefsOpen = acctUi.prefsOpen ? " open" : "";
+    var laneMin = Number(cfg.lane_protect_minutes) || 60;
+    var laneOpts = [15, 30, 60, 120, 240];
+    if (laneOpts.indexOf(laneMin) < 0) laneOpts.push(laneMin);
+    laneOpts.sort(function (a, b) { return a - b; });
+    var laneHtml = laneOpts.map(function (m) {
+      return '<option value="' + m + '"' + (m === laneMin ? " selected" : "") + ">" + (m >= 60 && m % 60 === 0 ? (m / 60) + " 小时" : m + " 分钟") + "</option>";
+    }).join("");
+    var pol = cfg.share_new_account_policy || "ask";
+    var addBox = acctUi.addOpen
+      ? '<div class="st-add-acct-form">' +
+          '<label class="st-field-label" for="stAddAcctName">备注名（可选）</label>' +
+          '<input type="text" class="st-input" id="stAddAcctName" maxlength="32" placeholder="不填则自动使用账号昵称" value="' + esc(acctUi.addName || "") + '">' +
+          '<div class="st-add-row">' +
+            '<div class="st-add-variant"><label class="st-field-label" for="stAddAcctVariant">版本</label><select id="stAddAcctVariant">' +
+              '<option value="cn"' + (acctUi.addVariant !== "ai" ? " selected" : "") + '>国内版</option>' +
+              '<option value="ai"' + (acctUi.addVariant === "ai" ? " selected" : "") + '>国际版</option>' +
+            "</select></div>" +
+            '<button type="button" class="btn primary" data-stact="acct-start-add">打开浏览器登录</button>' +
+          "</div>" +
+          '<p class="st-hint">默认在无痕窗口打开授权页并提示换号；授权时请勿在网页上点「退出登录」。成功后凭据加密存进本机账号池，可直接用于查积分、签到与切号。</p>' +
+        "</div>"
+      : "";
+
+    return '<div id="stAcctLiveBox">' + acctLiveHtml() + "</div>" +
+      '<div class="st-card st-add-acct-card">' +
+        '<div class="st-add-head">' +
+          '<div><div class="st-row-title">添加账号</div><div class="st-row-desc">浏览器登录授权后自动保存凭据，不顶掉当前桌面登录</div></div>' +
+          '<button type="button" class="btn ' + (acctUi.addOpen ? "" : "primary") + '" data-stact="acct-toggle-add">' + (acctUi.addOpen ? "收起" : "+ 添加账号") + "</button>" +
+        "</div>" +
+        addBox +
+      "</div>" +
+      '<details class="st-card st-acct-prefs"' + prefsOpen + ' id="stAcctPrefsDetails">' +
+        '<summary class="st-acct-prefs-sum"><span>切换与共享偏好</span><span class="st-hint">本地设置 · WorkBuddy 未运行或未登录也能改</span></summary>' +
+        '<div class="st-acct-prefs-body">' +
+          acctPrefSwitch("stPrefFollowSwitch", "切换账号时按分组规则随迁", "开启后切号会把已标记「切号跟随」的分组一起迁到新账号（有暂停冲突时安全拦截）", cfg.mg_follow_switch !== false) +
+          acctPrefSwitch("stPrefFollowRelay", "积分接力时带上跟随分组", "手动或自动积分接力切号时，带上开启「接力跟随」的分组", !!cfg.mg_follow_relay) +
+          '<div class="st-row"><div class="st-row-txt"><div class="st-row-title">新绑定账号的共享处理</div><div class="st-row-desc">以后新添加账号时，是否按当前共享规则让它参与共享</div></div>' +
+            '<select id="stPrefSharePolicy">' +
+              '<option value="ask"' + (pol === "ask" ? " selected" : "") + '>先问我，手动确认</option>' +
+              '<option value="auto"' + (pol === "auto" ? " selected" : "") + '>自动加入共享规则</option>' +
+              '<option value="none"' + (pol === "none" ? " selected" : "") + '>保持独立，不共享</option>' +
+            "</select></div>" +
+          '<div class="st-row"><div class="st-row-txt"><div class="st-row-title">临时账号保护时长</div><div class="st-row-desc">手动切到非默认顺位账号后，这段时间内自动值守不切走、接力不回弹</div></div>' +
+            '<select id="stPrefLaneMin">' + laneHtml + "</select></div>" +
+          '<div class="st-btn-row st-acct-pref-btns">' +
+            '<button type="button" class="btn small primary" data-stact="acct-save-prefs">保存偏好</button>' +
+            '<button type="button" class="btn small" data-stact="acct-share-guide">调整共享范围</button>' +
+            '<button type="button" class="btn small" data-stact="acct-go-groups">分组规则明细</button>' +
+            '<button type="button" class="btn small ghost" data-stact="open-accounts">积分接力详细设置</button>' +
+          "</div>" +
+        "</div>" +
+      "</details>";
+  }
+
+  function syncAcctUiFromDom() {
+    var n = document.getElementById("stAddAcctName");
+    if (n) acctUi.addName = n.value;
+    var v = document.getElementById("stAddAcctVariant");
+    if (v) acctUi.addVariant = v.value === "ai" ? "ai" : "cn";
+    var pd = document.getElementById("stAcctPrefsDetails");
+    if (pd) acctUi.prefsOpen = !!pd.open;
+  }
+
+  function rerenderAccountsTab() {
+    syncAcctUiFromDom();
+    var box = document.getElementById("stContent");
+    if (!box || currentTab !== "accounts" || !isSettingsOpen()) return;
+    var keepScroll = box.scrollTop;
+    box.innerHTML = accountsTabHtml();
+    enhanceSelectsIn(box);
+    box.scrollTop = keepScroll;
+    scheduleAcctLiveRefresh();
+  }
+
+  function handleAcctAction(act, el) {
+    var b = bridge();
+    var name = el.getAttribute("data-name") || "";
+    if (act === "acct-toggle-add") {
+      syncAcctUiFromDom();
+      acctUi.addOpen = !acctUi.addOpen;
+      rerenderAccountsTab();
+      if (acctUi.addOpen) {
+        var inp = document.getElementById("stAddAcctName");
+        if (inp) inp.focus();
+      }
+      return;
+    }
+    if (act === "acct-refresh") {
+      el.disabled = true;
+      var p = (b && typeof b.loadState === "function") ? b.loadState({ force: true, refresh: true }) : Promise.resolve();
+      Promise.resolve(p).then(function () {
+        toast("已刷新账号状态", "ok");
+        refreshAcctLiveBox();
+      }, function () { refreshAcctLiveBox(); });
+      return;
+    }
+    if (act === "acct-start-add") {
+      syncAcctUiFromDom();
+      var bindName = String(acctUi.addName || "").trim();
+      if (bindName && !/^[0-9A-Za-z\u4e00-\u9fff][0-9A-Za-z\u4e00-\u9fff._-]{0,31}$/.test(bindName)) {
+        toast("备注名需 1~32 位中英文或数字开头，可含点、横线、下划线", "err");
+        return;
+      }
+      if (!b || typeof b.startAddAccount !== "function") { toast("当前页面版本不支持浏览器添加账号，请刷新页面", "err"); return; }
+      acctUi.addOpen = false;
+      rerenderAccountsTab();
+      b.startAddAccount({
+        bind: bindName,
+        variant: acctUi.addVariant,
+        onDone: function () {
+          refreshAcctLiveBox();
+          scheduleAcctLiveRefresh();
+        }
+      });
+      return;
+    }
+    if (act === "acct-switch") {
+      if (b && typeof b.requestSwitch === "function") b.requestSwitch(name);
+      return;
+    }
+    if (act === "acct-relogin") {
+      if (b && typeof b.reloginAccount === "function") b.reloginAccount(name);
+      return;
+    }
+    if (act === "acct-probe") {
+      if (b && typeof b.probeAccount === "function") b.probeAccount(name, function () { refreshAcctLiveBox(); });
+      return;
+    }
+    if (act === "acct-inherit") {
+      var uid = el.getAttribute("data-uid") || "";
+      if (window.WBTSharePanel && typeof window.WBTSharePanel.openInherit === "function" && uid) {
+        window.WBTSharePanel.openInherit([uid]);
+      }
+      return;
+    }
+    if (act === "acct-remove") {
+      var confirmP = (b && typeof b.confirmAction === "function")
+        ? b.confirmAction("确定移除「" + name + "」的绑定并删除本机保存的登录快照吗？只删除本机快照，不影响账号本身，也不会退出当前桌面登录。", "移除", { danger: true })
+        : Promise.resolve(false);
+      confirmP.then(function (ok) {
+        if (!ok || !b || typeof b.postAction !== "function") return;
+        return b.postAction({ action: "remove_account", name: name }).then(function (r) {
+          toast(r && r.ok ? "已移除绑定「" + name + "」" : ((r && r.error && r.error.message) || "移除失败"), r && r.ok ? "ok" : "err");
+          return b.loadState({ force: true });
+        }).then(function () { refreshAcctLiveBox(); });
+      });
+      return;
+    }
+    if (act === "acct-bind-current") {
+      var d = getData();
+      var nick = (d.account && (d.account.nickname || d.account.name)) || "";
+      var clean = String(nick).replace(/[^0-9A-Za-z\u4e00-\u9fff._-]/g, "").replace(/^[._-]+/, "").slice(0, 20);
+      var uidS = String((d.account && d.account.uid) || "").slice(0, 6);
+      var autoName = clean || ("账号-" + uidS);
+      if (!b || typeof b.postAction !== "function") return;
+      b.postAction({ action: "bind", name: autoName }).then(function (r) {
+        toast(r && r.ok ? ("已保存到账号池：" + ((r.account && r.account.name) || autoName)) : ((r && r.error && r.error.message) || "保存失败"), r && r.ok ? "ok" : "err");
+        return b.loadState({ force: true });
+      }).then(function () { refreshAcctLiveBox(); });
+      return;
+    }
+    if (act === "acct-save-prefs") {
+      var fsEl = document.getElementById("stPrefFollowSwitch");
+      var frEl = document.getElementById("stPrefFollowRelay");
+      var spEl = document.getElementById("stPrefSharePolicy");
+      var lmEl = document.getElementById("stPrefLaneMin");
+      var patch = {
+        mg_follow_switch: !!(fsEl && fsEl.checked),
+        mg_follow_relay: !!(frEl && frEl.checked),
+        share_new_account_policy: spEl ? spEl.value : "ask",
+        lane_protect_minutes: lmEl ? Number(lmEl.value) : 60
+      };
+      saveSettings(patch).then(function (res) {
+        if (res && res.ok && draft) {
+          Object.keys(patch).forEach(function (k) { draft[k] = patch[k]; });
+        }
+      });
+      return;
+    }
+    if (act === "acct-share-guide") {
+      closeSettings();
+      openGuide(true);
+      return;
+    }
+    if (act === "acct-go-groups") {
+      closeSettings();
+      if (b && typeof b.setView === "function") b.setView("migration");
+      if (b && typeof b.setMgTab === "function") b.setMgTab("groups");
+    }
+  }
   var settingsBuilt = false;
   var guideBuilt = false;
   var guideStep = 1;
+  var guideReturnTo = "";
   var gDraft = null;
   var guideBusy = false;
+  var guidePreviewSeq = 0;
+  var lastPreviewKey = "";
+  var lastPreviewData = null;
   var settingsSaving = false;
   var localCfgCache = null;
   var autoCheckStarted = false;
@@ -316,7 +672,7 @@
   function currentVerText() {
     var st = null, b = bridge();
     try { if (b && typeof b.getState === "function") st = b.getState(); } catch (e) {}
-    var v = (st && st.version) || (st && st.data && st.data.version) || serverRenderedVer() || "1.6.9";
+    var v = (st && st.version) || (st && st.data && st.data.version) || serverRenderedVer() || "1.7.0";
     v = String(v);
     return v.charAt(0) === "v" ? v : ("v" + v);
   }
@@ -921,6 +1277,7 @@
       else if (act === "reload-now") window.location.reload();
       else if (act === "open-overview") { closeSettings(); goView("overview"); }
       else if (act === "open-accounts") { closeSettings(); goView("accounts"); }
+      else if (act.indexOf("acct-") === 0) { handleAcctAction(act, actBtn); }
       else if (act === "open-insights") { closeSettings(); goView("insights"); }
       else if (act === "share-wizard") {
         closeSettings();
@@ -952,6 +1309,7 @@
   }
 
   function switchTab(tabKey) {
+    if (tabKey !== "accounts") stopAcctLiveTimer();
     var found = null;
     for (var i = 0; i < TABS.length; i++) if (TABS[i].key === tabKey) found = TABS[i];
     if (!found) tabKey = "general";
@@ -1041,9 +1399,7 @@
           '<button type="button" class="btn primary" data-stact="save" id="stSaveOverviewBtn">保存设置</button>' +
         "</div></div>";
     } else if (currentTab === "accounts") {
-      html = '<div class="st-placeholder"><h4 class="st-sec-title">账号与接力</h4>' +
-        '<p class="st-sec-desc">绑定账号、切换登录、重新登录授权等常用操作都在「账号与接力」页面完成，这里暂时没有更多要设置的开关。</p>' +
-        '<div class="st-link-row"><button type="button" class="link-btn" data-stact="open-accounts">前往账号与接力 →</button></div></div>';
+      html = accountsTabHtml();
     } else if (currentTab === "insights") {
       html = '<div class="st-placeholder"><h4 class="st-sec-title">上下文洞察</h4>' +
         '<p class="st-sec-desc">对话全文搜索、工作区对话统计和 Token 用量分布都在「上下文洞察」页面查看，这里暂时没有更多要设置的开关。</p>' +
@@ -1103,6 +1459,7 @@
     box.scrollTop = 0;
     enhanceSelectsIn(box);
     if (currentTab === "general") syncAutostartCard();
+    if (currentTab === "accounts") scheduleAcctLiveRefresh();
   }
 
   function setPath(obj, key, val) {
@@ -1195,9 +1552,11 @@
     draft = clone(getConfig());
     switchTab(target);
     mask.hidden = false;
+    if (currentTab === "accounts") scheduleAcctLiveRefresh();
   }
 
   function closeSettings() {
+    stopAcctLiveTimer();
     if (!settingsBuilt) return;
     var mask = document.getElementById("stMask");
     if (mask) mask.hidden = true;
@@ -1704,31 +2063,99 @@
   function renderPreviewOnly() {
     var totalEl = document.getElementById("gPreviewTotal");
     var listEl = document.getElementById("gPreviewList");
-    if (!totalEl || !listEl) return;
+    if (!totalEl || !listEl || !gDraft) return;
     if (gDraft.scopeMode === "none") {
+      guidePreviewSeq++;
       totalEl.textContent = "本次保持各号独立，不复制对话";
       listEl.innerHTML = '<div class="g-preview-row"><span>各账号原有对话保持原样</span></div>';
       return;
     }
-    var needLoad = gDraft.acctUids.some(function (u) { return !Object.prototype.hasOwnProperty.call(sessionCache, String(u)); });
-    var items = previewScopeItems();
-    var target = items.length;
-    var sumMiss = 0;
-    var html = gDraft.acctUids.map(function (uid) {
-      var have = 0;
-      items.forEach(function (s) { if (String(s._uid) === String(uid)) have++; });
-      var miss = Math.max(0, target - have);
-      sumMiss += miss;
-      return '<div class="g-preview-row"><span class="g-preview-name">' + esc(accountLabel(uid)) + '</span>' +
-        '<span class="g-preview-nums">当前范围 ' + have + ' 篇 / 预计新补 <b>' + miss + '</b> 篇</span></div>';
-    }).join("");
-    if (!html) html = '<div class="g-preview-row"><span>还没有选中账号</span></div>';
-    if (needLoad || sessionsLoading()) {
-      totalEl.textContent = "正在读取各号对话，估算补齐数量…";
-    } else {
-      totalEl.textContent = "共享范围约 " + target + " 篇 · 预计共新补 " + sumMiss + " 篇副本";
+
+    function setPreviewHtml(headTxt, html) {
+      var tEl = document.getElementById("gPreviewTotal");
+      var lEl = document.getElementById("gPreviewList");
+      if (tEl) tEl.textContent = headTxt;
+      if (lEl) lEl.innerHTML = html;
     }
-    listEl.innerHTML = html;
+
+    var payload = {
+      action: "share_setup_preview",
+      settings: {
+        scope_mode: gDraft.scopeMode,
+        account_uids: gDraft.acctUids.slice(),
+        content_mode: gDraft.contentMode,
+        spaces: gDraft.spaces.slice(),
+        session_ids: gDraft.sessionIds.slice(),
+        initial_fill: !!gDraft.initialFill
+      }
+    };
+    var key = JSON.stringify(payload.settings);
+    if (key === lastPreviewKey && lastPreviewData) {
+      paintPreview(lastPreviewData);
+      return;
+    }
+    setPreviewHtml("正在按去重后的对话估算各号缺口…", '<div class="g-preview-row"><span class="g-muted">读取中…</span></div>');
+    var b = bridge();
+    if (!b || typeof b.postAction !== "function") {
+      setPreviewHtml("本地服务未连接，暂时无法估算", '<div class="g-preview-row"><span>不影响下一步配置</span></div>');
+      return;
+    }
+    var seq = ++guidePreviewSeq;
+    Promise.resolve(b.postAction(payload)).then(function (d) {
+      if (seq !== guidePreviewSeq) return;
+      if (!d || !d.ok) {
+        var msg = (d && d.error && d.error.message) ? d.error.message : "请稍后重试";
+        setPreviewHtml("预估数量暂时没读出来", '<div class="g-preview-row"><span class="g-muted">' + esc(msg) + '</span></div>');
+        return;
+      }
+      lastPreviewKey = key;
+      lastPreviewData = d;
+      paintPreview(d);
+    }, function () {
+      if (seq !== guidePreviewSeq) return;
+      setPreviewHtml("网络异常，暂时没估算出来", '<div class="g-preview-row"><span class="g-muted">不影响下一步配置</span></div>');
+    });
+  }
+
+  function paintPreview(d) {
+    var tEl = document.getElementById("gPreviewTotal");
+    var lEl = document.getElementById("gPreviewList");
+    if (!tEl || !lEl || !d || !d.ok || !gDraft) return;
+    var poolTotal = Number(d.pool_total || 0);
+    var rows = Array.isArray(d.rows) ? d.rows : [];
+    var missTotal = Number(d.missing_total || 0);
+    var plannedTotal = Number(d.planned_copies_total || 0);
+    var fillOn = !!gDraft.initialFill;
+
+    var headTxt;
+    if (!gDraft.acctUids.length) {
+      headTxt = "还没选参与共享的账号";
+    } else if (poolTotal === 0) {
+      headTxt = d.scope_desc ? ("当前范围：" + d.scope_desc + " · 可共享对话 0 篇") : "当前范围可共享对话 0 篇";
+    } else if (fillOn) {
+      headTxt = plannedTotal > 0
+        ? ("共享范围 " + poolTotal + " 篇 · 本次预计新补 " + plannedTotal + " 篇副本")
+        : ("共享范围 " + poolTotal + " 篇 · 各号已齐，无需新补");
+    } else {
+      headTxt = missTotal > 0
+        ? ("共享范围 " + poolTotal + " 篇 · 还缺 " + missTotal + " 篇（本次不先补齐）")
+        : ("共享范围 " + poolTotal + " 篇 · 各号已齐");
+    }
+
+    var html = rows.map(function (r) {
+      var have = Number(r.have || 0), missing = Number(r.missing || 0), planned = Number(r.planned || missing);
+      var stateHtml = "";
+      if (poolTotal === 0) stateHtml = '<span class="g-muted">—</span>';
+      else if (missing === 0) stateHtml = '<span class="g-preview-ok">已齐</span>';
+      else if (fillOn) stateHtml = '<span>本次新补 <b>' + planned + '</b> 篇</span>';
+      else stateHtml = '<span>缺 ' + missing + ' 篇 · 暂不先补</span>';
+      return '<div class="g-preview-row is-compact">' +
+        '<span class="g-preview-name">' + esc(r.label || accountLabel(r.uid)) + '</span>' +
+        '<span class="g-preview-nums">已有 ' + have + '/' + poolTotal + ' 篇 · ' + stateHtml + '</span>' +
+        '</div>';
+    }).join("");
+    tEl.textContent = headTxt;
+    lEl.innerHTML = html || '<div class="g-preview-row"><span>还没有选中账号</span></div>';
   }
 
   function step3Html() {
@@ -1931,7 +2358,7 @@
     }
   }
 
-  function openGuide(force) {
+  function openGuide(force, opts) {
     buildGuideDom();
     closeSettings();
     sessionCache = {};
@@ -1939,7 +2366,17 @@
     sessionErrors = {};
     gSessQuery = "";
     guideClosedLocally = false;
+    guideReturnTo = (opts && opts.returnTo === "titles") ? "titles" : "";
     gDraft = initGuideDraft();
+    if (opts && (opts.preferIntent === "all" || opts.preferIntent === "custom" || opts.preferIntent === "none")) {
+      gDraft.scopeMode = opts.preferIntent;
+      if (opts.preferIntent === "all") {
+        gDraft.acctUids = allAccountUids();
+        gDraft.contentMode = "all";
+      }
+    }
+    lastPreviewKey = "";
+    lastPreviewData = null;
     guideStep = 1;
     guideBusy = false;
     renderGuideStep();
@@ -1951,6 +2388,8 @@
     guideClosedLocally = true;
     document.getElementById("stGuideMask").hidden = true;
     guideBusy = false;
+    guideReturnTo = "";
+    try { window.dispatchEvent(new CustomEvent("wbt:share-guide-closed")); } catch (e) {}
   }
 
   function isGuideOpen() {
@@ -1999,6 +2438,7 @@
 
   function finishGuide() {
     if (guideBusy || !gDraft) return;
+    var retToTitles = (guideReturnTo === "titles");
     readGuideStepDom();
     guideBusy = true;
     var btn = document.getElementById("gBtnFinish");
@@ -2044,9 +2484,14 @@
         }
         rememberCfgFlag("guide_done_version", GUIDE_VERSION);
         var p = (typeof b.loadState === "function") ? b.loadState({ force: true }) : Promise.resolve();
+        var fillErrs = d.setup && d.setup.fill && d.setup.fill.errors && d.setup.fill.errors.length;
         return Promise.resolve(p).catch(function () {}).then(function () {
+          if (retToTitles) {
+            toast(d.report || "已开启全部账号共享全部对话", fillErrs ? "warn" : "ok");
+            try { window.dispatchEvent(new CustomEvent("wbt:share-guide-done")); } catch (e4) {}
+            return;
+          }
           if (typeof b.setView === "function") { try { b.setView("migration"); } catch (e2) {} }
-          var fillErrs = d.setup && d.setup.fill && d.setup.fill.errors && d.setup.fill.errors.length;
           toast(d.report || "已按你的共享偏好自动配置完成", fillErrs ? "warn" : "ok");
           if (window.WBTSharePanel && typeof window.WBTSharePanel.refresh === "function") {
             try { window.WBTSharePanel.refresh(); } catch (e3) {}

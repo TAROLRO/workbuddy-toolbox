@@ -456,6 +456,34 @@ em{font-style:normal}
 .chart-canvas > .chart-svg{position:absolute;inset:0;width:100%;height:100%}
 .chart-canvas > .empty{position:absolute;inset:0;display:flex;align-items:center}
 .pkg-card .pkg-list{flex:1;min-height:0;overflow:auto;max-height:360px}
+
+/* ---------- 总览三处账号/批次列表：平时隐藏滚动条不占位，正在滚动时才浮现 ---------- */
+#heroGroups .acct-rows,
+#checkinList,
+.pkg-card #pkgList{
+  overflow-y:auto;overflow-x:hidden;
+  scrollbar-width:none;-ms-overflow-style:none;scrollbar-color:transparent transparent;
+}
+#heroGroups .acct-rows{max-height:140px}
+#checkinList{max-height:190px}
+#heroGroups .acct-rows::-webkit-scrollbar,
+#checkinList::-webkit-scrollbar,
+.pkg-card #pkgList::-webkit-scrollbar{width:0;height:0;background:transparent}
+#heroGroups .acct-rows.wbt-scrolling,
+#checkinList.wbt-scrolling,
+.pkg-card #pkgList.wbt-scrolling{scrollbar-width:thin;scrollbar-color:rgba(122,138,155,.6) transparent}
+#heroGroups .acct-rows.wbt-scrolling::-webkit-scrollbar,
+#checkinList.wbt-scrolling::-webkit-scrollbar,
+.pkg-card #pkgList.wbt-scrolling::-webkit-scrollbar{width:6px;height:6px}
+#heroGroups .acct-rows.wbt-scrolling::-webkit-scrollbar-track,
+#checkinList.wbt-scrolling::-webkit-scrollbar-track,
+.pkg-card #pkgList.wbt-scrolling::-webkit-scrollbar-track{background:transparent}
+#heroGroups .acct-rows.wbt-scrolling::-webkit-scrollbar-thumb,
+#checkinList.wbt-scrolling::-webkit-scrollbar-thumb,
+.pkg-card #pkgList.wbt-scrolling::-webkit-scrollbar-thumb{background:rgba(122,138,155,.58);border-radius:999px}
+#heroGroups .acct-rows.wbt-scrolling::-webkit-scrollbar-thumb:hover,
+#checkinList.wbt-scrolling::-webkit-scrollbar-thumb:hover,
+.pkg-card #pkgList.wbt-scrolling::-webkit-scrollbar-thumb:hover{background:rgba(122,138,155,.9)}
 .chart-title{display:flex;align-items:baseline;justify-content:space-between;gap:8px;margin-bottom:6px;font-size:12px;color:var(--text-2)}
 .chart-title b{font-size:13px;font-weight:600;color:var(--text)}
 .chart-svg{width:100%;height:auto;display:block;overflow:visible}
@@ -563,11 +591,17 @@ em{font-style:normal}
 .pool-fail p{color:var(--text-2)}
 .data-src{margin:-2px 0 14px;font-size:12px}
 .login-box{background:var(--surface-2);border:1px solid var(--line);border-radius:12px;padding:10px 12px;margin:12px 0 10px;word-break:break-all}
-.login-link{font-size:12px;color:var(--brand-ink);text-decoration:underline;cursor:pointer;line-height:1.6}
+.login-link{font-size:12px;color:var(--brand-ink);text-decoration:none;cursor:pointer;line-height:1.6}
+.login-link:hover{color:var(--brand);text-decoration:none}
+#loginMask .modal{width:min(600px,94vw)}
 .login-status{font-size:12.5px;color:var(--text-2)}
 .login-status.info{color:var(--text-2)}
 .login-status.ok{color:var(--brand-ink)}
 .login-status.err{color:var(--danger)}
+.login-warn-box{margin:10px 0 4px;padding:10px 12px;border-radius:10px;background:#fdecea;border:1px solid #f5c2c0;color:#8a1f1f;font-size:12.5px;line-height:1.6}
+[data-theme=dark] .login-warn-box{background:rgba(220,80,80,.14);border-color:rgba(255,122,122,.30);color:#f3a5a5}
+.switch-oauth-warn{margin:10px 0 4px;padding:10px 12px;border-radius:10px;background:#fff4e5;border:1px solid #f5d6a8;color:#8a5310;font-size:12.5px;line-height:1.6}
+[data-theme=dark] .switch-oauth-warn{background:rgba(224,150,60,.15);border-color:rgba(240,178,100,.32);color:#f0b97a}
 .toast.warn .t-dot{background:var(--warm)}
 .toast .t-act{border:1px solid var(--line-strong);background:transparent;color:var(--text-2);font-size:11.5px;border-radius:8px;padding:2px 8px;cursor:pointer;white-space:nowrap;flex:none}
 .toast .t-act:hover{color:var(--text);border-color:var(--brand-line)}
@@ -655,6 +689,14 @@ mark.hit{background:var(--brand-soft);color:var(--brand-ink);border-radius:3px;p
   padding:20px;z-index:70;
 }
 .modal-mask.show{display:flex;animation:fadeIn .16s ease both}
+/* 设置弹窗 z-index 110、共享继承弹窗 130；从设置页发起添加账号登录时，确保授权弹窗盖在设置页之上 */
+#loginMask.show{z-index:135}
+/* 确认框附加勾选行与说明：长文本必须在卡片内折行，不得横向溢出卡片右边界 */
+#modalMask .modal{box-sizing:border-box;max-height:calc(100vh - 48px);overflow-y:auto}
+#modalMask .modal > *{max-width:100%;box-sizing:border-box}
+#modalMask .modal label.check-label{white-space:normal;align-items:flex-start;width:100%;line-height:1.6;min-width:0}
+#modalMask .modal label.check-label > span{flex:1;min-width:0;word-break:break-word}
+#modalMask .modal label.check-label input[type="checkbox"]{flex:none;margin-top:3px}
 .modal{
   width:100%;max-width:430px;background:var(--surface);border:1px solid var(--line-strong);border-radius:18px;
   box-shadow:0 24px 60px -16px rgba(0,0,0,.4);padding:22px 22px 18px;animation:modalIn .2s cubic-bezier(.2,.7,.2,1) both;
@@ -673,7 +715,8 @@ mark.hit{background:var(--brand-soft);color:var(--brand-ink);border-radius:3px;p
 .preview-row small{color:var(--text-3);white-space:nowrap;font-size:11.5px}
 .modal h3{font-size:15.5px;font-weight:650;margin-bottom:8px}
 .modal p{font-size:13px;line-height:1.75;color:var(--text-2);white-space:pre-wrap;word-break:break-word}
-.modal-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:18px}
+.modal-actions{display:flex;justify-content:flex-end;gap:8px;margin-top:18px;flex-wrap:wrap}
+.modal-actions .btn{white-space:nowrap}
 @keyframes fadeIn{from{opacity:0}to{opacity:1}}
 @keyframes modalIn{from{opacity:0;transform:translateY(10px) scale(.98)}to{opacity:1;transform:none}}
 
@@ -1008,13 +1051,37 @@ body.busy .view{opacity:.72;pointer-events:none}
 .ins-prompt::-webkit-scrollbar{width:6px}
 .ins-prompt::-webkit-scrollbar-thumb{background:var(--line-strong);border-radius:999px}
 .ins-prompt::-webkit-scrollbar-track{background:transparent}
-.ins-card-actions{display:flex;justify-content:flex-end;gap:6px;flex-wrap:wrap;margin-top:-2px}
+.ins-card-actions{display:flex;justify-content:space-between;align-items:center;gap:6px;flex-wrap:wrap;margin-top:-2px}
+.ins-actions-left{display:flex;align-items:center;gap:6px}
+.ins-actions-right{display:flex;align-items:center;gap:6px;flex-wrap:wrap}
 .ins-view-btn{
   height:26px;padding:0 12px;font-size:11.5px;border-radius:999px;border:1px solid var(--line-strong);
   background:var(--surface-2);color:var(--text-2);cursor:pointer;font-family:inherit;transition:background .15s ease,border-color .15s ease,color .15s ease;
 }
 .ins-view-btn:hover{background:var(--brand-soft);border-color:var(--brand-line);color:var(--brand-ink)}
 .ins-view-btn:active{transform:translateY(1px)}
+.ins-more-btn{
+  width:26px;height:26px;padding:0;border-radius:8px;border:1px solid var(--line-strong);
+  background:var(--surface-2);color:var(--text-2);cursor:pointer;display:inline-flex;align-items:center;justify-content:center;
+  transition:background .15s ease,border-color .15s ease,color .15s ease;
+}
+.ins-more-btn:hover,.ins-more-btn[aria-expanded="true"]{background:var(--brand-soft);border-color:var(--brand-line);color:var(--brand-ink)}
+.ins-more-btn:focus-visible{outline:2px solid var(--brand);outline-offset:2px}
+.ins-more-menu{
+  position:fixed;z-index:14000;min-width:146px;padding:5px;border-radius:11px;
+  background:var(--surface);border:1px solid var(--line-strong);box-shadow:0 14px 36px -10px rgba(0,0,0,.28),0 2px 6px rgba(0,0,0,.08);
+  display:flex;flex-direction:column;gap:2px;animation:wbtInsMoreIn .12s ease-out;
+}
+.ins-more-menu[hidden]{display:none}
+@keyframes wbtInsMoreIn{from{opacity:0;transform:translateY(-3px)}to{opacity:1;transform:none}}
+.ins-more-item{
+  display:flex;align-items:center;gap:9px;width:100%;padding:8px 10px;border:0;border-radius:7px;
+  background:transparent;color:var(--text);font-size:12.5px;font-family:inherit;text-align:left;cursor:pointer;
+}
+.ins-more-item svg{color:var(--text-3);flex:none}
+.ins-more-item:hover{background:var(--brand-soft);color:var(--brand-ink)}
+.ins-more-item:hover svg{color:var(--brand-ink)}
+.ins-more-item[data-im-action="rename"]{box-shadow:0 -1px 0 var(--line);border-radius:7px;margin-top:3px;padding-top:9px}
 .ins-detail-rows{display:flex;flex-direction:column;gap:5px}
 .ins-group-title{grid-column:1/-1;font-size:12px;font-weight:600;color:var(--text-2);margin-top:6px;display:flex;align-items:center;gap:8px}
 .ins-group-title::after{content:"";flex:1;height:1px;background:var(--line)}
@@ -1709,3 +1776,16 @@ body.mg-lock-scroll{overflow:hidden}
   .ins-comp{flex-direction:column;align-items:flex-start}
   .ins-ring{width:148px;height:148px}
 }
+
+/* 手动改名挑选模式：左下打勾按钮与选中态；会话查看器层级高于子弹窗(88)低于确认框(90) */
+.ins-pick-btn{
+  width:26px;height:26px;padding:0;border-radius:8px;border:1px solid var(--line-strong);
+  background:var(--surface-2);color:var(--text-3);cursor:pointer;display:inline-flex;align-items:center;justify-content:center;
+  transition:background .15s ease,border-color .15s ease,color .15s ease,box-shadow .15s ease;
+}
+.ins-pick-btn:hover{background:var(--brand-soft);border-color:var(--brand-line);color:var(--brand-ink)}
+.ins-pick-btn.is-on{background:var(--brand);border-color:var(--brand);color:#fff;box-shadow:0 2px 8px -3px rgba(16,185,129,.55)}
+.ins-pick-btn.is-on:hover{background:var(--brand);border-color:var(--brand);color:#fff;filter:brightness(1.05)}
+.ins-pick-btn:focus-visible{outline:2px solid var(--brand);outline-offset:2px}
+.ins-card.is-picked{border-color:var(--brand);box-shadow:0 0 0 1px var(--brand-line),0 8px 20px -14px rgba(16,185,129,.45)}
+#sessMask{z-index:89}

@@ -1,8 +1,11 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "workbuddy-toolbox",
-  "version": "1.6.9",
-  "description": "WorkBuddy 本地工具箱：省心共享配置引导与自动补齐、共享同步状态面板与顶栏同步胶囊、新账号一键套用策略、临时切换车道保护、一键签到与派猫定时、开机自启开关（默认开启安装自启、缺失自动注册）、GitHub 一键检查更新与自动升级、版本号更新徽标、默认统计时间与统计范围秒切、洞察副本智能合并与源本优先、快速确认后单次预检自动切号、多账号切换与分组跟随、对话复制/移动与撤销、统一规则积分接力",
+  "version": "1.7.0",
+  "description": "WorkBuddy 本地工具箱：共享圈配置与自动补齐、新账号一键套用策略、临时切换保护、一键签到与派猫定时、多账号切换与分组跟随、网页 OAuth 添加账号入池与凭据切号、离线可用与上次积分回退、AI 会话批量重命名（六种风格/24套模板/按需求改/全账号副本同步/可回滚）、跨账号对话检索与迁移复制、血缘对比与守卫回滚、积分池与接力、开机自启、GitHub 一键更新与回滚",
+  "agents": [
+    "./agents/session-titler.md"
+  ],
   "author": {
     "name": "TAROLRO"
   },
@@ -26,7 +29,7 @@
           "en": "WorkBuddy Toolbox"
         },
         "description": {
-          "zh": "交互式面板：共享向导一键配好规则与首次同步；顶部同步横幅、顶栏胶囊与同步中心抽屉；新账号一键套用策略；临时接管保护；开机自启开关；GitHub 一键检查更新与自动升级（含备份与回滚）；积分接力、签到派猫与主题。",
+          "zh": "交互式面板与 AI 技能：共享配置一键配好与自动补齐、新账号套用策略与临时保护、网页授权添加账号入池、离线查看与上次积分回退、AI 会话重命名（风格/模板/按需求改/副本同步/回滚）、签到派猫、积分接力与开机自启。",
           "en": "WorkBuddy local toolbox with an interactive local UI: one-click check-in, account bind/switch with group session follow, safe migration workbench (copy/move, lineage passport, content fingerprint states, guarded rollback), credit pool & relay, and usage insights."
         }
       }

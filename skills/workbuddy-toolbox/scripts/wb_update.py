@@ -33,7 +33,13 @@ class UpdateError(Exception):
         return {"ok": False, "error": {"code": self.code, "message": self.message}}
 
 
-_WHITELIST_EXACT = (".codebuddy-plugin/plugin.json", "README.md", "LICENSE", "install.ps1")
+_WHITELIST_EXACT = (
+    ".codebuddy-plugin/plugin.json",
+    "README.md",
+    "LICENSE",
+    "install.ps1",
+    "agents/session-titler.md",
+)
 _WHITELIST_PREFIX = "skills/workbuddy-toolbox/"
 _PLUGIN_JSON_REL = ".codebuddy-plugin/plugin.json"
 _SCRIPTS_REL_DIR = "skills/workbuddy-toolbox/scripts"
