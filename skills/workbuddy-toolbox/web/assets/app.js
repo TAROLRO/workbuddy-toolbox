@@ -1079,9 +1079,13 @@
     }
 
     var foot = $("#checkinFoot");
-    if (au.installed) {
-      foot.textContent = au.backend === "task"
-        ? "已开启开机自启：登录后自动签到并派出猫猫，每日 " + (au.travel_time || "08:00") + " 再检查一次，约 4 小时 10 分后统一领取。"
+    var cfgNow = d.config || {};
+    if (au.available === false) {
+      foot.textContent = (au.summary || "暂时无法读取开机自启状态") + "（可在左下角「设置」中重试）";
+    } else if (au.enabled !== undefined && au.enabled !== null ? au.enabled : au.installed) {
+      var tTime = cfgNow.travel_time || au.travel_time || "08:00";
+      foot.textContent = (au.backend && au.backend !== "task")
+        ? "已开启开机自启：登录后自动签到并派出猫猫，每日 " + tTime + " 再检查一次，约 4 小时 10 分后统一领取。"
         : (au.daemon_running ? "已开启开机自启：守护进程运行中，自动完成签到、派猫猫与定时领取。" : "已开启开机自启：下次登录 Windows 后自动签到并派猫猫。");
     } else {
       foot.textContent = "尚未开启开机自启；可在对话中说「安装开机自启签到」，或保持每天手动点一次签到。";
@@ -1273,9 +1277,10 @@
     $("#sumTokensMeta").textContent = byDay.length ? ((u.totals && u.totals.model_records) || 0) + " 次模型调用" : "暂无本机用量数据";
 
     var au = d.autostart || {};
-    var auOn = au.enabled !== undefined ? !!au.enabled : !!au.installed;
-    $("#autoVal").textContent = auOn ? "已开启" : "未开启";
-    $("#autoMeta").textContent = au.available === false
+    var auAvail = au.available !== false;
+    var auOn = au.enabled !== undefined && au.enabled !== null ? !!au.enabled : !!au.installed;
+    $("#autoVal").textContent = auAvail ? (auOn ? "已开启" : "未开启") : "状态未知";
+    $("#autoMeta").textContent = !auAvail
       ? (au.summary || "状态暂不可用")
       : (auOn ? "Windows 计划任务 · 登录 Windows 后自动启动" : "已关闭 · 下次开机不会自动启动");
     return { cSum: cSum, tSum: tSum };
@@ -4504,9 +4509,11 @@
     var rLast = $("#relayAutoLast");
     if (rLast) {
       var rst = d.relay_auto_state || {};
+      var ds = d.daemon_status || {};
       var daemonOk = d.relay_auto_daemon !== false;
-      var baseTxt = daemonOk ? "后台守护进程运行中" : "后台守护进程未运行（自动值守不会触发）";
-      rLast.textContent = baseTxt + (rst.at ? (" · 最近记录（" + fmtWhen(rst.at) + "）：" + plainify(rst.message || "—")) : " · 开启后首次检查约在 1 分钟后进行");
+      var baseTxt = ds.stuck ? "后台守护进程疑似卡住（超过 4 分钟未更新心跳）"
+        : (daemonOk ? "后台守护进程运行中" : "后台守护进程未运行（自动值守不会触发）");
+      rLast.textContent = baseTxt + (rst.at ? (" · 最近检查（" + fmtWhen(rst.at) + "）：" + plainify(rst.message || "—")) : " · 开启后首次检查约在 1 分钟后进行");
     }
     showErrBar(d.errors || []);
     renderDaysUi(d);

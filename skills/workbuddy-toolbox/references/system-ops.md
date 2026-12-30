@@ -17,7 +17,7 @@
 
 - 开启：`... autostart install`（注册或启用上述两个计划任务，允许电池供电、无执行时长强杀；若检测到旧版遗留的 `WorkBuddyToolbox-AutoCheckin` 或 VBS 启动脚本会一并清理；**不会杀掉当前正在运行的守护进程**，`--backend` 参数仅为兼容保留，统一走双计划任务）。
   - 后台守护按当前 `auto_checkin` / `travel_auto_enabled` 开关执行自动签到与派猫，派出后定时领取，并负责自动接力的定时检查。
-- 状态：`... autostart status`（返回 `installed` / `enabled`（双核心任务均已注册且启用时为 true）、`core_tasks_installed`、`backend`（`task` / `legacy` / `none`）、`tasks`、`daemon_running` 等）。
+- 状态：`... autostart status`（返回 `installed` / `enabled`（双核心任务均已注册且启用时为 true）、`core_tasks_installed`、`available`、`backend`（`task` / `legacy` / `none` / `unknown`）、`tasks`、`daemon_running` 等）。**注意 `installed` / `enabled` 允许为 `null`**：当沙箱或安全策略拦截 `schtasks` 查询（`available:false`、`installed:null`、`enabled:null`、`backend:"unknown"`、`summary` 含「不代表未安装」）时，**必须向用户如实说明「当前环境查询受限、无法确认自启状态，不代表未安装」**，严禁据此声称用户「未开启/未安装自启」或擅自重装自启；只有 `installed:false`（`available:true`）才是确实未安装。`daemon_running` 表示守护心跳健康（进程在但超 4 分钟无心跳视为异常）。
 - 关闭自启：`... autostart uninstall`（禁用上述两个计划任务的自启并清理旧版自启残留；**不会中断当前正在运行的面板与守护进程**，下次登录 Windows 不再自动启动）。
 - 自启守护进程不消耗模型 Token；日志在 `~/.workbuddy/toolbox/logs/checkin.log`（守护进程日志 `daemon.log`）。
 - 安装/关闭前先向用户确认。

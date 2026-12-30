@@ -84,7 +84,7 @@
   - 开关自动签到 / 其他面板偏好：`... wb_toolbox.py settings` 查看全部设置；`... wb_toolbox.py settings set --json '{"auto_checkin": false, "travel_time": "09:00"}'` 修改（走 `settings_save` 同一套白名单与格式校验，未知键忽略，`HH:MM` 错误报 `BAD_TIME`，类型错误报 `BAD_REQUEST`，失败不改盘）。
   - 触发规则：每天 Windows 登录后一次 + 每天 `travel_time`（默认 `08:00`）一次。到点时按 `auto_checkin` 决定是否做「每日签到」、按 `travel_auto_enabled` 决定是否「派猫猫旅行」（未派出的派出，已到达的顺手领掉）。两个开关都关时不做空跑调度；**关闭自动派猫后，已在外面的猫到期仍会照常领回**（待领取定时领取始终运行）。电脑休眠、关机或错过时间点，下次开机/下一轮触发补跑。守护进程每 20 秒重新读取 `config.json`，改完无需重启服务即生效。
   - 领取：派出成功后不在接口上轮询，按派出后固定 **4 小时 10 分（15000 秒）** 设一次性定时点，到点统一领取一波（同一批账号一起领），领完即止；暂未到达或网络失败会间隔重试，最多 8 次。当天没领到的待领取记录会保留，**下次开机时先补领，再执行当天已开启的任务**。
-  - 状态文件：待领取与运行记录保存在 `~/.workbuddy/toolbox/travel-auto.json`（重启不丢）；开关与时间在 `~/.workbuddy/toolbox/config.json`。
+  - 状态文件：待领取与运行记录保存在 `~/.workbuddy/toolbox/travel-auto.json`（重启不丢）；开关与时间在 `~/.workbuddy/toolbox/config.json`。重试与补跑规则：守护重启会立即补跑一次当天尚未派出的账号与尚未成功的自动签到（已完成的账号零网络请求）；临时性失败（网络异常/5xx）前 3 次每 15 分钟补试，之后降为每 30 分钟低频补试，单日最多补试 24 次后次日再排；**401/403 登录失效与无可用猫/地点不可用不进入自动重试**，在摘要中如实显示「登录已失效（HTTP 401），请重新登录」；签到按账号逐号记录，其余号已签而个别号仅登录失效时显示「签到已完成（某账号 登录已失效需重新登录）」，不误报全体签到未完成。
   - 依赖开机自启守护进程（`WorkBuddyToolbox-Daemon`，见第 6 节）运行；未安装登录自启时不会自动触发，提示用户安装 `-Autostart`（或 `autostart install`）。
 - 判断以服务端 `state` 为准：`idle` + `daily_limit_reached` 即官网「累了，明天再来吧」，按已结束汇报；缺 `state` 或未知 `state` 一律当失败，**不要当成 idle**；HTTP 429 只是限流，只有服务端文案明确 daily limit 才算当日已派；派出时按地点列表依次尝试，`location not available` 换下一个地点。
 - 结果码：`TRAVEL_DEPARTED`（已派出）/ `TRAVEL_CLAIMED`（已领取，`report` 带奖励积分）/ `TRAVEL_ALREADY`（已在旅行中）/ `TRAVEL_DAILY_LIMIT`（今日已派）/ `TRAVEL_ARRIVED`（已到达，需先领取）/ `TRAVEL_TRAVELING`（旅行中）/ `TRAVEL_NOT_ARRIVED`（还没回来）/ `TRAVEL_SKIPPED`（无地点 / 无 Buddy / 国际版）/ `TRAVEL_ERROR`（读取或操作失败，看 `report`）。

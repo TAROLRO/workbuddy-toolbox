@@ -2768,8 +2768,45 @@ def _travel_ok(code, resp):
     return resp.get("code") in (None, 0, "0", 200, "200")
 
 
+def _clean_travel_text(text):
+    """把旅行链路产生的 HTML 错误页文本清洗成可读中文说明（用于历史状态与摘要展示，绝不外泄 <html> 标签）。"""
+    s = re.sub(r"\s+", " ", str(text or "").replace("\r", " ").replace("\n", " ")).strip()
+
+    def _clean_chunk(chunk):
+        low = chunk.lower()
+        if not ("<html" in low or "<head" in low or "<title>" in low or "<body" in low or "<center" in low or "<hr>" in low):
+            return chunk
+        prefix = ""
+        if "：" in chunk[:24]:
+            prefix = chunk.split("：", 1)[0] + "："
+        if "401" in low or "authorization required" in low:
+            clean = "登录已失效（HTTP 401），请重新登录"
+        elif "403" in low or "access denied" in low:
+            clean = "服务端拒绝此操作（HTTP 403）"
+        else:
+            clean = "服务端返回异常页面（非 JSON 数据）"
+        return (prefix if prefix else "") + clean
+
+    if not s:
+        return ""
+    return "；".join(_clean_chunk(c) for c in s.split("；"))[:240]
+
+
 def _travel_error(resp, code):
-    return body_detail(resp) or ("HTTP %s" % code if code and code > 0 else "网络异常")
+    if code == 401:
+        return "登录已失效（HTTP 401），请重新登录"
+    if code == 403:
+        return "服务端拒绝此操作（HTTP 403）：请检查账号权限或重新登录"
+    if code == -1 or not code:
+        return "网络异常（连接失败）"
+    msg = body_detail(resp)
+    low = (msg or "").lower()
+    if not msg or "<html" in low or "<head" in low or "<body" in low or "<title>" in low or "<center" in low:
+        return "HTTP %s 返回异常（非 JSON 数据）" % code
+    has_msg = isinstance(resp, dict) and any(resp.get(k) not in (None, "") for k in ("msg", "message", "error"))
+    if not has_msg and (code < 200 or code >= 300):
+        return "HTTP %s 返回异常（非 JSON 数据）" % code
+    return _clean_travel_text(msg)[:120]
 
 
 def travel_config(ctx):
@@ -3036,6 +3073,9 @@ TRAVEL_CLAIM_RETRY_SEC = 300
 TRAVEL_CLAIM_MAX_RETRIES = 8
 TRAVEL_DAILY_RETRY_MIN = 15
 TRAVEL_DAILY_RETRY_MAX = 3
+# 前 3 次按 15 分钟间隔密集补试后，不直接放弃当天未派账号：降为每 30 分钟低频补试，并设单日轮数硬上限（次日重置）
+TRAVEL_DAILY_LATE_RETRY_SEC = 30 * 60
+TRAVEL_DAILY_ATTEMPT_CAP = 24
 
 
 def travel_auto_path():
@@ -3049,6 +3089,7 @@ def load_travel_auto_state():
         st["accounts"] = {}
     if not isinstance(st.get("daily"), dict):
         st["daily"] = {}
+    _travel_auto_sanitize_state(st)
     return st
 
 
@@ -3181,6 +3222,61 @@ def _travel_auto_claim_pending(st, now):
     return changed
 
 
+def _travel_msg_is_auth(msg):
+    s = str(msg or "")
+    return "HTTP 401" in s or "HTTP 403" in s or "登录已失效" in s or "Authorization Required" in s
+
+
+def _travel_auto_run_checkin(st, today):
+    """进程内逐账号签到并分类：区分「已全部签到/仅部分账号需重新登录」（不再自动重试 401）与「临时网络失败需补签」。"""
+    done = 0
+    auth_labels = []
+    transient_labels = []
+    for t in _travel_targets():
+        uid = t["uid"]
+        label = t.get("name") or t.get("nickname") or "当前登录"
+        rec = st["accounts"].setdefault(uid, {})
+        rec["name"] = label
+        try:
+            ctx = resolve_account(t.get("name"))
+            out = checkin_one(ctx)
+        except ToolError as e:
+            out = {"result": "ERROR", "needs_attention": True, "http": 0, "report": e.message}
+        except Exception as e:  # noqa: BLE001
+            out = {"result": "ERROR", "needs_attention": True, "http": 0, "report": "签到异常：%s" % short(e, 80)}
+        try:
+            _record_checkin(uid, t.get("name"), out)
+        except Exception:  # noqa: BLE001
+            pass
+        res = str(out.get("result") or "").upper()
+        http_code = out.get("http")
+        if not out.get("needs_attention") and res in ("SUCCESS", "ALREADY"):
+            done += 1
+            rec["checkin_state"] = "ok"
+            rec["checkin_msg"] = out.get("report") or "今日已签到"
+        elif http_code in (401, 403) or res in ("AUTH_REJECTED", "AUTH_ERROR", "FORBIDDEN") or _travel_msg_is_auth(out.get("report")):
+            auth_labels.append(label)
+            rec["checkin_state"] = "auth"
+            rec["checkin_msg"] = "登录已失效（HTTP %s），请重新登录" % (http_code if http_code in (401, 403) else 401)
+        else:
+            transient_labels.append(label)
+            rec["checkin_state"] = "transient"
+            rec["checkin_msg"] = _clean_travel_text(out.get("report") or "签到异常")
+    daily = st["daily"]
+    daily["checkin_done_day"] = today
+    daily["checkin_ok"] = not transient_labels
+    note = ""
+    if transient_labels:
+        note = "签到异常（%s 未完成）" % "、".join(transient_labels)
+    if auth_labels:
+        auth_note = "%s 登录已失效需重新登录" % "、".join(auth_labels)
+        note = (note + "；" + auth_note) if note else ("签到已完成（%s）" % auth_note)
+    if not note:
+        note = "签到完成"
+    daily["checkin"] = _clean_travel_text(note)
+    return daily["checkin"]
+
+
 def _travel_auto_account(st, t, now, today):
     uid = t["uid"]
     label = t.get("name") or t.get("nickname") or "当前登录"
@@ -3190,26 +3286,33 @@ def _travel_auto_account(st, t, now, today):
     if isinstance(rec.get("pending"), dict):
         return "待领取"
     if rec.get("departed_day") == today:
+        rec["error_kind"] = None
         return rec.get("last_msg") or "今日已处理"
     try:
         ctx = resolve_account(t.get("name"))
     except ToolError as e:
+        rec["error_kind"] = "config"
         rec["last_msg"] = "账号不可用：%s" % e.message
         rec["last_at"] = now
         return rec["last_msg"]
     if not _travel_supported(ctx):
         rec["departed_day"] = today
+        rec["error_kind"] = None
         rec["last_msg"] = "非国内版，跳过"
         rec["last_at"] = now
         return rec["last_msg"]
     try:
         stt = travel_status(ctx)
     except Exception as e:  # noqa: BLE001
-        rec["last_msg"] = "读取状态失败：%s" % short(e, 120)
+        rec["error_kind"] = "transient"
+        rec["last_msg"] = _clean_travel_text("读取状态失败：%s" % short(e, 120))
         rec["last_at"] = now
         return rec["last_msg"]
     if not stt.get("ok"):
-        rec["last_msg"] = "读取状态失败：%s" % (stt.get("error") or "未知错误")
+        raw_err = stt.get("error") or "未知错误"
+        is_auth = stt.get("http") in (401, 403) or _travel_msg_is_auth(raw_err)
+        rec["error_kind"] = "auth" if is_auth else "transient"
+        rec["last_msg"] = _clean_travel_text("读取状态失败：%s" % raw_err)
         rec["last_at"] = now
         return rec["last_msg"]
 
@@ -3225,6 +3328,7 @@ def _travel_auto_account(st, t, now, today):
         return ca
 
     state = stt.get("state")
+    rec["error_kind"] = None
     if state == "traveling":
         ca = _set_pending(stt)
         rec["departed_day"] = today
@@ -3243,7 +3347,7 @@ def _travel_auto_account(st, t, now, today):
             st["last_claim"] = {"at": now, "name": label, "report": rec["last_msg"]}
             _daemon_log("travel auto claim ok [%s]: %s" % (label, rec["last_msg"]))
         else:
-            rec["last_msg"] = "领取未成功，稍后重试：%s" % (out.get("report") or out.get("result") or "")
+            rec["last_msg"] = "领取未成功，稍后重试：%s" % _clean_travel_text(out.get("report") or out.get("result") or "")
         rec["last_at"] = now
         return rec["last_msg"]
     if stt.get("daily_limit_reached"):
@@ -3255,7 +3359,8 @@ def _travel_auto_account(st, t, now, today):
     try:
         out = travel_depart(ctx)
     except Exception as e:  # noqa: BLE001
-        rec["last_msg"] = "派出失败：%s" % short(e, 120)
+        rec["error_kind"] = "transient"
+        rec["last_msg"] = _clean_travel_text("派出失败：%s" % short(e, 120))
         rec["last_at"] = now
         return rec["last_msg"]
     res = out.get("result")
@@ -3286,7 +3391,17 @@ def _travel_auto_account(st, t, now, today):
         return rec["last_msg"]
     if res in ("TRAVEL_DAILY_LIMIT", "TRAVEL_SKIPPED"):
         rec["departed_day"] = today
-    rec["last_msg"] = out.get("report") or res or "未派出"
+        rec["error_kind"] = None
+    else:
+        raw_out = _clean_travel_text(out.get("report") or res or "未派出")
+        cls = _classify_depart_error(raw_out)
+        if _travel_msg_is_auth(raw_out):
+            rec["error_kind"] = "auth"
+        elif cls in ("no-buddy", "location-unavailable"):
+            rec["error_kind"] = "config"
+        else:
+            rec["error_kind"] = "transient"
+    rec["last_msg"] = _clean_travel_text(out.get("report") or res or "未派出")
     rec["last_at"] = now
     return rec["last_msg"]
 
@@ -3297,31 +3412,31 @@ def _travel_auto_daily_run(st, trigger, today, now, only_uids=None, do_checkin=T
     if not do_checkin:
         checkin_note = "自动签到已关闭"
         daily["checkin_ok"] = True
-    if do_checkin and (trigger in ("startup", "scheduled") or (trigger == "retry" and not daily.get("checkin_ok"))):
-        rc = 1
+    if do_checkin and (trigger in ("startup", "scheduled") or (trigger in ("retry", "startup_retry") and not daily.get("checkin_ok"))):
         try:
-            rc = main(["checkin", "--all", "--silent"])
+            _travel_auto_run_checkin(st, today)
+            checkin_note = daily.get("checkin") or "签到完成"
         except Exception as e:  # noqa: BLE001
             _daemon_log("travel auto checkin error: %s: %s" % (type(e).__name__, e))
-        checkin_note = "签到" + ("完成" if rc == 0 else "异常(rc=%s)" % rc)
-        daily["checkin_ok"] = (rc == 0)
-        daily["checkin"] = checkin_note
-        _daemon_log("travel auto %s checkin rc=%s" % (trigger, rc))
-    summary = []
+            checkin_note = "签到异常：%s" % _clean_travel_text(short(e, 80))
+            daily["checkin"] = checkin_note
+            daily["checkin_ok"] = False
     failed = []
     pending_after = []
     for t in (_travel_targets() if do_travel else []):
         if only_uids is not None and t["uid"] not in only_uids:
             continue
-        label = t.get("name") or t.get("nickname") or "当前登录"
         try:
-            msg = _travel_auto_account(st, t, now, today)
+            _travel_auto_account(st, t, now, today)
         except Exception as e:  # noqa: BLE001
             msg = "异常：%s" % short(e, 120)
+            rec_err = st["accounts"].setdefault(t["uid"], {})
+            rec_err["last_msg"] = _clean_travel_text(msg)
+            rec_err["last_at"] = now
             _daemon_log("travel auto account error: %s: %s" % (type(e).__name__, e))
-        summary.append("%s：%s" % (label, msg))
         rec = st["accounts"].get(t["uid"]) or {}
-        if rec.get("departed_day") != today and not isinstance(rec.get("pending"), dict):
+        if (rec.get("departed_day") != today and not isinstance(rec.get("pending"), dict)
+                and rec.get("error_kind") not in ("auth", "config")):
             failed.append(t["uid"])
         elif isinstance(rec.get("pending"), dict) and rec.get("departed_day") != today:
             # 跨天待领取还没到领取点：等领取成功后，再用当天名额补一次派出
@@ -3334,21 +3449,37 @@ def _travel_auto_daily_run(st, trigger, today, now, only_uids=None, do_checkin=T
     daily["last_trigger"] = trigger
     daily["last_at"] = now
     daily["checkin"] = checkin_note
-    daily["summary"] = "；".join(summary) if summary else checkin_note
     if daily.get("run_today") == today:
         daily.pop("run_today", None)
-    retry_uids = (list(failed) + [
-        t["uid"] for t in _travel_targets()
-        if (lambda r: isinstance(r.get("pending"), dict) and r.get("departed_day") != today)(st["accounts"].get(t["uid"]) or {})
-    ]) if do_travel else []
-    if retry_uids:
-        next_retry = now + TRAVEL_DAILY_RETRY_MIN * 60
-        if pending_after:
-            next_retry = min(next_retry, min(pending_after)) if failed else min(pending_after)
-        cnt = int(daily.get("retry_count") or 0) + (1 if trigger == "retry" and failed else 0)
-        if cnt < TRAVEL_DAILY_RETRY_MAX:
+    all_uids = [t["uid"] for t in _travel_targets()]
+    scoped_uids = set(str(u) for u in only_uids) if only_uids is not None else set(all_uids)
+    retry_set = set(failed)
+    for uid in all_uids:
+        r = st["accounts"].get(uid) or {}
+        if isinstance(r.get("pending"), dict) and r.get("departed_day") != today and (only_uids is None or uid in scoped_uids):
+            # 跨天待领取账号：到领取点后需再醒一次补当天名额
+            retry_set.add(uid)
+    for prev_uid in list(daily.get("retry_uids") or []):
+        uid_s = str(prev_uid)
+        r = st["accounts"].get(uid_s) or {}
+        if uid_s not in retry_set and (only_uids is not None and uid_s not in scoped_uids):
+            if r.get("departed_day") != today and r.get("error_kind") not in ("auth", "config"):
+                # 部分重试时保留未参与本轮且仍需重试的既有待重试账号
+                retry_set.add(uid_s)
+    retry_uids = [uid for uid in all_uids if uid in retry_set] if do_travel else []
+    need_checkin_retry = bool(do_checkin and not daily.get("checkin_ok"))
+    if retry_uids or need_checkin_retry:
+        if trigger == "startup_retry":
+            cnt = 0
+        else:
+            cnt = int(daily.get("retry_count") or 0) + (1 if trigger == "retry" else 0)
+        if cnt < TRAVEL_DAILY_ATTEMPT_CAP:
             daily["retry_uids"] = retry_uids
             daily["retry_count"] = cnt
+            interval = TRAVEL_DAILY_RETRY_MIN * 60 if cnt <= TRAVEL_DAILY_RETRY_MAX else TRAVEL_DAILY_LATE_RETRY_SEC
+            next_retry = now + interval
+            if pending_after:
+                next_retry = min(next_retry, min(pending_after))
             daily["next_retry"] = next_retry
         else:
             daily.pop("retry_uids", None)
@@ -3358,7 +3489,44 @@ def _travel_auto_daily_run(st, trigger, today, now, only_uids=None, do_checkin=T
         daily.pop("retry_uids", None)
         daily.pop("next_retry", None)
         daily["retry_count"] = 0
+    daily["summary"] = _travel_auto_build_summary(st, today, do_checkin, do_travel, checkin_note)
     _daemon_log("travel auto daily run (%s): %s" % (trigger, daily.get("summary") or ""))
+
+
+def _travel_auto_build_summary(st, today, do_checkin, do_travel, checkin_note=""):
+    """按所有目标账号当前最新 last_msg 重建摘要：部分重试不丢已完成账号，领取后也不残留早上的旧报错。"""
+    if not do_travel:
+        return checkin_note or ("签到" + ("完成" if st["daily"].get("checkin_ok") else "未完成"))
+    parts = []
+    for t in _travel_targets():
+        rec_t = st["accounts"].get(t["uid"]) or {}
+        lbl = t.get("name") or t.get("nickname") or "当前登录"
+        lm = rec_t.get("last_msg") or ("今日已处理" if rec_t.get("departed_day") == today else "暂未处理")
+        parts.append("%s：%s" % (lbl, _clean_travel_text(lm)))
+    text = "；".join(parts)
+    if do_checkin and st["daily"].get("checkin_ok") is False:
+        text = "自动签到未完成；" + (text or "")
+    if not text:
+        text = checkin_note or "暂无旅行记录"
+    return text[:400]
+
+
+def _travel_auto_sanitize_state(st):
+    """读取状态时为历史遗留的 HTML 报错做清洗；返回是否有字段被改写。"""
+    changed = False
+    for rec in st.get("accounts", {}).values():
+        if isinstance(rec, dict) and rec.get("last_msg"):
+            clean = _clean_travel_text(rec["last_msg"])
+            if clean != rec["last_msg"]:
+                rec["last_msg"] = clean
+                changed = True
+    daily = st.get("daily")
+    if isinstance(daily, dict) and daily.get("summary"):
+        clean_s = _clean_travel_text(daily["summary"])
+        if clean_s != daily["summary"]:
+            daily["summary"] = clean_s
+            changed = True
+    return changed
 
 
 def _travel_auto_tick(cfg=None, now=None, startup=False, save=True):
@@ -3368,7 +3536,9 @@ def _travel_auto_tick(cfg=None, now=None, startup=False, save=True):
         cfg = load_config()
     today = datetime.fromtimestamp(now).strftime("%Y-%m-%d")
     st = load_travel_auto_state()
-    changed = _travel_auto_claim_pending(st, now)
+    changed = _travel_auto_sanitize_state(st)
+    if _travel_auto_claim_pending(st, now):
+        changed = True
     daily = st["daily"]
     want_checkin = bool(cfg.get("auto_checkin", True))
     want_travel = bool(cfg.get("travel_auto_enabled", True))
@@ -3377,11 +3547,23 @@ def _travel_auto_tick(cfg=None, now=None, startup=False, save=True):
     sched_ts = datetime.fromtimestamp(now).replace(hour=h, minute=mi, second=0, microsecond=0).timestamp()
     trigger = ""
     only = None
+    todo_uids = []
+    if want_travel:
+        for t in _travel_targets():
+            rec_t = st["accounts"].get(t["uid"]) or {}
+            if rec_t.get("departed_day") != today and not isinstance(rec_t.get("pending"), dict):
+                todo_uids.append(t["uid"])
+    checkin_pending = bool(want_checkin and daily.get("run_day") == today and not daily.get("checkin_ok"))
+    has_unfinished = bool(todo_uids or checkin_pending or daily.get("retry_uids"))
     if daily.get("run_day") != today and (startup or now >= sched_ts):
         trigger = "startup" if startup else "scheduled"
-    elif want_travel and daily.get("run_day") == today and daily.get("retry_uids") and now >= float(daily.get("next_retry") or 0):
+    elif daily.get("run_day") == today and startup and has_unfinished and (want_checkin or want_travel):
+        # 守护进程重启视为一次新的登录后值守起点：只补跑当天尚未完成的账号与未完成签到，已完成的账号零网络请求
+        trigger = "startup_retry"
+        only = set(str(u) for u in (todo_uids or daily.get("retry_uids") or [])) if want_travel else None
+    elif daily.get("run_day") == today and (daily.get("retry_uids") or checkin_pending) and now >= float(daily.get("next_retry") or 0):
         trigger = "retry"
-        only = set(str(u) for u in daily.get("retry_uids") or [])
+        only = set(str(u) for u in daily.get("retry_uids") or []) if want_travel else None
     if trigger:
         if not want_checkin and not want_travel:
             daily["run_day"] = today
@@ -3394,6 +3576,8 @@ def _travel_auto_tick(cfg=None, now=None, startup=False, save=True):
         else:
             _travel_auto_daily_run(st, trigger, today, now, only, do_checkin=want_checkin, do_travel=want_travel)
         changed = True
+    elif changed and want_travel and daily.get("summary"):
+        daily["summary"] = _travel_auto_build_summary(st, today, want_checkin, want_travel, daily.get("checkin") or "")
     if changed and save:
         save_travel_auto_state(st)
     return st
@@ -3417,6 +3601,14 @@ def travel_auto_public():
             })
     pending.sort(key=lambda x: x.get("claim_after") or 0)
     daily = st.get("daily") or {}
+    last_summary = daily.get("summary") or ""
+    if last_summary and bool(cfg.get("travel_auto_enabled", True)) and st.get("accounts"):
+        last_summary = _travel_auto_build_summary(
+            st, datetime.now().strftime("%Y-%m-%d"),
+            bool(cfg.get("auto_checkin", True)), True, daily.get("checkin") or "",
+        )
+    else:
+        last_summary = _clean_travel_text(last_summary)
     return {
         "enabled": bool(cfg.get("travel_auto_enabled", True)),
         "builtin": True,
@@ -3427,7 +3619,7 @@ def travel_auto_public():
         "run_day": daily.get("run_day") or "",
         "last_trigger": daily.get("last_trigger") or "",
         "last_at": daily.get("last_at") or 0,
-        "last_summary": daily.get("summary") or "",
+        "last_summary": last_summary,
         "last_claim": st.get("last_claim") or None,
         "checked_at": now,
     }
@@ -9859,6 +10051,53 @@ def _save_relay_auto_state(status, message, extra=None):
     return st
 
 
+DAEMON_HEARTBEAT_STALE_SEC = 240.0
+
+
+def _daemon_heartbeat_path():
+    return os.path.join(logs_dir(), "daemon-heartbeat.json")
+
+
+def _daemon_write_heartbeat(force=False):
+    """写守护进程心跳（距上次写入 <40 秒且未要求强写时跳过，避免频繁落盘）。"""
+    try:
+        now = time.time()
+        p = _daemon_heartbeat_path()
+        prev = read_json(p, None)
+        if not force and isinstance(prev, dict) and prev.get("pid") == os.getpid():
+            if now - float(prev.get("ts") or 0) < 40.0:
+                return False
+        write_json_atomic(p, {"pid": os.getpid(), "ts": now, "at": now_iso()})
+        return True
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _daemon_status():
+    """区分守护进程「运行中且心跳新鲜 / 进程在但疑似卡住 / 未运行」。兼容无心跳文件的旧守护进程。"""
+    pid = _daemon_pid()
+    alive = bool(pid and _pid_alive(pid))
+    hb = read_json(_daemon_heartbeat_path(), None)
+    hb_ts = 0.0
+    hb_at = None
+    if isinstance(hb, dict) and pid and hb.get("pid") == pid:
+        try:
+            hb_ts = float(hb.get("ts") or 0)
+        except (TypeError, ValueError):
+            hb_ts = 0.0
+        hb_at = hb.get("at")
+    age = (time.time() - hb_ts) if hb_ts > 0 else None
+    stale = bool(alive and hb_ts > 0 and (age is None or age > DAEMON_HEARTBEAT_STALE_SEC))
+    return {
+        "running": alive,
+        "healthy": bool(alive and not stale),
+        "stuck": stale,
+        "pid": pid if alive else None,
+        "heartbeat_at": hb_at if hb_ts > 0 else None,
+        "heartbeat_age_sec": round(age, 1) if age is not None else None,
+    }
+
+
 def _daemon_running_simple():
     """只读 daemon.pid 判断守护进程是否在跑（不调用 schtasks，避免外部命令与黑名单开销）。"""
     pid = _daemon_pid()
@@ -10188,17 +10427,26 @@ def cmd_relay_auto(args):
     cfg = load_config()
     last_st = load_relay_auto_state()
     if state == "status":
-        running = _daemon_running_simple()
+        ds = _daemon_status()
+        running = bool(ds.get("healthy"))
         st_txt = ("已开启" if cfg.get("relay_auto") else "未开启")
-        report = "自动接力：%s（余额 ≤ %s 分时触发，每 %s 分钟检查一次）；后台守护进程%s。%s" % (
+        daemon_txt = (
+            "后台守护进程疑似卡住（超过 4 分钟未更新心跳）" if ds.get("stuck")
+            else ("后台守护进程运行中" if ds.get("running") else "后台守护进程未运行")
+        )
+        last_txt = (
+            "最近检查（%s）：%s" % (str(last_st.get("at") or "")[5:16].replace("T", " "), last_st.get("message"))
+            if last_st.get("message") else "开启后首次检查约在 1 分钟后进行"
+        )
+        report = "自动接力：%s（余额 ≤ %s 分时触发，每 %s 分钟检查一次）；%s。%s" % (
             st_txt, _fmt_credit(cfg.get("relay_threshold")), cfg.get("relay_every_min"),
-            "运行中" if running else "未运行",
-            ("最近一次记录：" + str(last_st.get("message"))) if last_st.get("message") else "",
+            daemon_txt, last_txt,
         )
         return emit({
             "ok": True, "relay_auto": bool(cfg.get("relay_auto")),
             "threshold": cfg.get("relay_threshold"), "every_min": cfg.get("relay_every_min"),
-            "daemon_running": running, "first_check_delay_sec": 60, "last_state": last_st,
+            "daemon_running": running, "daemon_healthy": bool(ds.get("healthy")),
+            "daemon_status": ds, "first_check_delay_sec": 60, "last_state": last_st,
             "report": report,
         })
     if state == "off":
@@ -10249,6 +10497,11 @@ def _auto_relay_step(threshold):
     credits = fetch_credits_snapshot(ctx)
     total = float(credits.get("total") or 0)
     if total > threshold:
+        _save_relay_auto_state(
+            "ok",
+            "当前余额 %s 分高于阈值 %s 分，暂无需接力" % (_fmt_credit(total), _fmt_credit(threshold)),
+            {"balance": total, "threshold": threshold},
+        )
         return None
 
     # 临时接管保护期：自动值守让位不切号；检查异常时保守跳过本次（绝不误切号）
@@ -10439,17 +10692,20 @@ def _decode_console_bytes(b):
 
 
 def _schtasks(args_list):
-    """调用 schtasks；在受限环境下被安全策略拒绝时返回失败而不是抛出。"""
+    """调用 schtasks（带 15 秒超时）；被安全策略拒绝/超时/程序缺失时返回非零与错误文本，绝不抛出。"""
     try:
         proc = subprocess.run(
             ["schtasks"] + args_list,
             capture_output=True,
+            timeout=15,
             creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
             check=False,
         )
         return _Proc(proc.returncode, _decode_console_bytes(proc.stdout), _decode_console_bytes(proc.stderr))
+    except subprocess.TimeoutExpired:
+        return _Proc(124, "", "schtasks query timed out")
     except OSError as e:
-        return _Proc(1, "", str(e))
+        return _Proc(127, "", str(e))
 
 
 def _startup_dir():
@@ -10550,50 +10806,50 @@ AUTOSTART_TASK_NAMES = ("WorkBuddyToolbox-Daemon", "WorkBuddyToolbox-AutoCheckin
 
 
 def _autostart_state():
+    """兼容旧调用方的自启状态字典；与 _autostart_status_real 同源，schtasks 查询受限时 installed 为 None 而非 False。"""
     if os.name != "nt":
         return {
-            "installed": False, "backend": "none", "task": TASK_NAME, "task_detail": {},
-            "tasks": [], "startup_script": None, "daemon_running": False, "daemon_pid": None,
+            "installed": False, "enabled": False, "available": False, "backend": "none", "task": TASK_NAME,
+            "task_detail": {}, "tasks": [], "startup_script": None, "daemon_running": False, "daemon_pid": None,
+            "travel_time": "08:00", "summary": "开机自启计划任务开关仅支持 Windows 系统",
         }
-    installed_tasks = []
-    primary_detail = {}
-    for name in AUTOSTART_TASK_NAMES:
-        proc = _schtasks(["/Query", "/TN", name, "/FO", "LIST", "/V"])
-        if proc.returncode != 0:
-            continue
-        installed_tasks.append(name)
-        if not primary_detail or name == "WorkBuddyToolbox-Daemon":
-            primary_detail = {}
-            for line in (proc.stdout or "").splitlines():
-                m = re.match(r"^\s*([^:：]+?)\s*[:：]\s*(.*)$", line)
-                if not m:
-                    continue
-                k, v = m.group(1).strip(), m.group(2).strip()
-                for key in ("Status", "Next Run Time", "Last Run Time", "Last Result", "Task To Run",
-                            "状态", "下次运行时间", "上次运行时间", "上次结果", "要运行的任务", "任务"):
-                    if k.casefold() == key.casefold():
-                        primary_detail[key] = v
-    task_installed = bool(installed_tasks)
-    primary_task = installed_tasks[0] if installed_tasks else TASK_NAME
+    real = _autostart_cached(force=False)
+    avail = bool(real.get("available"))
+    core_installed = real.get("installed")
+    installed_tasks = [t["name"] for t in (real.get("tasks") or []) if t.get("exists") is True]
     startup_exists = os.path.isfile(_startup_script_path())
+    ds = _daemon_status()
     pid = _daemon_pid()
-    daemon_running = bool(pid and _pid_alive(pid))
-    backend = "task" if task_installed else ("startup" if startup_exists else "none")
+    task_installed = bool(core_installed)
+    primary_task = "WorkBuddyToolbox-Daemon" if "WorkBuddyToolbox-Daemon" in installed_tasks else (
+        installed_tasks[0] if installed_tasks else TASK_NAME
+    )
+    primary_detail = {}
     try:
         cfg = load_config()
         travel_time = norm_hhmm(cfg.get("travel_time"), "08:00")
     except Exception:  # noqa: BLE001
         travel_time = "08:00"
+    if task_installed:
+        backend = "task"
+    elif startup_exists:
+        backend = "startup"
+    else:
+        backend = "none" if avail else "unknown"
+    installed = (bool(core_installed) or startup_exists) if avail else (True if startup_exists else None)
     return {
-        "installed": task_installed or startup_exists,
+        "installed": installed,
+        "enabled": real.get("enabled") if avail else None,
+        "available": avail,
         "backend": backend,
         "task": primary_task,
         "task_detail": primary_detail,
         "tasks": installed_tasks,
         "travel_time": travel_time,
         "startup_script": _startup_script_path() if startup_exists else None,
-        "daemon_running": daemon_running,
-        "daemon_pid": pid if daemon_running else None,
+        "daemon_running": bool(ds.get("healthy")),
+        "daemon_pid": pid if pid and ds.get("running") else None,
+        "summary": real.get("summary") or "",
     }
 
 
@@ -10623,30 +10879,37 @@ def cmd_autostart(args):
     if args.action == "status":
         fresh = _autostart_status_real()
         _autostart_store_cache(fresh)
-        core_tasks = [t for t in (fresh.get("tasks") or []) if t.get("name") in _AUTOSTART_CORE_TASKS]
-        core_installed = bool(core_tasks) and all(t.get("exists") for t in core_tasks)
-        enabled = bool(fresh.get("enabled"))
+        avail = bool(fresh.get("available"))
+        core_installed = fresh.get("installed")
+        enabled = fresh.get("enabled") if avail else None
+        ds = _daemon_status()
         pid = _daemon_pid()
-        daemon_running = bool(pid and _pid_alive(pid))
         legacy_present = [
             t["name"] for t in (fresh.get("tasks") or [])
-            if t.get("name") not in _AUTOSTART_CORE_TASKS and t.get("exists")
+            if t.get("name") not in _AUTOSTART_CORE_TASKS and t.get("exists") is True
         ]
+        startup_exists = os.path.isfile(_startup_script_path())
+        backend = fresh.get("backend") or ("task" if core_installed else ("legacy" if legacy_present or startup_exists else ("none" if avail else "unknown")))
+        report = fresh.get("summary") or ""
+        if ds.get("stuck"):
+            report += "；注意：后台守护进程疑似卡住（超过 4 分钟未更新心跳）"
         return emit({
             "ok": True,
-            "installed": bool(enabled),
+            "installed": core_installed,
             "enabled": enabled,
             "core_tasks_installed": core_installed,
-            "available": bool(fresh.get("available")),
-            "backend": "task" if core_installed else ("legacy" if legacy_present or os.path.isfile(_startup_script_path()) else "none"),
+            "available": avail,
+            "backend": backend,
             "task": "WorkBuddyToolbox-Web / WorkBuddyToolbox-Daemon",
             "tasks": fresh.get("tasks") or [],
-            "summary": fresh.get("summary") or "",
-            "report": fresh.get("summary") or "",
+            "summary": report,
+            "report": report,
             "legacy_tasks_present": legacy_present,
-            "startup_script": _startup_script_path() if os.path.isfile(_startup_script_path()) else None,
-            "daemon_running": daemon_running,
-            "daemon_pid": pid if daemon_running else None,
+            "startup_script": _startup_script_path() if startup_exists else None,
+            "daemon_running": bool(ds.get("healthy")),
+            "daemon_healthy": bool(ds.get("healthy")),
+            "daemon_status": ds,
+            "daemon_pid": pid if pid and ds.get("running") else None,
             "pythonw": _pythonw_path(),
         })
     if args.action == "uninstall":
@@ -10736,6 +10999,7 @@ def cmd_daemon(args):
     if lock is None:
         return 0  # 已有实例在运行
     _daemon_log("daemon started pid=%s" % os.getpid())
+    _daemon_write_heartbeat(force=True)
     delay = max(0.0, float(getattr(args, "delay", 45.0)))
     if delay:
         time.sleep(delay)
@@ -10781,6 +11045,7 @@ def cmd_daemon(args):
                 _daemon_log("share auto fill tick error: %s: %s" % (type(e).__name__, e))
         except Exception as e:  # noqa: BLE001
             _daemon_log("daemon loop error: %s: %s" % (type(e).__name__, e))
+        _daemon_write_heartbeat()
         time.sleep(20)
 
 
@@ -11179,7 +11444,10 @@ h1{font-size:20px;font-weight:600;margin:0;letter-spacing:.2px;line-height:1.3}
       usageMeta = "Tokens " + compact(u.totals.tokens_total) + " · " + (u.totals.model_records || 0) + " 次模型调用";
     }
     var autoVal, autoMeta;
-    if (au.installed) {
+    if (au.available === false) {
+      autoVal = "状态未知";
+      autoMeta = au.summary || "开机自启查询受限（不代表未安装）";
+    } else if (au.enabled !== undefined && au.enabled !== null ? au.enabled : au.installed) {
       autoVal = "已开启";
       autoMeta = au.backend === "task" ? "Windows 计划任务 · 登录后与每日 " + (au.travel_time || "08:00") + " 自动签到、派猫猫" : (au.daemon_running ? "登录自动启动 · 守护进程运行中" : "登录 Windows 后自动启动");
     } else { autoVal = "未开启"; autoMeta = "可在对话中安装开机自启，或点面板里的签到按钮"; }
@@ -11736,11 +12004,14 @@ def _build_ui_state(days=7, force_remote=False):
     except Exception:  # noqa: BLE001
         data["travel_auto"] = None
     try:
+        ds = _daemon_status()
         data["relay_auto_state"] = load_relay_auto_state()
-        data["relay_auto_daemon"] = _daemon_running_simple()
+        data["relay_auto_daemon"] = bool(ds.get("healthy"))
+        data["daemon_status"] = ds
     except Exception:  # noqa: BLE001
         data["relay_auto_state"] = {}
         data["relay_auto_daemon"] = False
+        data["daemon_status"] = {"running": False, "healthy": False, "stuck": False}
     data["version"] = VERSION
     data["days"] = data.get("days") or days
     try:
@@ -11788,7 +12059,7 @@ def _build_ui_state(days=7, force_remote=False):
     except Exception as e:  # noqa: BLE001
         _ui_log("autostart in ui_state failed: %s" % short(e))
         data["autostart"] = {
-            "enabled": False, "available": False,
+            "enabled": None, "installed": None, "available": False,
             "summary": "开机自启状态读取失败，请稍后重试", "tasks": [],
         }
     try:
@@ -11808,7 +12079,29 @@ _AUTOSTART_ALL_TASKS = ("WorkBuddyToolbox-Web", "WorkBuddyToolbox-Daemon", "Work
 
 
 def _autostart_fallback(msg="开机自启状态暂不可用"):
-    return {"enabled": False, "available": False, "summary": msg, "tasks": []}
+    return {"enabled": None, "installed": None, "available": False, "backend": "unknown", "summary": msg, "tasks": []}
+
+
+def _schtasks_task_missing(blob_text):
+    """仅在 schtasks 明确报告「找不到指定任务/文件」时判定任务不存在。
+
+    沙箱拦截（黑名单/安全策略）、权限拒绝、计划任务服务异常等非零退出码都不是「未安装」，必须返回 False 交给调用方标记为状态未知。
+    """
+    low = (blob_text or "").lower()
+    if not low:
+        return False
+    for marker in (
+        "cannot find the file specified",
+        "does not exist in the system",
+        "系统找不到指定的文件",
+        "找不到指定的文件",
+        "找不到指定任务",
+    ):
+        if marker in low:
+            return True
+    if ("the specified task name" in low and "does not exist" in low) or ("指定的任务名称" in low and "不存在" in low):
+        return True
+    return False
 
 
 def _parse_task_enabled_from_xml(xml_text):
@@ -11866,8 +12159,7 @@ def _autostart_status_real():
     if os.name != "nt":
         return _autostart_fallback("开机自启计划任务开关仅支持 Windows 系统")
     tasks = []
-    available = True
-    denied_kw = ("拒绝访问", "access is denied", "access denied", "permission denied", "0x80070005")
+    legacy_unknown = False
 
     def _query_one(name):
         try:
@@ -11884,28 +12176,33 @@ def _autostart_status_real():
     except Exception:  # noqa: BLE001
         results = [_query_one(n) for n in names]
     for name, proc, runner, exc in results:
+        is_core = name in _AUTOSTART_CORE_TASKS
         if exc is not None:
             _ui_log("autostart query exception for %s: %s" % (name, short(exc)))
-            available = False
-            tasks.append({"name": name, "exists": False, "enabled": False})
+            if not is_core:
+                legacy_unknown = True
+            tasks.append({"name": name, "exists": None, "enabled": None})
             continue
         rc = getattr(proc, "returncode", 1)
         out = (getattr(proc, "stdout", "") or "")
         err = (getattr(proc, "stderr", "") or "")
         blob_l = (out + "\n" + err).lower()
-        if any(k in blob_l for k in denied_kw):
-            available = False
         if rc != 0:
-            tasks.append({"name": name, "exists": False, "enabled": False})
+            if _schtasks_task_missing(blob_l):
+                # 只有明确「找不到指定文件/任务」才是真的未安装
+                tasks.append({"name": name, "exists": False, "enabled": False})
+            else:
+                # 沙箱黑名单拦截、权限拒绝、服务异常或超时：一律记为未知，绝不谎报未安装
+                _ui_log("autostart query unverified for %s (rc=%s): %s" % (name, rc, short((err or out), 200)))
+                if not is_core:
+                    legacy_unknown = True
+                tasks.append({"name": name, "exists": None, "enabled": None})
             continue
         enabled = _parse_task_enabled_from_xml(out)
         if enabled is None and callable(runner):
             try:
                 p2 = runner(["/Query", "/TN", name, "/FO", "LIST", "/V"])
                 out2 = (getattr(p2, "stdout", "") or "")
-                blob2 = (out2 + "\n" + (getattr(p2, "stderr", "") or "")).lower()
-                if any(k in blob2 for k in denied_kw):
-                    available = False
                 if getattr(p2, "returncode", 1) == 0:
                     enabled = _parse_task_enabled_from_list(out2)
                     if enabled is None:
@@ -11913,23 +12210,70 @@ def _autostart_status_real():
             except Exception as e2:  # noqa: BLE001
                 _ui_log("autostart LIST fallback exception for %s: %s" % (name, short(e2)))
         if enabled is None:
-            # 无法确认状态时绝不谎报为已开启
-            available = False
-            enabled = False
-        tasks.append({"name": name, "exists": True, "enabled": bool(enabled)})
+            # 任务确实存在（schtasks 退出码为 0），但启用状态无法解析：exists=True、enabled=None
+            tasks.append({"name": name, "exists": True, "enabled": None})
+        else:
+            tasks.append({"name": name, "exists": True, "enabled": bool(enabled)})
 
-    core_map = {t["name"]: t for t in tasks if t["name"] in _AUTOSTART_CORE_TASKS}
-    enabled = bool(core_map) and all(t["exists"] and t["enabled"] for t in core_map.values())
-    any_core_exists = any(t["exists"] for t in core_map.values())
-    if not available:
-        summary = "暂时无法读取开机自启状态（系统查询被拒绝或不可用）"
+    core_list = [t for t in tasks if t["name"] in _AUTOSTART_CORE_TASKS]
+    core_unknown = (not core_list) or any(t["exists"] is None or t["enabled"] is None for t in core_list)
+    available = not core_unknown
+    core_map = {t["name"]: t for t in core_list}
+    any_core_exists = any(t["exists"] is True for t in core_list)
+    if core_unknown:
+        enabled = None
+        if any(t["exists"] is None for t in core_list):
+            core_installed = None
+        else:
+            core_installed = bool(core_map) and all(t["exists"] is True for t in core_list)
+    else:
+        core_installed = bool(core_map) and all(t["exists"] is True for t in core_list)
+        enabled = bool(core_installed and all(t["enabled"] is True for t in core_list))
+
+    try:
+        travel_time = norm_hhmm(load_config().get("travel_time"), "08:00")
+    except Exception:  # noqa: BLE001
+        travel_time = "08:00"
+    try:
+        ds = _daemon_status()
+    except Exception:  # noqa: BLE001
+        ds = {"running": False, "healthy": False}
+
+    legacy_present = [t["name"] for t in tasks if t["name"] not in _AUTOSTART_CORE_TASKS and t.get("exists") is True]
+    startup_exists = os.path.isfile(_startup_script_path())
+    if core_installed is True:
+        backend = "task"
+    elif legacy_present:
+        backend = "legacy"
+    elif startup_exists:
+        backend = "startup"
+    else:
+        backend = "none" if not core_unknown else "unknown"
+
+    if core_unknown:
+        if core_installed is True:
+            summary = "已安装自启任务，但暂时无法确认启用状态（计划任务查询受限）"
+        else:
+            summary = "暂时无法读取开机自启状态（系统查询被拒绝或受限，不代表未安装）"
     elif enabled:
         summary = "已开启：登录 Windows 后自动启动工具箱服务（Web 控制台 + 后台守护）"
     elif any_core_exists:
         summary = "已关闭：当前运行不受影响，下次重启电脑后不会自动启动"
     else:
         summary = "未安装：未找到工具箱常驻计划任务，可先运行 autostart install 安装"
-    return {"enabled": enabled, "available": available, "summary": summary, "tasks": tasks}
+
+    return {
+        "enabled": enabled,
+        "installed": core_installed,
+        "available": available,
+        "backend": backend,
+        "summary": summary,
+        "tasks": tasks,
+        "travel_time": travel_time,
+        "daemon_running": bool(ds.get("healthy")),
+        "legacy_tasks_present": legacy_present,
+        "legacy_unknown": legacy_unknown,
+    }
 
 
 def _autostart_invalidate_cache():
@@ -12087,7 +12431,10 @@ def _ui_autostart_set(payload):
         fresh = _autostart_status_real()
         _autostart_store_cache(fresh)
         _invalidate_state_cache()
-        # 如实校验结果：开关目标状态与系统真实状态不一致时如实报错，绝不假报成功
+        # 如实校验结果：开关目标状态与系统真实状态不一致时如实报错，绝不假报成功；查询不到状态时如实说明未确认
+        if fresh.get("enabled") is None or not fresh.get("available"):
+            msg = "%s指令已执行，但暂时无法读取系统自启状态确认结果（查询受限），请稍后刷新查看" % ("开启" if enable else "关闭")
+            return {"ok": False, "autostart": fresh, "error": {"code": "AUTOSTART_VERIFY_FAILED", "message": msg}}
         if enable and not fresh.get("enabled"):
             msg = "开启指令已执行，但系统检测到核心自启任务仍未全部启用，请检查计划任务权限或安全软件拦截"
             return {"ok": False, "autostart": fresh, "error": {"code": "AUTOSTART_VERIFY_FAILED", "message": msg}}
@@ -13260,6 +13607,8 @@ def _ui_handler_class():
             self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
             self.send_header("Referrer-Policy", "no-referrer")
             self.end_headers()
+            if getattr(self, "_head_only", False):
+                return
             try:
                 self.wfile.write(data)
             except (BrokenPipeError, ConnectionResetError):
@@ -13267,6 +13616,13 @@ def _ui_handler_class():
 
         def _json(self, code, obj):
             self._send(code, json.dumps(obj, ensure_ascii=False))
+
+        def do_HEAD(self):  # noqa: N802
+            self._head_only = True
+            try:
+                self.do_GET()
+            finally:
+                self._head_only = False
 
         def do_GET(self):  # noqa: N802
             if not self._host_ok():
@@ -13702,6 +14058,17 @@ def _ui_startup_script_path():
     return os.path.join(_startup_dir(), "WorkBuddyToolbox-UI.vbs")
 
 
+def _ui_autostart_flag_summary():
+    if os.name != "nt":
+        return False
+    if os.path.isfile(_ui_startup_script_path()):
+        return True
+    st = _autostart_cached(force=False)
+    if not st.get("available"):
+        return None
+    return bool(st.get("installed"))
+
+
 def cmd_ui(args):
     action = args.action
     port = int(getattr(args, "port", UI_DEFAULT_PORT) or UI_DEFAULT_PORT)
@@ -13714,7 +14081,7 @@ def cmd_ui(args):
             "url": _ui_url(port) if running else None,
             "pid": info.get("pid") if running else None,
             "port": port,
-            "autostart": (_autostart_state().get("installed") if os.name == "nt" else False) or os.path.isfile(_ui_startup_script_path()),
+            "autostart": _ui_autostart_flag_summary(),
         })
     if action == "start":
         if _ui_health(port):
@@ -13842,16 +14209,21 @@ def cmd_doctor(args):
                 problems.append(e.message)
     reg = load_registry()
     checks["accounts"] = {"bound": len(reg.get("accounts", []))}
-    # 自启状态（schtasks 在受限环境可能不可用，此时报告启动文件夹方案）
+    # 自启状态（schtasks 在受限环境可能不可用：此时如实标 available=False / installed=None，绝不误报未安装）
     if os.name == "nt":
-        st = _autostart_state()
+        st = _autostart_status_real()
         checks["autostart"] = {
-            "installed": st["installed"],
-            "backend": st["backend"],
-            "task": st.get("task") or TASK_NAME,
+            "installed": st.get("installed"),
+            "enabled": st.get("enabled"),
+            "available": bool(st.get("available")),
+            "summary": st.get("summary") or "",
+            "backend": st.get("backend") or "unknown",
+            "task": "WorkBuddyToolbox-Web / WorkBuddyToolbox-Daemon",
             "tasks": st.get("tasks") or [],
-            "daemon_running": st["daemon_running"],
+            "daemon_running": st.get("daemon_running"),
         }
+        if not st.get("available"):
+            checks["autostart"]["note"] = "当前环境无法完成 schtasks 查询（可能被沙箱/权限拦截），自启状态未知而非未安装"
     if args.online:
         try:
             ctx = load_ctx(auth_file) if auth_file else None
