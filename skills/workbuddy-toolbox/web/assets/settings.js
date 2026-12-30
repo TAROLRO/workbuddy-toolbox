@@ -672,7 +672,7 @@
   function currentVerText() {
     var st = null, b = bridge();
     try { if (b && typeof b.getState === "function") st = b.getState(); } catch (e) {}
-    var v = (st && st.version) || (st && st.data && st.data.version) || serverRenderedVer() || "1.7.0";
+    var v = (st && st.version) || (st && st.data && st.data.version) || serverRenderedVer() || "1.7.1";
     v = String(v);
     return v.charAt(0) === "v" ? v : ("v" + v);
   }
