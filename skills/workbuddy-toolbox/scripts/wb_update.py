@@ -7,6 +7,7 @@
 """
 
 import base64
+import contextlib
 import datetime
 import hashlib
 import io
@@ -16,7 +17,9 @@ import py_compile
 import re
 import shutil
 import tempfile
+import time
 import urllib.error
+import urllib.parse
 import urllib.request
 import zipfile
 
@@ -97,6 +100,51 @@ def _safe_join(root, rel):
 
 def _utc_iso_z():
     return datetime.datetime.now(datetime.timezone.utc).strftime("%Y-%m-%dT%H:%M:%SZ")
+
+
+def _normalize_version_str(v):
+    """规范化版本号字符串：去首尾空白并剥离数字前的 v/V 前缀（v1.8.0 -> 1.8.0）。"""
+    s = str(v or "").strip()
+    return re.sub(r"^[vV](?=\d)", "", s)
+
+
+def _semver_cmp(a, b):
+    """严格 SemVer 比较（兼容可选 v 前缀、缺段补 0）：返回 -1 / 0 / 1。"""
+    def _parse(v):
+        s = _normalize_version_str(v).split("+", 1)[0]
+        core, sep, pre = s.partition("-")
+        nums = []
+        for part in core.split(".")[:3]:
+            m = re.match(r"^\d+", part)
+            nums.append(int(m.group(0)) if m else 0)
+        while len(nums) < 3:
+            nums.append(0)
+        pre_parts = pre.split(".") if sep and pre else None
+        return tuple(nums), pre_parts
+
+    ca, pa = _parse(a)
+    cb, pb = _parse(b)
+    if ca != cb:
+        return -1 if ca < cb else 1
+    if pa is None and pb is None:
+        return 0
+    if pa is None:
+        return 1  # 正式版高于同主版本预发布版
+    if pb is None:
+        return -1
+    for xa, xb in zip(pa, pb):
+        if xa == xb:
+            continue
+        na = re.match(r"^[0-9]+$", xa) is not None
+        nb = re.match(r"^[0-9]+$", xb) is not None
+        if na and nb:
+            return -1 if int(xa) < int(xb) else 1
+        if na != nb:
+            return -1 if na else 1  # 数字标识符优先级低于非数字
+        return -1 if xa < xb else 1
+    if len(pa) == len(pb):
+        return 0
+    return -1 if len(pa) < len(pb) else 1
 
 
 def _atomic_write_bytes(path, data):
@@ -253,7 +301,8 @@ def _verify_staging(staging_dir, target_version, tmp_root):
             pj = json.loads(f.read() or "{}")
     except Exception as e:  # noqa: BLE001
         raise UpdateError("UPDATE_VERIFY_FAILED", "下载的 plugin.json 解析失败：%s" % e)
-    got_ver = str(pj.get("version") or "").strip()
+    got_ver = _normalize_version_str(pj.get("version"))
+    target_version = _normalize_version_str(target_version)
     if got_ver != target_version:
         raise UpdateError(
             "UPDATE_VERIFY_FAILED",
@@ -277,20 +326,29 @@ def _verify_staging(staging_dir, target_version, tmp_root):
         raise UpdateError("UPDATE_VERIFY_FAILED", "下载包的 web/index.html 缺失或内容异常（过小）")
 
 
-def _backup_existing(src_dir, staged_files, backup_root, old_version, target_version, layout="plugin"):
+def _backup_existing(src_dir, staged_files, backup_root, old_version, target_version, layout="plugin",
+                     extra_target_rels=None, files_subdir="source_files"):
     base_name = "%s_%s" % (old_version, datetime.datetime.now().strftime("%Y%m%d_%H%M%S"))
     backup_dir = os.path.join(os.path.abspath(backup_root), base_name)
     n = 0
     while os.path.exists(backup_dir):
         n += 1
         backup_dir = os.path.join(os.path.abspath(backup_root), "%s_%d" % (base_name, n))
-    files_root = os.path.join(backup_dir, "source_files")
+    files_root = os.path.join(backup_dir, files_subdir)
     os.makedirs(files_root, exist_ok=True)
     backed = {}
+    trels = []
+    seen = set()
     for rel in staged_files:
         trel = _target_rel(rel, layout)
-        if not trel:
-            continue
+        if trel and trel not in seen:
+            seen.add(trel)
+            trels.append(trel)
+    for trel in extra_target_rels or ():
+        if trel and trel not in seen:
+            seen.add(trel)
+            trels.append(trel)
+    for trel in trels:
         dst = _safe_join(src_dir, trel)
         if os.path.isfile(dst):
             bpath = _safe_join(files_root, trel)
@@ -308,21 +366,74 @@ def _backup_existing(src_dir, staged_files, backup_root, old_version, target_ver
     return backup_dir, backed
 
 
-def _rollback_source(src_dir, applied, backed):
+def _backup_paths_for_rollback(root_dir, trels, backup_dir, subdir="extra_files"):
+    """备份 root_dir 下指定相对路径（存在的复制到备份目录，不存在的记 None 供回滚删除新建文件）。
+
+    返回 [(dst_abs, backup_abs_or_None), ...]，用于回滚 root_dir 之外或已存在缓存目录内的覆盖文件。
+    """
+    items = []
+    seen = set()
+    for trel in trels:
+        if not trel or trel in seen:
+            continue
+        seen.add(trel)
+        dst = _safe_join(root_dir, trel)
+        bpath = None
+        if os.path.isfile(dst):
+            bpath = _safe_join(os.path.join(os.path.abspath(backup_dir), subdir), trel)
+            os.makedirs(os.path.dirname(bpath), exist_ok=True)
+            shutil.copy2(dst, bpath)
+        items.append((dst, bpath))
+    return items
+
+
+def _rollback_extra_paths(items):
+    """按 [(dst_abs, bpath_or_None), ...] 回滚文件，返回失败明细列表（空列表表示全部恢复成功）。"""
+    failures = []
+    for dst, bpath in reversed(list(items or ())):
+        try:
+            if bpath:
+                with open(bpath, "rb") as bf:
+                    data = bf.read()
+                _atomic_write_bytes(dst, data)
+            elif os.path.isfile(dst):
+                os.remove(dst)
+        except Exception as e:  # noqa: BLE001
+            failures.append("%s: %s" % (dst, short_err(e)))
+    return failures
+
+
+def _rollback_source(src_dir, applied, backed, extra_backups=None):
+    """原子恢复已应用文件到更新前内容；返回回滚失败明细列表（不静默吞错）。"""
+    failures = []
+    seen_trel = set()
     for item in reversed(applied):
         trel = item[1] if isinstance(item, (tuple, list)) else item
-        dst = _safe_join(src_dir, trel)
+        if trel in seen_trel:
+            continue
+        seen_trel.add(trel)
         try:
+            dst = _safe_join(src_dir, trel)
             if trel in backed:
                 with open(backed[trel], "rb") as bf:
                     data = bf.read()
-                with open(dst, "wb") as tf:
-                    tf.write(data)
-                    tf.flush()
+                _atomic_write_bytes(dst, data)
             elif os.path.isfile(dst):
                 os.remove(dst)
-        except OSError:
-            pass
+        except Exception as e:  # noqa: BLE001
+            failures.append("%s: %s" % (trel, short_err(e)))
+    failures.extend(_rollback_extra_paths(extra_backups))
+    return failures
+
+
+def _format_rollback_failure_msg(orig_err, failures, backup_dirs):
+    dirs = [os.path.abspath(d) for d in backup_dirs if d] or ["（见备份根目录）"]
+    preview = "；".join(failures[:3])
+    return (
+        "更新失败（%s），且部分文件回滚未完成（共 %d 项失败，前 %d 项：%s）。"
+        "原始备份保存在 %s，请从该备份手动恢复或重新执行更新"
+        % (short_err(orig_err), len(failures), min(3, len(failures)), preview, "、".join(dirs))
+    )
 
 
 def _clear_scripts_pycache(root, layout="plugin"):
@@ -334,7 +445,7 @@ def _clear_scripts_pycache(root, layout="plugin"):
         shutil.rmtree(real_pyc, ignore_errors=True)
 
 
-def _install_to_source(src_dir, staged_files, staging_dir, backed, layout="plugin"):
+def _install_to_source(src_dir, staged_files, staging_dir, backed, layout="plugin", backup_dir=None):
     applied = []
     try:
         for rel in staged_files:
@@ -348,12 +459,23 @@ def _install_to_source(src_dir, staged_files, staging_dir, backed, layout="plugi
             _atomic_write_bytes(dst, data)
             applied.append((rel, trel))
         if layout == "standalone":
-            _atomic_write_bytes(os.path.join(os.path.abspath(src_dir), ".toolbox-version"),
-                                (_read_staged_version(staging_dir) + "\n").encode("utf-8"))
+            ver_rel = ".toolbox-version"
+            _atomic_write_bytes(os.path.join(os.path.abspath(src_dir), ver_rel),
+                                (_normalize_version_str(_read_staged_version(staging_dir)) + "\n").encode("utf-8"))
+            applied.append((ver_rel, ver_rel))
         _clear_scripts_pycache(src_dir, layout)
     except Exception as e:  # noqa: BLE001
-        _rollback_source(src_dir, applied, backed)
-        raise UpdateError("UPDATE_WRITE_FAILED", "写入插件源目录失败，已回滚到更新前文件：%s" % e)
+        failures = _rollback_source(src_dir, applied, backed)
+        bdirs = [backup_dir] if backup_dir else []
+        err = UpdateError(
+            "UPDATE_WRITE_FAILED",
+            _format_rollback_failure_msg(e, failures, bdirs)
+            if failures else "写入插件源目录失败，已回滚到更新前文件：%s" % e,
+        )
+        err.rollback_failures = failures
+        err.rollback_backup_dirs = bdirs
+        err.orig_cause = e
+        raise err
     return applied
 
 
@@ -419,14 +541,40 @@ _ZIP_MAX_BYTES = 80 * 1024 * 1024
 _ZIP_UNPACKED_MAX_BYTES = 240 * 1024 * 1024
 
 
+def _url_origin(url):
+    parts = urllib.parse.urlsplit(url)
+    scheme = (parts.scheme or "").lower()
+    port = parts.port or (443 if scheme == "https" else 80 if scheme == "http" else None)
+    return (scheme, (parts.hostname or "").lower(), port)
+
+
+class _SafeRedirectHandler(urllib.request.HTTPRedirectHandler):
+    """跨源重定向时剥离 Authorization / Proxy-Authorization，避免令牌泄露给跳转目标。"""
+
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        new_req = super().redirect_request(req, fp, code, msg, headers, newurl)
+        if new_req is None:
+            return None
+        if _url_origin(req.get_full_url()) != _url_origin(newurl):
+            for hdrs in (new_req.headers, new_req.unredirected_hdrs):
+                for k in list(hdrs.keys()):
+                    if k.lower() in ("authorization", "proxy-authorization"):
+                        del hdrs[k]
+            for k in list(new_req.headers.keys()):
+                if k.lower() in ("authorization", "proxy-authorization"):
+                    new_req.remove_header(k)
+        return new_req
+
+
 def _http_get_bytes(url, token=None, max_bytes=_ZIP_MAX_BYTES, timeout=45):
     """直连优先（绕过失效本机代理），网络层失败时回退系统默认代理；HTTP 4xx 直接抛出。"""
     headers = {"User-Agent": "workbuddy-toolbox-updater"}
     if token:
         headers["Authorization"] = "Bearer " + token
     last_exc = None
-    openers = ((urllib.request.build_opener(urllib.request.ProxyHandler({})), min(timeout, 18)),
-               (urllib.request.build_opener(), timeout))
+    openers = ((urllib.request.build_opener(urllib.request.ProxyHandler({}), _SafeRedirectHandler()),
+                min(timeout, 18)),
+               (urllib.request.build_opener(_SafeRedirectHandler()), timeout))
     for opener, tout in openers:
         try:
             req = urllib.request.Request(url, headers=headers)
@@ -541,19 +689,64 @@ def _valid_plugin_meta_dirs(plugins_root, marketplace_dir):
             and os.path.basename(os.path.dirname(md)).lower() == "marketplaces")
 
 
+@contextlib.contextmanager
+def _update_install_lock(timeout=60):
+    """跨进程互斥锁保护文件切换写入阶段（Windows 命名 Mutex / POSIX flock）。"""
+    if os.name == "nt":
+        import ctypes
+
+        kernel32 = ctypes.windll.kernel32
+        handle = kernel32.CreateMutexW(None, False, "Local\\WorkBuddyToolbox_SelfUpdate")
+        if not handle:
+            raise UpdateError("UPDATE_BUSY", "无法创建自更新互斥锁，请稍后重试")
+        try:
+            rc = kernel32.WaitForSingleObject(handle, int(timeout * 1000))
+            if rc not in (0x0, 0x80):  # WAIT_OBJECT_0 / WAIT_ABANDONED
+                raise UpdateError("UPDATE_BUSY", "另一个更新进程正在执行，请稍后重试")
+            try:
+                yield
+            finally:
+                kernel32.ReleaseMutex(handle)
+        finally:
+            kernel32.CloseHandle(handle)
+    else:
+        import fcntl
+
+        lock_path = os.path.join(tempfile.gettempdir(), "workbuddy_toolbox_selfupdate.lock")
+        fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o600)
+        acquired = False
+        try:
+            deadline = time.monotonic() + timeout
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    acquired = True
+                    break
+                except OSError:
+                    if time.monotonic() >= deadline:
+                        raise UpdateError("UPDATE_BUSY", "另一个更新进程正在执行，请稍后重试")
+                    time.sleep(0.2)
+            yield
+        finally:
+            if acquired:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            os.close(fd)
+
+
 def install_from_github(owner, repo, branch, target_version, expected_sha, src_dir, plugins_root,
                         marketplace_dir, backup_root, gh_runner=None, progress_cb=None, token=None,
                         layout="plugin", extra_dirs=None):
     """从 GitHub 拉取指定版本并安全覆盖到本地安装目录。
 
-    - 一视同仁：无论是否安装/登录 gh、有无 GitHub 账号，都优先下载 zip 整包（公开仓库匿名即可）；
-      仅当 zip 下载/解压失败且本机有可用 gh_runner 时，才回退 gh tree+blobs 逐文件通道（兼容私有仓库）。
-    - layout="plugin"：覆盖插件源目录（仓库目录结构），并同步插件缓存与 installed_plugins.json；
-      layout="standalone"：把 skills/workbuddy-toolbox/* 映射到独立工具根目录（scripts/ web/ ...），不碰插件缓存。
-    - extra_dirs：额外需要一并同步的安装根目录（如计划任务仍在引用的旧 cache 目录），同样先备份、失败回滚。
-    返回 {version, files_written, backup_dir, synced_dirs}；失败抛 UpdateError（已写入目录自动回滚）。
+    target_version 应为调用方已确认的目标版本（内部不会悄悄用远端最新版本覆盖它）；
+    expected_sha 非空时优先作为下载 ref（40 位 commit sha 固定内容，避免可变分支被强推导致同版本代码漂移）。
+    返回 {version, files_written, backup_dir, synced_dirs}；失败抛 UpdateError（尽力回滚，回滚不完整时如实报错并保留备份目录）。
     """
-    if not re.match(r"^\d+\.\d+\.\d+$", str(target_version or "")):
+    target_version = _normalize_version_str(target_version)
+    if not re.match(r"^\d+\.\d+\.\d+$", target_version):
         raise UpdateError("BAD_REQUEST", "目标版本号格式不正确：%s" % target_version)
     if layout not in ("plugin", "standalone"):
         raise UpdateError("BAD_REQUEST", "未知安装布局：%s" % layout)
@@ -584,8 +777,12 @@ def install_from_github(owner, repo, branch, target_version, expected_sha, src_d
 
     tmp_root = tempfile.mkdtemp(prefix="update-tmp-%d-" % os.getpid(), dir=src_dir)
     done_roots = []
+    backups = []
     meta_backups = {}
     created_cache_dirs = []
+    cache_extra_backups = []
+    inner_rollback_failures = []
+    inner_rollback_bdirs = []
     try:
         staging_dir = os.path.join(tmp_root, "staging")
         os.makedirs(staging_dir, exist_ok=True)
@@ -632,46 +829,62 @@ def install_from_github(owner, repo, branch, target_version, expected_sha, src_d
         _notify(progress_cb, "verify")
         _verify_staging(staging_dir, target_version, tmp_root)
 
-        applied_counts = []
-        backups = []
-        for idx, (root, root_layout) in enumerate(targets):
-            old_version = _read_old_version(root)
-            _notify(progress_cb, "backup" if idx == 0 else "backup_extra:%d/%d" % (idx + 1, len(targets)))
-            try:
-                backup_dir, backed = _backup_existing(
-                    root, staged_files, backup_root, old_version, target_version, layout=root_layout)
-            except Exception as e:  # noqa: BLE001
-                raise UpdateError("UPDATE_WRITE_FAILED", "创建更新前备份失败，未改动源文件：%s" % e)
-            _notify(progress_cb, "install" if idx == 0 else "install_extra:%d/%d" % (idx + 1, len(targets)))
-            # _install_to_source 自身失败会先回滚本目录未完成的写入；外层 except 再统一回滚之前已完成的其它目录。
-            applied = _install_to_source(root, staged_files, staging_dir, backed, layout=root_layout)
-            done_roots.append((root, backed, backup_dir, applied))
-            backups.append(backup_dir)
-            applied_counts.append(len(applied))
-        plugin_src = next((r for r, l in targets if l == "plugin"), None)
-        if plugin_src and _valid_plugin_meta_dirs(plugins_root, marketplace_dir):
-            _notify(progress_cb, "sync_cache")
-            cache_dir = os.path.join(os.path.abspath(plugins_root), *_CACHE_SUBDIR, target_version)
-            # 预存元数据原始字节与新建缓存目录标记：一旦后续步骤失败，连 JSON 元数据与新缓存目录一并完整回滚。
-            for mp in (
-                os.path.join(os.path.abspath(plugins_root), "installed_plugins.json"),
-                os.path.join(os.path.abspath(marketplace_dir), ".codebuddy-plugin", "marketplace.json"),
-            ):
-                if os.path.isfile(mp) and mp not in meta_backups:
-                    with open(mp, "rb") as mf:
-                        meta_backups[mp] = mf.read()
-            if not os.path.exists(cache_dir):
-                created_cache_dirs.append(cache_dir)
-            # 用已更新的插件源目录复制一份干净的新版本缓存
-            try:
-                _sync_cache_and_meta(
-                    plugin_src, cache_dir, staged_files, staging_dir, plugins_root, marketplace_dir, target_version)
-            except UpdateError:
-                raise
-            except Exception as e:  # noqa: BLE001
-                raise UpdateError("UPDATE_WRITE_FAILED", "同步版本缓存或安装记录失败：%s" % e)
+        # 跨进程互斥锁只保护本地文件切换写入阶段（zip 下载与 staging 校验已在锁外完成）。
+        with _update_install_lock(timeout=60):
+            applied_counts = []
+            for idx, (root, root_layout) in enumerate(targets):
+                old_version = _read_old_version(root)
+                _notify(progress_cb, "backup" if idx == 0 else "backup_extra:%d/%d" % (idx + 1, len(targets)))
+                extra_rels = [".toolbox-version"] if root_layout == "standalone" else []
+                try:
+                    backup_dir, backed = _backup_existing(
+                        root, staged_files, backup_root, old_version, target_version, layout=root_layout,
+                        extra_target_rels=extra_rels)
+                except Exception as e:  # noqa: BLE001
+                    raise UpdateError("UPDATE_WRITE_FAILED", "创建更新前备份失败，未改动源文件：%s" % e)
+                backups.append(backup_dir)
+                _notify(progress_cb, "install" if idx == 0 else "install_extra:%d/%d" % (idx + 1, len(targets)))
+                # _install_to_source 自身失败会先回滚本目录未完成的写入；外层 except 再统一回滚之前已完成的其它目录。
+                try:
+                    applied = _install_to_source(
+                        root, staged_files, staging_dir, backed, layout=root_layout, backup_dir=backup_dir)
+                except UpdateError as e:
+                    inner_rollback_failures.extend(getattr(e, "rollback_failures", None) or [])
+                    inner_rollback_bdirs.extend(getattr(e, "rollback_backup_dirs", None) or [])
+                    raise
+                done_roots.append((root, backed, backup_dir, applied))
+                applied_counts.append(len(applied))
+            plugin_src = next((r for r, l in targets if l == "plugin"), None)
+            if plugin_src and _valid_plugin_meta_dirs(plugins_root, marketplace_dir):
+                _notify(progress_cb, "sync_cache")
+                cache_dir = os.path.join(os.path.abspath(plugins_root), *_CACHE_SUBDIR, target_version)
+                # 预存元数据原始字节与新建缓存目录标记：一旦后续步骤失败，连 JSON 元数据与新缓存目录一并完整回滚。
+                for mp in (
+                    os.path.join(os.path.abspath(plugins_root), "installed_plugins.json"),
+                    os.path.join(os.path.abspath(marketplace_dir), ".codebuddy-plugin", "marketplace.json"),
+                ):
+                    if os.path.isfile(mp) and mp not in meta_backups:
+                        with open(mp, "rb") as mf:
+                            meta_backups[mp] = mf.read()
+                if not os.path.exists(cache_dir):
+                    created_cache_dirs.append(cache_dir)
+                else:
+                    # 已存在的缓存目录：只备份将被覆盖的文件（含此前不存在的记 None），回滚时精准恢复而不删整个目录。
+                    try:
+                        cache_extra_backups = _backup_paths_for_rollback(
+                            cache_dir, staged_files, backups[0], subdir="cache_files")
+                    except Exception as e:  # noqa: BLE001
+                        raise UpdateError("UPDATE_WRITE_FAILED", "备份已存在缓存目录失败，未改动缓存文件：%s" % e)
+                # 用已更新的插件源目录复制一份干净的新版本缓存
+                try:
+                    _sync_cache_and_meta(
+                        plugin_src, cache_dir, staged_files, staging_dir, plugins_root, marketplace_dir, target_version)
+                except UpdateError:
+                    raise
+                except Exception as e:  # noqa: BLE001
+                    raise UpdateError("UPDATE_WRITE_FAILED", "同步版本缓存或安装记录失败：%s" % e)
 
-        _prune_old_backups(backup_root, keep=5)
+            _prune_old_backups(backup_root, keep=5)
         _notify(progress_cb, "done")
         return {
             "version": target_version,
@@ -680,25 +893,42 @@ def install_from_github(owner, repo, branch, target_version, expected_sha, src_d
             "backups": [os.path.abspath(b) for b in backups],
             "synced_dirs": [os.path.abspath(d) for d, _l in targets],
         }
-    except Exception:
-        # 兜底回滚所有已完成写入的目录与 JSON 元数据，保证绝不留下半新半旧的安装
+    except Exception as e:
+        # 兜底回滚所有已完成写入的目录、已存在缓存目录内的覆盖文件与 JSON 元数据。
+        # 只有回滚全部成功才宣称回滚完成；备份目录在回滚不完整时一律保留并在报错中给出绝对路径。
+        rollback_failures = list(inner_rollback_failures)
         for item in reversed(done_roots):
             root, backed, _bdir, applied_pairs = item
             try:
-                _rollback_source(root, applied_pairs, backed)
-            except Exception:  # noqa: BLE001
-                pass
+                rollback_failures.extend(_rollback_source(root, applied_pairs, backed))
+            except Exception as rb_e:  # noqa: BLE001
+                rollback_failures.append("%s: %s" % (root, short_err(rb_e)))
+        try:
+            rollback_failures.extend(_rollback_extra_paths(cache_extra_backups))
+        except Exception as rb_e:  # noqa: BLE001
+            rollback_failures.append("cache: %s" % short_err(rb_e))
         for mp, raw_bytes in meta_backups.items():
             try:
                 _atomic_write_bytes(mp, raw_bytes)
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as rb_e:  # noqa: BLE001
+                rollback_failures.append("%s: %s" % (mp, short_err(rb_e)))
         for cdir in created_cache_dirs:
             try:
                 if os.path.isdir(cdir):
-                    shutil.rmtree(cdir, ignore_errors=True)
-            except Exception:  # noqa: BLE001
-                pass
-        raise
+                    shutil.rmtree(cdir)
+                    if os.path.exists(cdir):
+                        rollback_failures.append("%s: 删除新建缓存目录失败" % cdir)
+            except Exception as rb_e:  # noqa: BLE001
+                rollback_failures.append("%s: %s" % (cdir, short_err(rb_e)))
+        if rollback_failures:
+            bdirs = list(backups) + list(inner_rollback_bdirs)
+            orig = getattr(e, "orig_cause", e)
+            err = UpdateError(getattr(e, "code", "UPDATE_WRITE_FAILED"),
+                              _format_rollback_failure_msg(orig, rollback_failures, bdirs))
+            raise err from e
+        if isinstance(e, UpdateError):
+            raise
+        raise UpdateError(getattr(e, "code", None) or "UPDATE_WRITE_FAILED",
+                          "更新失败，已完成回滚到更新前文件：%s" % short_err(e)) from e
     finally:
         shutil.rmtree(tmp_root, ignore_errors=True)

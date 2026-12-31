@@ -49,6 +49,7 @@ DEFAULT_EXTRAS = {
     "cloud_mapping": False,
 }
 BUSY_STATUSES = ("working", "running", "pending", "in_progress", "error")
+_BUSY_STATUS_LOWER = {s.lower() for s in BUSY_STATUSES}
 CONFIDENCE_LABELS = {
     "observed": "实时观测",
     "manifest": "清单回溯",
@@ -267,6 +268,14 @@ def _uniq(seq):
     return list(dict.fromkeys([x for x in seq if x is not None and x != ""]))
 
 
+def _batched(seq, n=500):
+    """把序列按每批不超过 n 个元素切片迭代（用于 SQL IN 分片，兼容低 SQLITE_MAX_VARIABLE_NUMBER）。"""
+    items = list(seq or [])
+    step = max(1, int(n))
+    for i in range(0, len(items), step):
+        yield items[i:i + step]
+
+
 def _row_dict(cur, row):
     if row is None:
         return None
@@ -281,9 +290,16 @@ def _display_title(row):
     return row.get("custom_title") or row.get("title") or "(无标题)"
 
 
+def _sqlite_ro_uri(path):
+    """生成 RFC 3986 安全的 SQLite 只读 URI（完整转义 %/?/# 与非 ASCII 路径字符）。"""
+    from urllib.parse import quote
+    p = os.path.abspath(str(path)).replace("\\", "/")
+    return "file:" + quote(p, safe="/:") + "?mode=ro"
+
+
 def _open_workbuddy_ro():
     path = db_file()
-    uri = "file:%s?mode=ro" % path.replace("?", "%3F")
+    uri = _sqlite_ro_uri(path)
     con = sqlite3.connect(uri, uri=True, timeout=5)
     con.execute("PRAGMA busy_timeout=5000")
     return con
@@ -538,9 +554,11 @@ CREATE TABLE IF NOT EXISTS lineage_meta (
 
 def _open_lineage(init=True):
     path = lineage_db_path()
-    ensure_dir(os.path.dirname(path) or ".")
+    if init:
+        ensure_dir(os.path.dirname(path) or ".")
     con = sqlite3.connect(path, timeout=15, isolation_level=None)
-    con.execute("PRAGMA journal_mode=WAL")
+    if init:
+        con.execute("PRAGMA journal_mode=WAL")
     con.execute("PRAGMA foreign_keys=ON")
     con.execute("PRAGMA busy_timeout=15000")
     if init:
@@ -548,16 +566,29 @@ def _open_lineage(init=True):
         with _SCHEMA_LOCK:
             if key not in _SCHEMA_READY:
                 con.executescript(SCHEMA_SQL)
+                if "tool_group" in _tables(con) and "allowed_target_uids_json" not in _cols(con, "tool_group"):
+                    con.execute("ALTER TABLE tool_group ADD COLUMN allowed_target_uids_json TEXT DEFAULT '[]'")
+                if "instance" in _tables(con) and "fp_mask_hash" not in _cols(con, "instance"):
+                    con.execute("ALTER TABLE instance ADD COLUMN fp_mask_hash TEXT")
                 _SCHEMA_READY.add(key)
-            else:
-                # 保证外部删除重建数据库文件后也能自动初始化。
-                has = con.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='instance'").fetchone()
-                if not has:
-                    con.executescript(SCHEMA_SQL)
-            if "tool_group" in _tables(con) and "allowed_target_uids_json" not in _cols(con, "tool_group"):
-                con.execute("ALTER TABLE tool_group ADD COLUMN allowed_target_uids_json TEXT DEFAULT '[]'")
-            if "instance" in _tables(con) and "fp_mask_hash" not in _cols(con, "instance"):
-                con.execute("ALTER TABLE instance ADD COLUMN fp_mask_hash TEXT")
+    return con
+
+
+def _open_lineage_ro():
+    """只读打开 lineage.db（mode=ro + query_only=ON，绝不写 WAL/建表）。
+
+    若账本文件尚不存在，返回一个内存中的空账本连接（不创建磁盘文件），由调用方按空账本处理。
+    """
+    path = lineage_db_path()
+    if os.path.isfile(path):
+        uri = _sqlite_ro_uri(path)
+        con = sqlite3.connect(uri, uri=True, timeout=5, isolation_level=None)
+        con.execute("PRAGMA busy_timeout=5000")
+        con.execute("PRAGMA query_only=ON")
+        return con
+    con = sqlite3.connect(":memory:")
+    con.executescript(SCHEMA_SQL)
+    con.execute("PRAGMA query_only=ON")
     return con
 
 
@@ -572,18 +603,12 @@ def _next_logical_id(con):
 
 
 def _next_code(con):
-    nums = []
-    for (c,) in con.execute("SELECT code FROM logical_session WHERE code LIKE 'L-%'").fetchall():
-        try:
-            nums.append(int(str(c)[2:]))
-        except Exception:
-            pass
-    n = (max(nums) if nums else 0) + 1
-    while True:
-        code = "L-%04d" % n
-        if not con.execute("SELECT 1 FROM logical_session WHERE code=?", (code,)).fetchone():
-            return code
-        n += 1
+    row = con.execute(
+        "SELECT COALESCE(MAX(CAST(SUBSTR(code, 3) AS INTEGER)), 0) + 1 "
+        "FROM logical_session WHERE code LIKE 'L-%'"
+    ).fetchone()
+    n = int(row[0]) if row and row[0] is not None else 1
+    return "L-%04d" % max(1, n)
 
 
 def _create_logical(con, logical_id=None, title="", confidence="unknown",
@@ -628,7 +653,8 @@ def _ensure_logical_for_sid(con, sid, title="", prefer_new=False):
     return lid
 
 
-def _family_sids(con, logical_id, extra_sids=()):
+def _family_sids(con, logical_id, extra_sids=(), persist=False):
+    """返回家族的遮蔽 sid 集合；默认只读（persist=False）不写 family_alias，供 diff/overview/passport 等只读接口调用。"""
     sids = set(x for x in (extra_sids or ()) if x)
     if logical_id:
         for r in con.execute("SELECT sid FROM family_alias WHERE logical_id=?", (logical_id,)).fetchall():
@@ -646,13 +672,14 @@ def _family_sids(con, logical_id, extra_sids=()):
             for v in (sid, s_src, s_dst):
                 if v:
                     ev_sids.add(v)
-        # 补齐事件里出现过的历史别名到 family_alias，便于后续单独定位。
-        missing = [x for x in ev_sids if not con.execute(
-            "SELECT 1 FROM family_alias WHERE sid=? AND logical_id=?", (x, logical_id)
-        ).fetchone()]
-        for x in missing:
-            _register_alias(con, x, logical_id)
         sids.update(ev_sids)
+        if persist:
+            # 补齐事件里出现过的历史别名到 family_alias（仅写路径显式开启）。
+            have = {r[0] for r in con.execute(
+                "SELECT sid FROM family_alias WHERE logical_id=?", (logical_id,)
+            ).fetchall() if r[0]}
+            for x in sorted(ev_sids - have):
+                _register_alias(con, x, logical_id)
     return sids
 
 
@@ -660,7 +687,18 @@ def _family_sids(con, logical_id, extra_sids=()):
 # 转录定位与规范化指纹
 # ---------------------------------------------------------------------------
 
-ORIGIN_RE = re.compile(r'"type"\s*:\s*"toolbox-origin"')
+ORIGIN_RE = re.compile(r'"type"\s*:\s*"toolbox-origin"')  # 兼容保留；内部判定统一使用 is_origin_line
+
+
+def is_origin_line(line):
+    """严格判定一行是否为 toolbox-origin 标记 JSON 行（正文里提到该字符串的消息行返回 False）。"""
+    if not line or "toolbox-origin" not in line:
+        return False
+    try:
+        obj = json.loads(line)
+    except Exception:
+        return False
+    return isinstance(obj, dict) and obj.get("type") == "toolbox-origin"
 
 
 def _sid_regex(sids):
@@ -729,7 +767,7 @@ def _normalize_line(line, rx, is_origin=None):
     if not s.strip():
         return None
     if is_origin is None:
-        is_origin = bool(ORIGIN_RE.search(s))
+        is_origin = is_origin_line(s)
     if is_origin:
         return None
     if rx is not None:
@@ -755,7 +793,7 @@ def _fingerprint_file(path, mask_sids, with_raw=False):
                 line = bline.decode("utf-8", errors="replace")
                 if with_raw:
                     raw_lines.append(line)
-                is_origin = bool(ORIGIN_RE.search(line))
+                is_origin = is_origin_line(line)
                 if is_origin:
                     continue
                 h = _normalize_line(line, rx, is_origin=False)
@@ -828,7 +866,7 @@ def _save_fingerprint_cache_batch(rows, con_l=None):
                 con.close()
 
 
-def _fingerprint_many_cached(con_l, entries, with_raw=False):
+def _fingerprint_many_cached(con_l, entries, with_raw=False, write_cache=True):
     """批量按缓存计算指纹。entries 为 [(sid, path, mask_sids), ...]，返回平行列表 [(ch, seq, info), ...]。
 
     一次批量 IN 查询预读缓存（每批 <=400 占位符），仅当 mtime/size 与 mask_hash 同时匹配才命中；
@@ -892,12 +930,12 @@ def _fingerprint_many_cached(con_l, entries, with_raw=False):
                 ch, _j(seq), info.get("mtime"), info.get("size_bytes"),
                 int(info.get("messages") or 0), mk, sid,
             ))
-    if miss_writes:
+    if miss_writes and write_cache:
         _save_fingerprint_cache_batch(miss_writes, con_l=con_l)
     return results
 
 
-def _compute_for_sids(sid, extra_sids=(), with_raw=False, con_l=None, use_cache=True):
+def _compute_for_sids(sid, extra_sids=(), with_raw=False, con_l=None, use_cache=True, jsonl_path=None):
     own = con_l is None
     con = con_l or _open_lineage(True)
     try:
@@ -905,7 +943,7 @@ def _compute_for_sids(sid, extra_sids=(), with_raw=False, con_l=None, use_cache=
         mask = _family_sids(con, lid) | {sid} | set(extra_sids or ())
         row = con.execute("SELECT cwd FROM instance WHERE sid=?", (sid,)).fetchone()
         cwd = row[0] if row else None
-        p = _find_jsonl(sid, cwd)
+        p = jsonl_path or _find_jsonl(sid, cwd)
         if use_cache and not with_raw:
             ch, seq, info = _fingerprint_many_cached(con, [(sid, p, mask)], with_raw=False)[0]
         else:
@@ -1084,24 +1122,26 @@ def _edge_mapping_info(sids=None):
             continue
         con = None
         try:
-            con = sqlite3.connect("file:%s?mode=ro" % f.replace("?", "%3F"), uri=True, timeout=3)
+            con = sqlite3.connect(_sqlite_ro_uri(f), uri=True, timeout=3)
             con.execute("PRAGMA busy_timeout=3000")
             tabs = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
             if "edge_sync_mapping" not in tabs:
                 continue
             if sids is not None and not sid_list:
                 continue
-            if sids is None:
-                cur = con.execute("SELECT session_id, msg_channel FROM edge_sync_mapping")
-            else:
-                ph = ",".join("?" * len(sid_list))
-                cur = con.execute(
-                    "SELECT session_id, msg_channel FROM edge_sync_mapping WHERE session_id IN (%s)" % ph,
-                    sid_list,
-                )
-            for sid, ch in cur.fetchall():
-                if sid and ch:
-                    result[sid].add(str(ch))
+            batches = [None] if sids is None else list(_batched(sid_list, 500))
+            for chunk in batches:
+                if chunk is None:
+                    cur = con.execute("SELECT session_id, msg_channel FROM edge_sync_mapping")
+                else:
+                    ph = ",".join("?" * len(chunk))
+                    cur = con.execute(
+                        "SELECT session_id, msg_channel FROM edge_sync_mapping WHERE session_id IN (%s)" % ph,
+                        chunk,
+                    )
+                for sid, ch in cur.fetchall():
+                    if sid and ch:
+                        result[sid].add(str(ch))
         except sqlite3.Error:
             continue
         finally:
@@ -1361,7 +1401,7 @@ def _recover_prepared_inner():
                                 _insert_event(
                                     con_l,
                                     event_key="recover:%s:%s:%s" % (oid, src, dst), logical_id=lid,
-                                    type_="move" if act == "move" else "copy",
+                                    type_="move" if act == "move" else ("fast_forward" if act == "fast_forward" else "copy"),
                                     from_uid=it.get("from_uid") or b.get("from_uid"), to_uid=it.get("to_uid") or b.get("to_uid"),
                                     sid=src if act == "move" else dst, src_sid=src, dst_sid=dst,
                                     confidence="observed", ref=b.get("manifest_path"), op_id=oid,
@@ -1390,7 +1430,14 @@ def _recover_prepared_inner():
 
 
 def recover_prepared():
-    return _recover_prepared_inner()
+    """非阻塞（200ms 短超时）尝试获取迁移互斥锁后恢复中断批次；拿不到锁说明有迁移正在执行，立即跳过。"""
+    try:
+        with _MigrationLock(timeout_ms=200):
+            return _recover_prepared_inner()
+    except Exception as e:
+        if getattr(e, "code", None) in ("LOCK_TIMEOUT", "LOCK_ERROR"):
+            return {"committed": 0, "failed": 0, "skipped": True}
+        raise
 
 
 # ---------------------------------------------------------------------------
@@ -1398,21 +1445,26 @@ def recover_prepared():
 # ---------------------------------------------------------------------------
 
 def _family_obj(con_l, ls_row, rows_by_sid, uid_map, space_map, title_counts,
-                include_cloud=False, fresh_hash=None):
+                include_cloud=False, fresh_hash=None, pre=None):
     lid = ls_row["logical_id"]
     sids = set()
-    for r in con_l.execute("SELECT sid FROM family_alias WHERE logical_id=?", (lid,)).fetchall():
-        sids.add(r[0])
-    for r in con_l.execute("SELECT sid FROM instance WHERE logical_id=?", (lid,)).fetchall():
-        sids.add(r[0])
+    if pre is not None:
+        sids |= pre["alias_sids"].get(lid, set())
+        inst_map = pre["inst_by_lid"].get(lid, {})
+        sids |= set(inst_map.keys())
+    else:
+        for r in con_l.execute("SELECT sid FROM family_alias WHERE logical_id=?", (lid,)).fetchall():
+            sids.add(r[0])
+        for r in con_l.execute("SELECT sid FROM instance WHERE logical_id=?", (lid,)).fetchall():
+            sids.add(r[0])
+        inst_map = {}
+        icur = con_l.execute("SELECT * FROM instance WHERE logical_id=?", (lid,))
+        for r in icur.fetchall():
+            d = _row_dict(icur, r)
+            inst_map[d["sid"]] = d
     live_rows = [rows_by_sid[s] for s in sids if s in rows_by_sid]
     local_rows = [r for r in live_rows if (r.get("transport") or "local") == "local"]
     cloud_rows = [r for r in live_rows if r.get("transport") == "cloud"]
-    inst_map = {}
-    icur = con_l.execute("SELECT * FROM instance WHERE logical_id=?", (lid,))
-    for r in icur.fetchall():
-        d = _row_dict(icur, r)
-        inst_map[d["sid"]] = d
 
     hashes = []
     for r in local_rows:
@@ -1425,9 +1477,13 @@ def _family_obj(con_l, ls_row, rows_by_sid, uid_map, space_map, title_counts,
     has_duplicates = any(v > 1 for v in known_counts.values())
     has_divergence = len(known_counts) > 1 or (len(known_counts) == 1 and unhashed_n > 0)
 
-    cnts = {t: con_l.execute(
-        "SELECT COUNT(*) FROM lineage_event WHERE logical_id=? AND type=?", (lid, t)
-    ).fetchone()[0] for t in ("move", "copy", "rollback")}
+    if pre is not None:
+        ev_c = pre["ev_cnts"].get(lid, {})
+        cnts = {t: ev_c.get(t, 0) for t in ("move", "copy", "rollback")}
+    else:
+        cnts = {t: con_l.execute(
+            "SELECT COUNT(*) FROM lineage_event WHERE logical_id=? AND type=?", (lid, t)
+        ).fetchone()[0] for t in ("move", "copy", "rollback")}
     is_move_chain = cnts["move"] > 0 and cnts["copy"] == 0 and len({r["user_id"] for r in local_rows}) <= 1
 
     show_rows = local_rows + (cloud_rows if include_cloud else [])
@@ -1454,7 +1510,10 @@ def _family_obj(con_l, ls_row, rows_by_sid, uid_map, space_map, title_counts,
         u = r.get("user_id") or ""
         meta = uid_map.get(u, {})
         ch = (fresh_hash or {}).get(sid, inst.get("content_hash")) if (r.get("transport") or "local") == "local" else None
-        fpath = _find_jsonl(sid, r.get("cwd")) if (r.get("transport") or "local") == "local" else None
+        if (r.get("transport") or "local") == "local" and pre is not None and "jsonl_idx" in pre:
+            fpath = pre["jsonl_idx"].get(sid) or _find_jsonl(sid, r.get("cwd"))
+        else:
+            fpath = _find_jsonl(sid, r.get("cwd")) if (r.get("transport") or "local") == "local" else None
         size_b = inst.get("file_size") or (os.path.getsize(fpath) if fpath and os.path.isfile(fpath) else 0)
         replicas.append({
             "sid": sid,
@@ -1624,15 +1683,7 @@ def overview(uid=None):
     _open_lineage(True).close()
     with contextlib.suppress(Exception):
         recover_prepared()
-    con_l = _open_lineage(True)
-    try:
-        _reconcile(con_l)
-        _backfill_manifests(con_l)
-        cur = con_l.execute("SELECT * FROM logical_session")
-        ls_rows = [_row_dict(cur, r) for r in cur.fetchall()]
-        uid_map, _ = _accounts_info()
-    finally:
-        con_l.close()
+    uid_map, _ = _accounts_info()
 
     con_w = _open_workbuddy_ro()
     try:
@@ -1644,40 +1695,55 @@ def overview(uid=None):
     finally:
         con_w.close()
     rows_by_sid = {r["id"]: r for r in all_live}
-    title_counts = collections.Counter()
-    local_titles = {}
-    for r in all_live:
-        if (r.get("transport") or "local") == "local":
-            t = r.get("title") or ""
-            if t:
-                title_counts[t] += 1
 
-    # 家族同名计数按 logical_session.title 与同族代表 title 统计不同 logical_id 数量。
-    fam_title_by_lid = {}
-    for ls in ls_rows:
-        sids_r = ls["logical_id"]
-        fam_title_by_lid[sids_r] = ls.get("title") or ""
+    # 同一个 lineage.db 连接内完成 reconcile、回填写入与一次性预聚合（消除逐家族 N+1 SQL 往返）。
     con_l = _open_lineage(True)
     try:
+        _reconcile(con_l)
+        _backfill_manifests(con_l)
+        cur = con_l.execute("SELECT * FROM logical_session")
+        ls_rows = [_row_dict(cur, r) for r in cur.fetchall()]
+
+        alias_sids = collections.defaultdict(set)
+        for lg, s in con_l.execute("SELECT logical_id, sid FROM family_alias").fetchall():
+            if lg and s:
+                alias_sids[lg].add(s)
+        inst_by_lid = collections.defaultdict(dict)
+        icur = con_l.execute("SELECT * FROM instance")
+        for r in icur.fetchall():
+            d = _row_dict(icur, r)
+            if d.get("logical_id"):
+                inst_by_lid[d["logical_id"]][d["sid"]] = d
+        ev_cnts = collections.defaultdict(collections.Counter)
+        for lg, tp, n in con_l.execute(
+            "SELECT logical_id, type, COUNT(*) FROM lineage_event GROUP BY logical_id, type"
+        ).fetchall():
+            if lg and tp:
+                ev_cnts[lg][tp] = int(n or 0)
+
+        fam_title_by_lid = {}
         for ls in ls_rows:
-            r = con_l.execute(
-                "SELECT i.title FROM instance i WHERE i.logical_id=? AND i.title IS NOT NULL AND i.title<>'' LIMIT 1",
-                (ls["logical_id"],),
-            ).fetchone()
-            fam_title_by_lid[ls["logical_id"]] = (r[0] if r else None) or ls.get("title") or ""
-    finally:
-        con_l.close()
-    lid_by_title = collections.defaultdict(set)
-    for lid_v, t in fam_title_by_lid.items():
-        if t:
-            lid_by_title[t].add(lid_v)
-    title_lid_counts = {t: len(s) for t, s in lid_by_title.items()}
+            lid_v = ls["logical_id"]
+            rep_title = ""
+            for idict in inst_by_lid.get(lid_v, {}).values():
+                if idict.get("title"):
+                    rep_title = idict["title"]
+                    break
+            fam_title_by_lid[lid_v] = rep_title or ls.get("title") or ""
+        lid_by_title = collections.defaultdict(set)
+        for lid_v, t in fam_title_by_lid.items():
+            if t:
+                lid_by_title[t].add(lid_v)
+        title_lid_counts = {t: len(s) for t, s in lid_by_title.items()}
 
-    con_l = _open_lineage(True)
-    try:
+        pre = {
+            "alias_sids": alias_sids, "inst_by_lid": inst_by_lid, "ev_cnts": ev_cnts,
+            "jsonl_idx": dict(_jsonl_index()),
+        }
         families = []
         for ls in ls_rows:
-            f = _family_obj(con_l, ls, rows_by_sid, uid_map, space_map, title_lid_counts, include_cloud=False)
+            f = _family_obj(con_l, ls, rows_by_sid, uid_map, space_map, title_lid_counts,
+                            include_cloud=False, pre=pre)
             if uid and not any(a["uid"] == uid for a in f["accounts"]):
                 # uid 过滤只保留该账号有相关本地副本或云副本的家族；未传则全量。
                 continue
@@ -1816,14 +1882,16 @@ def _passport_copy_details(con_l, lid, fam, groups_map, rows_by_sid, uid_map, ev
     member_sids = [r.get("sid") for r in fam.get("replicas") or [] if r.get("sid")]
     if member_sids:
         try:
-            ph = ",".join("?" * len(member_sids))
             q = (
                 "SELECT it.dst_sid, it.src_sid, it.from_uid, it.to_uid, it.status AS it_status, "
                 "b.committed_at, b.created_at, b.status AS b_status "
                 "FROM op_item it LEFT JOIN op_batch b ON COALESCE(b.op_id, b.id)=COALESCE(it.op_id, it.id) "
-                "WHERE it.action='copy' AND it.dst_sid IN (%s)" % ph
+                "WHERE it.action='copy' AND it.dst_sid IN (%s)"
             )
-            for r_it in con_l.execute(q, member_sids).fetchall():
+            rows_it = []
+            for chunk in _batched(member_sids, 500):
+                rows_it.extend(con_l.execute(q % ",".join("?" * len(chunk)), chunk).fetchall())
+            for r_it in rows_it:
                 it_d = {
                     "dst_sid": r_it[0], "src_sid": r_it[1], "from_uid": r_it[2], "to_uid": r_it[3],
                     "it_status": r_it[4], "committed_at": r_it[5], "created_at": r_it[6], "b_status": r_it[7],
@@ -2011,12 +2079,14 @@ def passport(key):
         op_ids = [e["op_id"] for e in events if e.get("op_id")]
         batches = []
         if op_ids:
-            ph = ",".join("?" * len(set(op_ids)))
-            bcur = con_l.execute(
-                "SELECT op_id, id, kind, mode, status, status_label, created_at, from_uid, to_uid FROM op_batch "
-                "WHERE COALESCE(op_id, id) IN (%s)" % ph, list(set(op_ids))
-            )
-            for br in bcur.fetchall():
+            brows = []
+            for chunk in _batched(list(set(op_ids)), 500):
+                ph = ",".join("?" * len(chunk))
+                brows.extend(con_l.execute(
+                    "SELECT op_id, id, kind, mode, status, status_label, created_at, from_uid, to_uid FROM op_batch "
+                    "WHERE COALESCE(op_id, id) IN (%s)" % ph, chunk
+                ).fetchall())
+            for br in brows:
                 batches.append({
                     "op_id": br[0] or br[1], "kind": br[2], "mode": br[3], "status": br[4],
                     "status_label": br[5], "created_at": br[6], "from_uid": br[7], "to_uid": br[8],
@@ -2045,7 +2115,7 @@ def diff(a_sid, b_sid):
     if not rows[a_sid] or not rows[b_sid]:
         _raise("SESSION_NOT_FOUND", "对比会话不存在")
 
-    con_l = _open_lineage(True)
+    con_l = _open_lineage_ro()
     try:
         la = _logical_for_sid(con_l, a_sid)
         lb = _logical_for_sid(con_l, b_sid)
@@ -2066,6 +2136,17 @@ def diff(a_sid, b_sid):
             "updated_text": fmt_ms(row.get("updated_at")),
         }
 
+    # 用规范化前缀位置对齐原始行索引（跳过 origin/空行），保证切片起点准确。
+    def _raw_offset_for_norm(raw_lines, norm_index, other_seq, forward=True):
+        cnt = 0
+        for idx, ln in enumerate(raw_lines or []):
+            if is_origin_line(ln) or not ln.strip():
+                continue
+            if cnt >= norm_index:
+                return idx
+            cnt += 1
+        return len(raw_lines or [])
+
     state, ahead, cp, la_only, rb_only, _ = _pair_state(sa, sb)
     if la != lb and state != "Unknown":
         state, ahead = "Unknown", None
@@ -2074,7 +2155,9 @@ def diff(a_sid, b_sid):
     common_samples = []
     if sa is not None and sb is not None:
         shown = 0
-        for ln in (ia.get("raw_lines") or [])[:cp if state != "Unknown" else min(len(sa), len(sb))]:
+        norm_lim = cp if state != "Unknown" else min(len(sa), len(sb))
+        raw_lim = _raw_offset_for_norm(ia.get("raw_lines"), norm_lim, sb)
+        for ln in (ia.get("raw_lines") or [])[:raw_lim]:
             if shown >= 6:
                 break
             mi = _line_message_info(ln)
@@ -2091,17 +2174,6 @@ def diff(a_sid, b_sid):
                 if len(out) >= 8:
                     break
         return out
-
-    # 用规范化前缀位置对齐原始行索引（跳过 origin/空行），保证切片起点准确。
-    def _raw_offset_for_norm(raw_lines, norm_index, other_seq, forward=True):
-        cnt = 0
-        for idx, ln in enumerate(raw_lines or []):
-            if ORIGIN_RE.search(ln) or not ln.strip():
-                continue
-            if cnt >= norm_index:
-                return idx
-            cnt += 1
-        return len(raw_lines or [])
 
     a_start = _raw_offset_for_norm(ia.get("raw_lines"), cp if state != "Unknown" else 0, sb)
     b_start = _raw_offset_for_norm(ib.get("raw_lines"), cp if state != "Unknown" else 0, sa)
@@ -2237,6 +2309,13 @@ def candidates(uid):
                 if ltitle:
                     titles_lid[ll].add(ltitle)
 
+        title_to_lids = collections.defaultdict(set)
+        for t_v, lg_v in con_l.execute(
+            "SELECT title, logical_id FROM instance WHERE title IS NOT NULL AND title<>'' AND logical_id IS NOT NULL "
+            "GROUP BY title, logical_id"
+        ).fetchall():
+            title_to_lids[t_v].add(lg_v)
+
         ev_label_cache = {}
 
         def _origin_hist(sid, is_clone):
@@ -2271,10 +2350,7 @@ def candidates(uid):
             rc = local_cnt_by_lid.get(lid, 1 if tr == "local" else 0)
             same_t = len(titles_lid.get(lid) or [])  # 简化同标题口径：另用 family title 数
             tstr = r.get("title") or ""
-            st_same = con_l.execute(
-                "SELECT COUNT(DISTINCT i.logical_id) FROM instance i WHERE i.title=? AND i.logical_id<>?",
-                (tstr, lid),
-            ).fetchone()[0] if tstr else 0
+            st_same = len(title_to_lids.get(tstr, ()) - ({lid} if lid else set())) if tstr else 0
             fam_brief = {
                 "replica_count": rc,
                 "version_count": (len(cnts) or 1) if rc else 0,
@@ -2378,7 +2454,7 @@ def _move_path(src, dst):
     try:
         os.rename(_win_lp(src), _win_lp(dst))
     except OSError:
-        shutil.move(src, dst)
+        shutil.move(_win_lp(src), _win_lp(dst))
 
 
 def _rmtree_lp(path):
@@ -2475,14 +2551,15 @@ def _find_target_space_by_name(con_w, to_uid, name=None, src_space_row=None, src
         # 第二轮：目标 Space 的 space_folders.path 规范化相等。
         if cand and "space_folders" in _tables(con_w):
             cand_ids = [r[0] for r in cand]
-            ph = ",".join("?" * len(cand_ids))
             folder_hit = set()
             try:
-                for sid_f, pth in con_w.execute(
-                    "SELECT space_id, path FROM space_folders WHERE space_id IN (%s)" % ph, cand_ids
-                ).fetchall():
-                    if _norm_space_path(pth) in src_norms:
-                        folder_hit.add(sid_f)
+                for chunk in _batched(cand_ids, 500):
+                    ph = ",".join("?" * len(chunk))
+                    for sid_f, pth in con_w.execute(
+                        "SELECT space_id, path FROM space_folders WHERE space_id IN (%s)" % ph, chunk
+                    ).fetchall():
+                        if _norm_space_path(pth) in src_norms:
+                            folder_hit.add(sid_f)
             except sqlite3.Error:
                 folder_hit = set()
             for row in cand:
@@ -2631,11 +2708,13 @@ def _group_candidate_sids(group_ids, con_l):
     if not group_ids:
         return []
     out = []
-    ph = ",".join("?" * len(group_ids))
     uid_map, active_uid = _accounts_info()
     try:
-        cur = con_l.execute("SELECT * FROM tool_group WHERE group_id IN (%s)" % ph, list(group_ids))
-        grows = [_row_dict(cur, r) for r in cur.fetchall()]
+        grows = []
+        for chunk in _batched(group_ids, 500):
+            ph = ",".join("?" * len(chunk))
+            cur = con_l.execute("SELECT * FROM tool_group WHERE group_id IN (%s)" % ph, chunk)
+            grows.extend(_row_dict(cur, r) for r in cur.fetchall())
     except sqlite3.Error:
         return []
     if not grows:
@@ -2710,7 +2789,8 @@ def _test_db_lock():
             con.close()
 
 
-def _build_plan(spec, compute_gates=True):
+def _build_plan(spec, compute_gates=True, persist=True):
+    """迁移规划器；persist=False（预检/预览路径）不写 family_alias/logical_session/指纹缓存，也不实测抢 workbuddy.db 写锁。"""
     spec = spec or {}
     mode = spec.get("mode") or "copy"
     if mode not in ("copy", "move"):
@@ -2745,7 +2825,7 @@ def _build_plan(spec, compute_gates=True):
                 raw_ids = [x.strip() for x in raw_ids.split(",") if x.strip()]
             selected_ids.extend(raw_ids or [])
         if spec.get("group_ids"):
-            con_lg = _open_lineage(True)
+            con_lg = _open_lineage(True) if persist else _open_lineage_ro()
             try:
                 selected_ids.extend(_group_candidate_sids(spec.get("group_ids"), con_lg))
             finally:
@@ -2753,9 +2833,9 @@ def _build_plan(spec, compute_gates=True):
         selected_ids = _uniq([str(s) for s in selected_ids if s])
 
         rows_by_id = {}
-        if selected_ids:
-            ph = ",".join("?" * len(selected_ids))
-            cur = con_w.execute("SELECT * FROM sessions WHERE id IN (%s)" % ph, selected_ids)
+        for chunk in _batched(selected_ids, 500):
+            ph = ",".join("?" * len(chunk))
+            cur = con_w.execute("SELECT * FROM sessions WHERE id IN (%s)" % ph, chunk)
             for r in cur.fetchall():
                 d = _row_dict(cur, r)
                 rows_by_id[d["id"]] = d
@@ -2771,26 +2851,27 @@ def _build_plan(spec, compute_gates=True):
     finally:
         con_w.close()
 
-    # 建立所选源与目标同族副本的 logical 归属。
-    con_l = _open_lineage(True)
-    try:
-        con_l.execute("BEGIN IMMEDIATE")
-        all_related = list(selected_ids) + [r["id"] for r in target_local]
-        for sid in all_related:
-            row = rows_by_id.get(sid)
-            if row:
-                _ensure_logical_for_sid(con_l, sid, title=row.get("title") or "")
-        con_l.execute("COMMIT")
-    except Exception:
-        with contextlib.suppress(Exception):
-            con_l.execute("ROLLBACK")
-    finally:
-        con_l.close()
+    # 建立所选源与目标同族副本的 logical 归属（仅正式执行 persist=True 时落库；预检纯内存只读）。
+    if persist:
+        con_l = _open_lineage(True)
+        try:
+            con_l.execute("BEGIN IMMEDIATE")
+            all_related = list(selected_ids) + [r["id"] for r in target_local]
+            for sid in all_related:
+                row = rows_by_id.get(sid)
+                if row:
+                    _ensure_logical_for_sid(con_l, sid, title=row.get("title") or "")
+            con_l.execute("COMMIT")
+        except Exception:
+            with contextlib.suppress(Exception):
+                con_l.execute("ROLLBACK")
+        finally:
+            con_l.close()
 
     sids_all = [r["id"] for r in target_local] + selected_ids
     edge_map = _edge_mapping_info(sids_all)
 
-    con_l = _open_lineage(True)
+    con_l = _open_lineage(True) if persist else _open_lineage_ro()
     try:
         inst_hash = {}
         inst_clone = {}
@@ -2804,7 +2885,7 @@ def _build_plan(spec, compute_gates=True):
         family_mask = {}
         involved_lids = {lid_of[s] for s in selected_ids if lid_of.get(s)}
         for lid_v in involved_lids:
-            family_mask[lid_v] = _family_sids(con_l, lid_v)
+            family_mask[lid_v] = _family_sids(con_l, lid_v, persist=persist)
 
         fp_cache = {}
 
@@ -2816,18 +2897,22 @@ def _build_plan(spec, compute_gates=True):
             if sid in fp_cache:
                 return fp_cache[sid]
             fpath = _find_jsonl(sid)
-            ch, sq, inf = _fingerprint_many_cached(con_l, [(sid, fpath, _mask_for(sid, extra_mask_lid))])[0]
+            ch, sq, inf = _fingerprint_many_cached(
+                con_l, [(sid, fpath, _mask_for(sid, extra_mask_lid))], write_cache=persist
+            )[0]
             fp_cache[sid] = (ch, sq, inf, fpath)
             return fp_cache[sid]
 
-        # 预批量预热本地候选指纹（单连接批量 IN 查询 + miss 批量算 + 批量写回）。
+        # 预批量预热本地候选指纹（单连接批量 IN 查询 + miss 批量算；persist=False 时只读不写回缓存）。
         warm_sids = _uniq(
             [s for s in selected_ids if ((rows_by_id.get(s) or {}).get("transport") or "local") == "local"]
             + [tr["id"] for tr in target_local if (tr.get("transport") or "local") == "local"]
         )
         warm_entries = [(_s, _find_jsonl(_s), _mask_for(_s)) for _s in warm_sids if _s not in fp_cache]
         if warm_entries:
-            for _e, (_ch, _sq, _inf) in zip(warm_entries, _fingerprint_many_cached(con_l, warm_entries)):
+            for _e, (_ch, _sq, _inf) in zip(
+                warm_entries, _fingerprint_many_cached(con_l, warm_entries, write_cache=persist)
+            ):
                 fp_cache[_e[0]] = (_ch, _sq, _inf, _e[1])
 
         target_by_lid = collections.defaultdict(list)
@@ -3008,7 +3093,7 @@ def _build_plan(spec, compute_gates=True):
                 blocked, executable = True, False
                 planned_action = "blocked"
                 status_label = status_label + "（云端映射未确认）"
-                reason = "E3 守卫：该会话存在 edge_sync_mapping 云端映射，移动前需确认清理映射或改用复制模式"
+                reason = "E3 守卫：该会话存在 edge_sync_mapping 云端映射，移动前需确认清理映射（可改用复制模式，或显式加 --reset-cloud-mapping 后重试）"
             elif edge_mapped and imode == "move" and confirm_mapping:
                 reason = (reason + "；" if reason else "") + "已确认移动时清理旧 msg_channel 映射（回滚可恢复）"
 
@@ -3073,12 +3158,15 @@ def _build_plan(spec, compute_gates=True):
         if transcript_missing_any:
             block_reasons.append("所选会话中包含本地 JSONL 转录文件缺失的会话，无法复制或迁移")
 
-        if compute_gates:
+        if compute_gates and persist:
             ok_lock, err_lock = _test_db_lock()
             gates.append({"key": "db_lock", "ok": bool(ok_lock), "warn": False,
                           "label": "数据库写锁可用" if ok_lock else "数据库当前被占用，无法取得写锁"})
             if not ok_lock:
                 block_reasons.append("数据库写锁检查失败：%s" % (err_lock or "被其他进程占用"))
+        elif compute_gates and not persist:
+            gates.append({"key": "db_lock", "ok": True, "warn": False, "checked": False,
+                          "label": "数据库写锁将在正式执行时于事务内检查（预检/预览不实测抢写锁）"})
         else:
             gates.append({"key": "db_lock", "ok": True, "warn": False, "label": "在跨进程迁移锁内事务执行"})
 
@@ -3140,8 +3228,9 @@ def _group_names_for_sids(sids):
         con_l.close()
 
 
-def precheck(spec):
-    plan = _build_plan(spec or {}, compute_gates=True)
+def precheck(spec, persist=False):
+    """预检/预览入口：默认只读（不落 family_alias、不抢 workbuddy.db 写锁）；正式执行请走 execute_transfer。"""
+    plan = _build_plan(spec or {}, compute_gates=True, persist=bool(persist))
     clean_items = []
     for it in plan["items"]:
         d = dict(it)
@@ -3161,7 +3250,7 @@ def _backup_db_to(dst_path):
     if _HOOKS.get("backup_db"):
         _HOOKS["backup_db"](dst_path)
         return dst_path
-    src = sqlite3.connect("file:%s?mode=ro" % db_file().replace("?", "%3F"), uri=True, timeout=15)
+    src = sqlite3.connect(_sqlite_ro_uri(db_file()), uri=True, timeout=15)
     dst = sqlite3.connect(dst_path)
     try:
         src.backup(dst)
@@ -3220,9 +3309,14 @@ def _place_staged_files(st, placed_files):
         return
     os.replace(_win_lp(st["stage_jsonl"]), _win_lp(st["dst_jsonl"]))
     placed_files.append(st["dst_jsonl"])
-    if st.get("stage_dir") and os.path.isdir(_win_lp(st["stage_dir"])) and not os.path.exists(_win_lp(st["dst_dir"])):
-        _move_path(st["stage_dir"], st["dst_dir"])
-        placed_files.append(st["dst_dir"])
+    if st.get("stage_dir") and os.path.isdir(_win_lp(st["stage_dir"])):
+        if not os.path.exists(_win_lp(st["dst_dir"])):
+            _move_path(st["stage_dir"], st["dst_dir"])
+            placed_files.append(st["dst_dir"])
+        else:
+            # dst_dir 已存在时合并复制暂存目录内容，避免附属目录文件丢失；不覆盖删除原有未冲突文件。
+            shutil.copytree(_win_lp(st["stage_dir"]), _win_lp(st["dst_dir"]), dirs_exist_ok=True)
+            _rmtree_lp(st["stage_dir"])
     if st.get("acp_data") is not None and st.get("dst_acp"):
         _write_json_atomic(st["dst_acp"], st["acp_data"])
         placed_files.append(st["dst_acp"])
@@ -3425,8 +3519,8 @@ def execute_transfer(spec):
         with contextlib.suppress(Exception):
             _cleanup_quarantine_staging()
 
-        # 锁内重跑 planner（不取非递归锁，DB 写锁由下方 BEGIN IMMEDIATE 保证）。
-        plan = _build_plan(spec, compute_gates=False)
+        # 锁内重跑 planner（不取非递归锁，DB 写锁由下方 BEGIN IMMEDIATE 保证；正式执行 persist=True）。
+        plan = _build_plan(spec, compute_gates=False, persist=True)
         strict = spec.get("strict", True)
         if strict and plan.get("blocked"):
             _raise("PRECHECK_BLOCKED", "；".join(plan.get("block_reasons") or ["预检未通过"]) or "预检未通过")
@@ -3555,6 +3649,7 @@ def execute_transfer(spec):
                     target_jsonl_real = _find_jsonl(it["src_sid"])
 
                 # 先把 src/new 两个 sid 都纳入家族别名，再算源 hash（防 Issue #49）。
+                post_precomp_hash, post_precomp_stat, post_mask = None, None, None
                 con_l = _open_lineage(True)
                 try:
                     if action in ("copy", "overwrite_clone") and new_sid:
@@ -3564,10 +3659,23 @@ def execute_transfer(spec):
                     if action in ("copy", "overwrite_clone") and new_sid:
                         _register_alias(con_l, new_sid, lid)
                     con_l.commit()
-                    ch, seq, info = _compute_for_sids(it["src_sid"], extra_sids=(new_sid or dst_sid,), con_l=con_l)
+                    src_path_known = _find_jsonl(it["src_sid"], src_row.get("cwd"))
+                    ch, seq, info = _compute_for_sids(
+                        it["src_sid"], extra_sids=(new_sid or dst_sid,), con_l=con_l, jsonl_path=src_path_known
+                    )
+                    # 在写事务外预先计算暂存副本指纹（暂存 JSONL 已完整落盘，路径与内容均已确定）。
+                    post_mask = _family_sids(con_l, lid) | {it["src_sid"], dst_sid}
+                    if action in ("copy", "overwrite_clone") and st and st.get("stage_jsonl"):
+                        post_precomp_hash = _fingerprint_file(st["stage_jsonl"], post_mask, with_raw=False)[0]
+                        pst = os.stat(_win_lp(st["stage_jsonl"]))
+                        post_precomp_stat = (pst.st_size, pst.st_mtime_ns)
                 finally:
                     con_l.close()
                 pre_hash = ch
+                src_file_stat = None
+                if src_path_known and os.path.isfile(_win_lp(src_path_known)):
+                    sst = os.stat(_win_lp(src_path_known))
+                    src_file_stat = (sst.st_size, sst.st_mtime_ns)
                 exp_hashes = spec.get("expected_hashes") or {}
                 if it["src_sid"] in exp_hashes and exp_hashes[it["src_sid"]] != pre_hash:
                     _abort_uncommitted_prep(st_list, created_alias_sids)
@@ -3603,6 +3711,8 @@ def execute_transfer(spec):
                     "files": {"backup_jsonl": backup_jsonl, "dst_jsonl": target_jsonl_real},
                     "extras": extras_meta, "st": st, "status": "committed",
                     "group_names": it.get("group_names") or [],
+                    "_post_precomp_hash": post_precomp_hash, "_post_precomp_stat": post_precomp_stat,
+                    "_post_mask": post_mask, "_src_file_stat": src_file_stat, "_src_path_known": src_path_known,
                 }
                 if it.get("decision") == "overwrite_clone":
                     entry["overwrite_downgraded"] = False
@@ -3631,6 +3741,15 @@ def execute_transfer(spec):
 
         placed_files = []
         db_committed = False
+        warnings = list(plan.get("warnings") or [])
+        comp_errors = []
+        # 写事务前一次性建好 JSONL 路径快照映射；写事务内绝不触发 _jsonl_index / _find_jsonl / _open_lineage。
+        jsonl_path_snap = {}
+        for e in exec_entries:
+            if e["action"] == "move":
+                jsonl_path_snap[e["src_sid"]] = e["files"].get("dst_jsonl")
+            else:
+                jsonl_path_snap[e["dst_sid"]] = (e.get("files") or {}).get("dst_jsonl") or (e.get("st") or {}).get("dst_jsonl")
         con_w = _open_workbuddy_rw(15)
         tables = set()
         try:
@@ -3679,14 +3798,15 @@ def execute_transfer(spec):
             if "automations" in tables and "owner_user_id" in _cols(con_w, "automations"):
                 explicit_auto = spec.get("automation_ids") or []
                 if explicit_auto and any((it["extras"] or {}).get("automations") for it in exec_items):
-                    pha = ",".join("?" * len(explicit_auto))
-                    for arow in con_w.execute("SELECT id, owner_user_id FROM automations WHERE id IN (%s)" % pha,
-                                              list(explicit_auto)).fetchall():
-                        if arow[1] and arow[1] != default_to_uid:
-                            auto_ids_all.append(arow[0])
-                            auto_items_all.append({"id": arow[0], "owner_user_id": arow[1]})
-                            con_w.execute("UPDATE automations SET owner_user_id=? WHERE id=? AND owner_user_id=?",
-                                          (default_to_uid, arow[0], arow[1]))
+                    for auto_chunk in _batched(explicit_auto, 500):
+                        pha = ",".join("?" * len(auto_chunk))
+                        for arow in con_w.execute("SELECT id, owner_user_id FROM automations WHERE id IN (%s)" % pha,
+                                                  auto_chunk).fetchall():
+                            if arow[1] and arow[1] != default_to_uid:
+                                auto_ids_all.append(arow[0])
+                                auto_items_all.append({"id": arow[0], "owner_user_id": arow[1]})
+                                con_w.execute("UPDATE automations SET owner_user_id=? WHERE id=? AND owner_user_id=?",
+                                              (default_to_uid, arow[0], arow[1]))
 
             for e in exec_entries:
                 action = e["action"]
@@ -3711,14 +3831,22 @@ def execute_transfer(spec):
                         ).fetchall()
                         switch_ids = [x[0] for x in ev_rows]
                         if switch_ids:
-                            con_w.execute(
-                                "UPDATE session_model_switch_events SET user_id=? WHERE id IN (%s)" % ",".join("?" * len(switch_ids)),
-                                [e["to_uid"]] + switch_ids,
-                            )
+                            for sw_chunk in _batched(switch_ids, 400):
+                                con_w.execute(
+                                    "UPDATE session_model_switch_events SET user_id=? WHERE id IN (%s)" % ",".join("?" * len(sw_chunk)),
+                                    [e["to_uid"]] + sw_chunk,
+                                )
                     e["switch_ids"] = switch_ids
                     e["post_row_json"] = dict(e["pre_row_json"], user_id=e["to_uid"], space_id=mapped_sp, unread=0)
-                    # 目标文件 hash 重新实测（含家族遮蔽）。
-                    e["post_hash"] = _compute_for_sids(e["src_sid"], extra_sids=(e["src_sid"],), use_cache=False)[0] or e["pre_hash"]
+                    # move 不改动 JSONL 内容，post_hash 即 pre_hash；事务内只做零读取的 os.stat 核对窗口内未变。
+                    sp_stat = jsonl_path_snap.get(e["src_sid"])
+                    cur_stat = None
+                    if sp_stat and os.path.isfile(_win_lp(sp_stat)):
+                        stt = os.stat(_win_lp(sp_stat))
+                        cur_stat = (stt.st_size, stt.st_mtime_ns)
+                    if e.get("_src_file_stat") is not None and cur_stat != e["_src_file_stat"]:
+                        _raise("SESSION_CHANGED", "源转录文件在写入窗口内发生变化，已安全取消本批迁移（0 部分写入）")
+                    e["post_hash"] = e["pre_hash"]
                 elif action == "copy":
                     src_sp = _space_row_for(con_w, e["pre_row_json"].get("space_id"))
                     mapped_sp = _map_space_id(con_w, e["to_uid"], e["pre_row_json"].get("space_id"), src_space_row=src_sp)
@@ -3762,7 +3890,12 @@ def execute_transfer(spec):
                             "last_activity_at": src_la_at if src_la_at is not None else t_ms,
                             "unread": 0, "space_id": mapped_sp,
                         })
-                        if src_dict.get("status") in BUSY_STATUSES:
+                        # 原生 group_id/group_title 属于源账号的云端定时任务分组，跨账号复制不继承（防挂到目标账号同名/占用任务上）。
+                        if "group_id" in new_dict:
+                            new_dict["group_id"] = None
+                        if "group_title" in new_dict:
+                            new_dict["group_title"] = None
+                        if str(src_dict.get("status") or "").lower() in _BUSY_STATUS_LOWER:
                             new_dict["status"] = "completed"
                         if "deleted_at" in new_dict:
                             new_dict["deleted_at"] = src_dict.get("deleted_at")
@@ -3778,40 +3911,55 @@ def execute_transfer(spec):
                         "user_id": pr[0], "space_id": pr[1], "updated_at": pr[2],
                         "title": pr[3], "custom_title": pr[4], "unread": pr[5],
                     }
-                    e["post_hash"] = _compute_for_sids(e["dst_sid"], extra_sids=(e["src_sid"], e["dst_sid"]), use_cache=False)[0] or e["pre_hash"]
+                    dst_real_p = jsonl_path_snap.get(e["dst_sid"]) or e["st"]["dst_jsonl"]
+                    stt = os.stat(_win_lp(dst_real_p)) if os.path.isfile(_win_lp(dst_real_p)) else None
+                    cur_stat = (stt.st_size, stt.st_mtime_ns) if stt else None
+                    if e.get("_post_precomp_hash") and cur_stat is not None and cur_stat == e.get("_post_precomp_stat"):
+                        e["post_hash"] = e["_post_precomp_hash"]
+                    elif e.get("recovered_existing") and dst_real_p:
+                        e["post_hash"] = _fingerprint_file(dst_real_p, e.get("_post_mask"), with_raw=False)[0] or e["pre_hash"]
+                    else:
+                        _raise("SESSION_CHANGED", "副本暂存文件在落位窗口内发生变化，已安全取消本批迁移")
                 elif action == "overwrite_clone":
-                    # 覆盖工具克隆副本：先 os.replace 文件，再更新目标行。备份已在事务前做好。
+                    # 覆盖工具克隆副本：先 os.replace 文件，再更新目标行并核对 rowcount。备份已在事务前做好。
                     real_target = e["files"]["dst_jsonl"]
                     os.replace(e["st"]["stage_jsonl"], real_target)
                     e["files"]["dst_jsonl"] = real_target
-                    con_w.execute(
-                        "UPDATE sessions SET title=?, custom_title=?, updated_at=?, status=CASE WHEN status IN ('working','running','pending','in_progress','error') THEN 'completed' ELSE status END WHERE id=? AND user_id=?",
+                    cur_u = con_w.execute(
+                        "UPDATE sessions SET title=?, custom_title=?, updated_at=?, status=CASE WHEN LOWER(COALESCE(status,'')) IN ('working','running','pending','in_progress','error') THEN 'completed' ELSE status END WHERE id=? AND user_id=?",
                         (e["pre_row_json"].get("title"), e["pre_row_json"].get("custom_title"), t_ms, e["dst_sid"], e["to_uid"]),
                     )
-                    e["post_hash"] = _compute_for_sids(e["dst_sid"], extra_sids=(e["src_sid"], e["dst_sid"]), use_cache=False)[0] or e["pre_hash"]
+                    if cur_u.rowcount != 1:
+                        _raise("SESSION_CHANGED", "覆盖克隆的目标行更新行数异常，已整体回滚")
+                    stt = os.stat(_win_lp(real_target)) if os.path.isfile(_win_lp(real_target)) else None
+                    cur_stat = (stt.st_size, stt.st_mtime_ns) if stt else None
+                    if e.get("_post_precomp_hash") and cur_stat is not None and cur_stat == e.get("_post_precomp_stat"):
+                        e["post_hash"] = e["_post_precomp_hash"]
+                    else:
+                        e["post_hash"] = _fingerprint_file(real_target, e.get("_post_mask"), with_raw=False)[0] or e["pre_hash"]
                     e["post_row_json"] = dict(e["pre_row_json"], updated_at=t_ms)
 
-            # COMMIT 前把 lineage 标记 committing 并写入 post_hash / post_row_json。
+            con_w.execute("COMMIT")
+            db_committed = True
+
+            # workbuddy.db 提交后再更新 lineage.db 为 committing（不在主库写锁内开新的 SQLite 连接）。
             con_lc = _open_lineage(True)
             try:
                 con_lc.execute("BEGIN IMMEDIATE")
                 con_lc.execute("UPDATE op_batch SET status='committing', db_backup=? WHERE op_id=?", (backup_path, op_id))
-                for e in exec_entries:
+                for i_e, e in enumerate(exec_entries):
                     con_lc.execute(
                         "UPDATE op_item SET post_hash=?, post_row_json=?, switch_ids_json=?, files_json=? WHERE item_id=?",
                         (e["post_hash"], _j(e.get("post_row_json") or {}), _j(e.get("switch_ids") or []),
-                         _j(e.get("files") or {}), "%s-%03d" % (op_id, exec_entries.index(e))),
+                         _j(e.get("files") or {}), "%s-%03d" % (op_id, i_e)),
                     )
                 con_lc.execute("COMMIT")
-            except Exception:
+            except Exception as lc_ex:
                 with contextlib.suppress(Exception):
                     con_lc.execute("ROLLBACK")
-                raise
+                warnings.append("批次账本中间状态更新失败（主数据已提交，不影响回滚）：%s" % lc_ex)
             finally:
                 con_lc.close()
-
-            con_w.execute("COMMIT")
-            db_committed = True
         except Exception as ex:
             if not db_committed:
                 with contextlib.suppress(Exception):
@@ -3819,21 +3967,31 @@ def execute_transfer(spec):
                 # 文件补偿：新建落盘文件移到 recycle（绝不硬删）；overwrite 覆盖恢复备份文件。
                 for fp in placed_files:
                     if os.path.exists(fp):
-                        _move_to_recycle(fp, os.path.join(op_id, "failed-rollback"))
+                        if not _move_to_recycle(fp, os.path.join(op_id, "failed-rollback")):
+                            comp_errors.append({"path": fp, "action": "recycle_new_file", "error": "移入回收区失败（文件仍保留在原处）"})
                 _abort_uncommitted_prep(st_list, created_alias_sids)
                 for e in exec_entries:
                     if e["action"] == "overwrite_clone" and e["files"].get("backup_jsonl") and os.path.isfile(e["files"]["backup_jsonl"]):
+                        tmpb = e["files"]["dst_jsonl"] + ".wbt-restore-" + uuid.uuid4().hex[:6]
                         try:
-                            tmpb = e["files"]["dst_jsonl"] + ".wbt-restore-" + uuid.uuid4().hex[:6]
                             shutil.copy2(e["files"]["backup_jsonl"], tmpb)
                             os.replace(tmpb, e["files"]["dst_jsonl"])
-                        except OSError:
-                            pass
+                        except Exception as comp_ex:
+                            comp_errors.append({"path": e["files"]["dst_jsonl"], "action": "restore_overwrite_backup",
+                                                "error": str(comp_ex)})
+                        finally:
+                            with contextlib.suppress(OSError):
+                                if os.path.exists(tmpb):
+                                    os.remove(tmpb)
+            if comp_errors:
+                for ce in comp_errors:
+                    warnings.append("补偿恢复未完成：%s（%s）：%s" % (ce.get("action"), ce.get("path"), ce.get("error")))
             con_lf = _open_lineage(True)
             try:
-                summ = {"error": str(ex), "recoverable": not db_committed}
-                con_lf.execute("UPDATE op_batch SET status='failed', status_label=?, summary_json=? WHERE op_id=?",
-                               ("写入失败（已回滚）" if not db_committed else "数据库已提交（后续补偿中）", _j(summ), op_id))
+                summ = {"error": str(ex), "recoverable": not db_committed, "compensation_errors": comp_errors}
+                con_lf.execute("UPDATE op_batch SET status='failed', status_label=?, summary_json=?, warnings_json=? WHERE op_id=?",
+                               ("写入失败（已回滚）" if not db_committed else "数据库已提交（后续补偿中）",
+                                _j(summ), _j(warnings), op_id))
                 con_lf.commit()
             except Exception:
                 with contextlib.suppress(Exception):
@@ -3841,21 +3999,32 @@ def execute_transfer(spec):
             finally:
                 con_lf.close()
             if _is_tool_error(ex):
+                try:
+                    ex.compensation_errors = comp_errors
+                except Exception:
+                    pass
                 raise
-            _raise("DB_ERROR", "写入数据库失败，已回滚事务并回收临时文件：%s" % ex)
+            comp_note = ("；补偿恢复警告：%d 项未自动完成，详见批次 warnings/备份" % len(comp_errors)) if comp_errors else ""
+            cls_err = _tool_error_class() or _FallbackToolError
+            err_obj = cls_err("DB_ERROR", "写入数据库失败，已回滚事务并回收临时文件：%s%s" % (ex, comp_note))
+            try:
+                err_obj.compensation_errors = comp_errors
+            except Exception:
+                pass
+            raise err_obj
         finally:
             con_w.close()
         # 清理未落位的暂存残留（如 overwrite_clone 的 staging 附属目录），移入 recycle/quarantine 不遗留隐藏垃圾。
         _cleanup_staging(st_list)
 
         # COMMIT 成功后执行非关键随附钩子（失败只记 warnings）。
-        warnings = list(plan.get("warnings") or [])
         committed_entries = [e for e in exec_entries if e.get("status") == "committed"]
         memory_rec, conn_rec = None, None
         memory_records, connector_records = [], []
         cloud_mapping = None
         cloud_mapping_records = []
         by_src = collections.defaultdict(list)
+        plan_item_by_src = {x["src_sid"]: x for x in plan["items"]}
         for e in committed_entries:
             by_src[e["from_uid"]].append(e)
         for src_u, ents in by_src.items():
@@ -3881,12 +4050,10 @@ def execute_transfer(spec):
                             conn_rec = cr
                 except Exception as e:
                     warnings.append("连接器随附失败（主数据已提交）：%s" % e)
+            # 仅删除明确勾选 extras.cloud_mapping 的移动会话映射；confirm_mapping_move 只放行 E3 门禁，不作为删映射依据。
             cm_sids = [
                 e["src_sid"] for e in ents
-                if e["action"] == "move" and (
-                    (e["extras"] or {}).get("cloud_mapping")
-                    or (spec.get("confirm_mapping_move") and next((x.get("edge_mapped") for x in plan["items"] if x["src_sid"] == e["src_sid"]), False))
-                )
+                if e["action"] == "move" and (e["extras"] or {}).get("cloud_mapping")
             ]
             cm_sids = _uniq(cm_sids)
             if cm_sids and _HOOKS.get("reset_cloud_mapping"):
@@ -3953,7 +4120,7 @@ def execute_transfer(spec):
                     "title": e["title"], "pre_row_json": e["pre_row_json"], "post_row_json": e["post_row_json"],
                     "pre_hash": e["pre_hash"], "post_hash": e["post_hash"], "action": e["action"],
                     "mode": e["mode"], "status": e["status"], "switch_event_ids": e.get("switch_ids") or [],
-                    "logical_id": e["logical_id"], "files": e.get("files") or {},
+                    "logical_id": e["logical_id"], "files": e.get("files") or {}, "extras": e.get("extras") or {},
                 }
                 for e in committed_entries
             ],
@@ -3973,8 +4140,13 @@ def execute_transfer(spec):
             con_l.execute(
                 "UPDATE op_batch SET status='committed', committed_at=?, status_label='已提交', manifest_path=?, "
                 "summary_json=?, warnings_json=? WHERE op_id=?",
-                (committed_at_iso, mpath, _j({"moved": moved_n, "copied": copied_n, "written": written_n,
-                                               "skipped": len(skipped_plan_items)}), _j(warnings), op_id),
+                (committed_at_iso, mpath, _j({
+                    "moved": moved_n, "copied": copied_n, "written": written_n,
+                    "skipped": len(skipped_plan_items),
+                    "moved_spaces": moved_spaces_all, "merged_spaces": merged_spaces_all,
+                    "copied_spaces": copied_spaces_all,
+                    "automation_ids": auto_ids_all, "automation_items": auto_items_all,
+                }), _j(warnings), op_id),
             )
             for idx, e in enumerate(committed_entries):
                 item_status = "committed"
@@ -4102,7 +4274,7 @@ def _tail_lines_after_norm(raw_lines, norm_count):
     seen = 0
     out = []
     for ln in raw_lines or []:
-        if ORIGIN_RE.search(ln) or not ln.strip():
+        if is_origin_line(ln) or not ln.strip():
             continue
         if seen >= norm_count:
             out.append(ln.rstrip("\r\n"))
@@ -4131,7 +4303,7 @@ def fast_forward(from_sid, to_sid):
             lb = _logical_for_sid(con_l, to_sid)
             if not la or la != lb:
                 _raise("NOT_FAST_FORWARD", "两个会话不属于同一血缘家族，禁止快进覆盖")
-            mask = _family_sids(con_l, la) | {from_sid, to_sid}
+            mask = _family_sids(con_l, la, persist=True) | {from_sid, to_sid}
         finally:
             con_l.close()
 
@@ -4151,30 +4323,6 @@ def fast_forward(from_sid, to_sid):
         backup_jsonl = os.path.join(backups_dir(), "fp-backup-%s.jsonl" % op_id)
         shutil.copy2(to_p, backup_jsonl)
 
-        try:
-            with open(to_p, "rb") as fb:
-                orig_bytes = fb.read()
-            orig_text = orig_bytes.decode("utf-8", errors="surrogateescape")
-            body = orig_text
-            if body and not body.endswith("\n"):
-                body += "\n"
-            body += "".join(x + "\n" for x in extra_lines)
-            fd, tmp_p = tempfile.mkstemp(dir=os.path.dirname(to_p), prefix=".wbt-ff-", suffix=".tmp")
-            try:
-                with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape", newline="\n") as tf:
-                    tf.write(body)
-                    tf.flush()
-                    with contextlib.suppress(OSError):
-                        os.fsync(tf.fileno())
-                os.replace(tmp_p, to_p)
-            finally:
-                if os.path.exists(tmp_p):
-                    with contextlib.suppress(OSError):
-                        os.remove(tmp_p)
-        except Exception as e:
-            _raise("WRITE_FAILED", "快进写入目标转录失败，原文件保持不变：%s" % e)
-
-        post_hash, _post_seq, post_inf = _fingerprint_file(to_p, mask, with_raw=False)
         now_i, t_ms = now_iso(), now_ms()
         uid_map, _ = _accounts_info()
         stamp = _stamp()
@@ -4184,10 +4332,94 @@ def fast_forward(from_sid, to_sid):
             "to_uid": rows[to_sid].get("user_id"), "title": _display_title(rows[to_sid]),
             "pre_row_json": {"user_id": rows[to_sid].get("user_id"), "updated_at": rows[to_sid].get("updated_at")},
             "post_row_json": {"user_id": rows[to_sid].get("user_id"), "updated_at": rows[to_sid].get("updated_at")},
-            "pre_hash": dst_pre_hash, "post_hash": post_hash, "action": "fast_forward", "mode": "copy",
+            "pre_hash": dst_pre_hash, "post_hash": None, "action": "fast_forward", "mode": "copy",
             "status": "committed", "files": {"backup_jsonl": backup_jsonl, "dst_jsonl": to_p},
             "logical_id": la, "switch_event_ids": [],
         }
+
+        expected_post_hash = None
+        tmp_p = None
+        try:
+            with open(to_p, "rb") as fb:
+                orig_bytes = fb.read()
+            orig_text = orig_bytes.decode("utf-8", errors="surrogateescape")
+            body = orig_text
+            if body and not body.endswith("\n"):
+                body += "\n"
+            body += "".join(x + "\n" for x in extra_lines)
+            fd, tmp_p = tempfile.mkstemp(dir=os.path.dirname(to_p), prefix=".wbt-ff-", suffix=".tmp")
+            with os.fdopen(fd, "w", encoding="utf-8", errors="surrogateescape", newline="\n") as tf:
+                tf.write(body)
+                tf.flush()
+                with contextlib.suppress(OSError):
+                    os.fsync(tf.fileno())
+            expected_post_hash = _fingerprint_file(tmp_p, mask, with_raw=False)[0]
+
+            # 在覆盖目标 JSONL 之前先把批次预写进 lineage.db（status='committing'，与 _recover_prepared_inner 识别一致），
+            # 确保覆盖后任意时刻崩溃都有 backup_jsonl / pre_hash / post_hash / dst_sid 可查并恢复确认。
+            item["post_hash"] = expected_post_hash
+            con_l = _open_lineage(True)
+            try:
+                con_l.execute("BEGIN IMMEDIATE")
+                con_l.execute(
+                    "INSERT OR REPLACE INTO op_batch"
+                    "(id, op_id, kind, mode, status, from_uid, to_uid, from_label, to_label, to_name,"
+                    " created_at, status_label, summary_json, manifest_path, warnings_json, expected_json) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (op_id, op_id, "fast_forward", "copy", "committing", item["from_uid"], item["to_uid"],
+                     _label_for_uid(item["from_uid"], uid_map), _label_for_uid(item["to_uid"], uid_map),
+                     _label_for_uid(item["to_uid"], uid_map), now_i, "快进提交中",
+                     _j({"appended": len(extra_lines), "written": 1}), mpath, "[]",
+                     _j({"items": [{"dst_sid": to_sid, "to_uid": item["to_uid"]}]})),
+                )
+                con_l.execute(
+                    "INSERT OR REPLACE INTO op_item"
+                    "(item_id, id, op_id, src_sid, dst_sid, sid, action, status, from_uid, to_uid, title,"
+                    " pre_row_json, post_row_json, pre_hash, post_hash, switch_ids_json, files_json, extras_json) "
+                    "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                    (op_id + "-000", op_id, op_id, from_sid, to_sid, to_sid, "fast_forward", "committing",
+                     item["from_uid"], item["to_uid"], item["title"], _j(item["pre_row_json"]),
+                     _j(item["post_row_json"]), dst_pre_hash, expected_post_hash, "[]", _j(item["files"]), "{}"),
+                )
+                con_l.execute("COMMIT")
+            except Exception as e:
+                with contextlib.suppress(Exception):
+                    con_l.execute("ROLLBACK")
+                con_l.close()
+                _raise("DB_ERROR", "快进预写账本失败，已中止覆盖（原文件未改动）：%s" % e)
+            con_l.close()
+
+            os.replace(tmp_p, to_p)
+            tmp_p = None
+        except Exception as e:
+            if tmp_p and os.path.exists(tmp_p):
+                with contextlib.suppress(OSError):
+                    os.remove(tmp_p)
+            # 若账本已预写而覆盖失败，标记批次 failed，避免后续恢复误标 committed。
+            with contextlib.suppress(Exception):
+                con_fb = _open_lineage(True)
+                try:
+                    con_fb.execute("UPDATE op_batch SET status='failed', status_label='快进未完成（原文件未改动或已恢复）' WHERE op_id=? AND status IN ('prepared','committing')", (op_id,))
+                    con_fb.commit()
+                finally:
+                    con_fb.close()
+            if _is_tool_error(e):
+                raise
+            _raise("WRITE_FAILED", "快进写入目标转录失败，原文件保持不变：%s" % e)
+
+        post_hash, _post_seq, post_inf = _fingerprint_file(to_p, mask, with_raw=False)
+        item["post_hash"] = post_hash or expected_post_hash
+        item["post_row_json"] = {"user_id": rows[to_sid].get("user_id"), "updated_at": max(t_ms, rows[from_sid].get("updated_at") or 0)}
+        manifest_warnings = []
+        # 快进覆盖目标 JSONL 后同步 sessions.updated_at，便于客户端侧边栏感知追加（不动 created_at）。
+        try:
+            con_w_u = _open_workbuddy_rw(5)
+            try:
+                con_w_u.execute("UPDATE sessions SET updated_at=? WHERE id=?", (item["post_row_json"]["updated_at"], to_sid))
+            finally:
+                con_w_u.close()
+        except Exception as e:
+            manifest_warnings.append("目标会话 updated_at 更新失败（不影响快进内容）：%s" % e)
         manifest = {
             "version": 3, "op_id": op_id, "kind": "fast_forward", "mode": "fast_forward",
             "created_at": now_i, "committed_at": now_i, "committed_ts": time.time(),
@@ -4197,7 +4429,7 @@ def fast_forward(from_sid, to_sid):
             "moved": 0, "copied": 0, "written": 1, "skipped": 0, "skipped_items": [],
             "switch_event_ids": [], "moved_spaces": [], "merged_spaces": [], "skipped_spaces": [],
             "copied_spaces": [], "automation_ids": [], "automation_items": [], "items": [item],
-            "files_created": [], "db_backup": None, "warnings": [], "rolled_back_at": None,
+            "files_created": [], "db_backup": None, "warnings": list(manifest_warnings), "rolled_back_at": None,
             "appended_lines": len(extra_lines),
             "report": "已将 %s 领先的 %d 行同步追加到副本 %s（原文件已备份）" % (from_sid[:8], len(extra_lines), to_sid[:8]),
         }
@@ -4211,7 +4443,7 @@ def fast_forward(from_sid, to_sid):
                 "VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)",
                 (op_id, op_id, "fast_forward", "copy", "committed", item["from_uid"], item["to_uid"],
                  manifest["from"]["name"], manifest["to"]["name"], manifest["to"]["name"],
-                 now_i, now_i, "已快进同步", _j({"appended": len(extra_lines), "written": 1}), mpath, "[]"),
+                 now_i, now_i, "已快进同步", _j({"appended": len(extra_lines), "written": 1}), mpath, _j(manifest_warnings)),
             )
             con_l.execute(
                 "INSERT OR REPLACE INTO op_item"
@@ -4236,18 +4468,24 @@ def fast_forward(from_sid, to_sid):
         except Exception as e:
             with contextlib.suppress(Exception):
                 con_l.execute("ROLLBACK")
-            # 元数据失败也保持可恢复：写清单文件并尝试恢复原文件。
-            with contextlib.suppress(Exception):
-                shutil.copy2(backup_jsonl, to_p)
-            _raise("DB_ERROR", "快进记录写入失败，已恢复原文件备份：%s" % e)
+            # 元数据收尾失败：文件已快进成功且账本中已有 committing 预写（恢复器可凭 post_hash 确认提交），绝不把已写入说成失败回滚。
+            manifest_warnings.append("快进已写入文件，但账本收尾未完成（可由恢复机制确认）：%s" % e)
         finally:
             con_l.close()
-        _write_json_atomic(mpath, manifest)
+        manifest["warnings"] = manifest_warnings
+        manifest_path_out = mpath
+        try:
+            _write_json_atomic(mpath, manifest)
+        except Exception as e:
+            manifest_warnings.append("快进已提交成功，但清单文件写入失败（不影响快进结果与按批次回滚）：%s" % e)
+            manifest["warnings"] = manifest_warnings
+            manifest_path_out = ""
         return {
             "ok": True, "result": "FAST_FORWARDED", "op_id": op_id, "from_sid": from_sid, "to_sid": to_sid,
             "appended": len(extra_lines), "appended_lines": len(extra_lines), "pre_hash": dst_pre_hash,
-            "post_hash": post_hash, "report": manifest["report"], "manifest": mpath, "manifest_path": mpath,
-            "manifest_data": manifest, "warnings": [],
+            "post_hash": post_hash, "report": manifest["report"], "manifest": manifest_path_out,
+            "manifest_path": manifest_path_out,
+            "manifest_data": manifest, "warnings": manifest_warnings,
         }
 
 
@@ -4359,13 +4597,47 @@ def _resolve_rollback_source(ref):
 
 
 def _restore_backup_file(backup_path, target_path):
+    """用 backup_path 覆盖 target_path；覆盖前先把 target_path 当前内容备份为 <target>.pre-restore-<stamp>。
+
+    备份或覆盖失败时抛错并清理临时文件（保留原目标文件与 pre-restore 备份，绝不静默丢失当前内容）。
+    """
     if not backup_path or not os.path.isfile(backup_path) or not target_path:
         return False
     ensure_dir(os.path.dirname(target_path) or ".")
+    t_lp = _win_lp(target_path)
     tmp = target_path + ".wbt-restore-" + uuid.uuid4().hex[:8]
-    shutil.copy2(backup_path, tmp)
-    os.replace(tmp, target_path)
-    return True
+    pre_bak = None
+    btmp = None
+    try:
+        if os.path.isfile(t_lp):
+            pre_bak = "%s.pre-restore-%s" % (target_path, _stamp())
+            btmp = pre_bak + ".tmp"
+            shutil.copy2(t_lp, _win_lp(btmp))
+            os.replace(_win_lp(btmp), _win_lp(pre_bak))
+        shutil.copy2(backup_path, _win_lp(tmp))
+        os.replace(_win_lp(tmp), t_lp)
+        return True
+    except Exception:
+        with contextlib.suppress(OSError):
+            if os.path.exists(_win_lp(tmp)):
+                os.remove(_win_lp(tmp))
+        if btmp:
+            with contextlib.suppress(OSError):
+                if os.path.exists(_win_lp(btmp)):
+                    os.remove(_win_lp(btmp))
+        raise
+
+
+def _stat_signature(path):
+    if not path:
+        return None
+    try:
+        if not os.path.isfile(_win_lp(path)):
+            return None
+        st = os.stat(_win_lp(path))
+        return (st.st_size, st.st_mtime_ns)
+    except OSError:
+        return None
 
 
 def _plan_v3_items(con_w, items, batch_kind):
@@ -4375,18 +4647,21 @@ def _plan_v3_items(con_w, items, batch_kind):
         sid = it.get("dst_sid") if act in ("copy", "fast_forward", "overwrite_clone") else it.get("src_sid")
         sid = sid or it.get("src_sid")
         title = it.get("title") or sid
+        fl = it.get("files") or {}
+        p_known = fl.get("dst_jsonl")
+        if not p_known or not os.path.isfile(_win_lp(p_known)):
+            p_known = _find_jsonl(sid) if sid else None
         base = {"sid": sid, "dst_sid": it.get("dst_sid"), "src_sid": it.get("src_sid"),
                 "title": title, "item_action": "noop", "item_action_label": ITEM_ACTION_LABELS["noop"],
-                "reason": "", "_it": it}
+                "reason": "", "_it": it, "_jsonl_path": p_known, "_jsonl_stat": _stat_signature(p_known)}
         if it.get("status") in ("skipped", "rolled_back", "noop") or act in ("skip", "blocked", "noop"):
             base["reason"] = it.get("reason") or "原批次未实际写入此项，无需回滚"
             plans.append(base)
             continue
         if batch_kind == "fast_forward" or act == "fast_forward":
             dst = it.get("dst_sid") or it.get("src_sid")
-            ch = _compute_for_sids(dst, extra_sids=(it.get("src_sid"), dst))[0]
-            fl = it.get("files") or {}
-            if it.get("post_hash") and ch == it.get("post_hash") and os.path.isfile(fl.get("backup_jsonl") or ""):
+            ch = _compute_for_sids(dst, extra_sids=(it.get("src_sid"), dst), jsonl_path=p_known)[0]
+            if it.get("post_hash") and ch and ch == it.get("post_hash") and os.path.isfile(fl.get("backup_jsonl") or ""):
                 base.update({"item_action": "restore_fast_forward",
                              "item_action_label": ITEM_ACTION_LABELS["restore_fast_forward"],
                              "reason": "目标副本指纹未再变化，可从备份恢复", "_cur_hash": ch})
@@ -4397,9 +4672,8 @@ def _plan_v3_items(con_w, items, batch_kind):
             continue
         if act == "overwrite_clone":
             dst = it.get("dst_sid")
-            ch = _compute_for_sids(dst, extra_sids=(it.get("src_sid"), dst))[0]
-            fl = it.get("files") or {}
-            if it.get("post_hash") and ch == it.get("post_hash") and os.path.isfile(fl.get("backup_jsonl") or ""):
+            ch = _compute_for_sids(dst, extra_sids=(it.get("src_sid"), dst), jsonl_path=p_known)[0]
+            if it.get("post_hash") and ch and ch == it.get("post_hash") and os.path.isfile(fl.get("backup_jsonl") or ""):
                 base.update({"item_action": "restore_overwrite", "item_action_label": "恢复覆盖前克隆文件",
                              "reason": "目标克隆未再变化，可还原覆盖前内容"})
             else:
@@ -4420,15 +4694,19 @@ def _plan_v3_items(con_w, items, batch_kind):
                 base.update({"item_action": "skip_moved_on", "item_action_label": ITEM_ACTION_LABELS["skip_moved_on"],
                              "reason": "当前已不在目标账号（可能已再次迁移），不强拽回"})
             else:
-                cur_h = _compute_for_sids(sid, extra_sids=(it.get("src_sid"),))[0]
+                cur_h = _compute_for_sids(sid, extra_sids=(it.get("src_sid"),), jsonl_path=p_known)[0]
                 post_h = it.get("post_hash")
-                if post_h is None or cur_h == post_h:
+                if post_h and cur_h and cur_h == post_h:
                     base.update({"item_action": "revert_move", "item_action_label": ITEM_ACTION_LABELS["revert_move"],
                                  "reason": "归属将精确退回 %s，空间与模型切换记录同步还原" % (from_u or "")[:10]})
+                elif cur_h is None:
+                    base.update({"item_action": "skip_changed", "item_action_label": ITEM_ACTION_LABELS["skip_changed"],
+                                 "reason": "目标转录文件缺失或无法读取，已保护跳过撤回"})
                 else:
                     base.update({"item_action": "clone_to_source",
                                  "item_action_label": ITEM_ACTION_LABELS["clone_to_source"],
-                                 "reason": "目标账号在移动后又聊了新内容：另存最新内容恢复副本到原账号，目标侧会话保留不动"})
+                                 "reason": ("缺少迁移后指纹校验记录或" if not post_h else "") +
+                                           "目标账号在移动后有新内容：另存最新内容恢复副本到原账号，目标侧会话保留不动"})
         elif act == "copy":
             to_u = it.get("to_uid") or (it.get("post_row_json") or {}).get("user_id")
             if not row or not alive:
@@ -4438,27 +4716,27 @@ def _plan_v3_items(con_w, items, batch_kind):
                 base.update({"item_action": "skip_moved_on", "item_action_label": ITEM_ACTION_LABELS["skip_moved_on"],
                              "reason": "副本已被移动到其它账号，不跨账号清理"})
             else:
-                cur_h = _compute_for_sids(sid, extra_sids=(it.get("src_sid"), sid))[0]
-                post_h = it.get("post_hash") or it.get("pre_hash")
-                if post_h is None or cur_h == post_h:
+                cur_h = _compute_for_sids(sid, extra_sids=(it.get("src_sid"), sid), jsonl_path=p_known)[0]
+                post_h = it.get("post_hash")
+                if post_h and cur_h and cur_h == post_h:
                     base.update({"item_action": "recycle_clone", "item_action_label": ITEM_ACTION_LABELS["recycle_clone"],
                                  "reason": "副本内容未再变化：DB 软删除并将转录与附属文件移入 recycle 目录（可恢复）"})
                 else:
                     base.update({"item_action": "keep_changed", "item_action_label": ITEM_ACTION_LABELS["keep_changed"],
-                                 "reason": "目标副本在复制后已有新对话，已保留未清理"})
+                                 "reason": "目标副本在复制后已有新对话（或缺少迁移后指纹校验记录），已保留未清理"})
         else:
             base.update({"reason": "未知或不支持的批次项动作：" + str(act)})
         plans.append(base)
     return plans
 
 
-def _move_session_files_to_recycle(sid, op_id):
+def _move_session_files_to_recycle(sid, op_id, path_hint=None):
     """将 JSONL、附属目录、acp 文件移动到 recycle/<op_id>/ 下，返回 (moved_pairs, warnings)。"""
     moved_pairs = []
     warns = []
     rdir = os.path.join(data_dir(), "recycle", op_id)
     ensure_dir(rdir)
-    p = _find_jsonl(sid)
+    p = path_hint if (path_hint and os.path.isfile(_win_lp(path_hint))) else _find_jsonl(sid)
     candidates = []
     if p:
         candidates.append(p)
@@ -4479,13 +4757,16 @@ def _move_session_files_to_recycle(sid, op_id):
 
 
 def _restore_moved_pairs(moved_pairs):
-    for dst, orig in reversed(moved_pairs):
+    """把已移入回收区的文件移回原位；返回失败列表（不静默吞错）供调用方写入 warnings / compensation_errors。"""
+    failures = []
+    for dst, orig in reversed(moved_pairs or []):
         if os.path.exists(_win_lp(dst)):
             try:
                 ensure_dir(os.path.dirname(orig))
                 _move_path(dst, orig)
-            except Exception:  # noqa: BLE001
-                pass
+            except Exception as e:  # noqa: BLE001
+                failures.append({"path": orig, "recycle_path": dst, "action": "restore_recycled_file", "error": str(e)})
+    return failures
 
 
 def _restore_memory_connectors(m, warnings, to_uid, mpath=None):
@@ -4613,34 +4894,63 @@ def _restore_cloud_mapping(cm_recs, reverted_sids, warnings):
                     con.close()
 
 
-def _rollback_spaces_automations(con_w, m, reverted_sids, from_uid, to_uid, warnings, legacy_ids=None):
+def _rollback_spaces_automations(con_w, m, reverted_sids, from_uid, to_uid, warnings, legacy_ids=None,
+                                 sp_from_map=None, sid_from_map=None):
     t_ms = now_ms()
     tables = _tables(con_w)
+    reverted_set = set(reverted_sids or [])
+    sp_from_map = sp_from_map or {}
+    sid_from_map = sid_from_map or {}
     spaces_rev = 0
+
+    def _sp_cur_owner(sid_sp):
+        r = con_w.execute("SELECT user_id FROM spaces WHERE id=?", (sid_sp,)).fetchone() if "spaces" in tables else None
+        return r[0] if r and r[0] else None
+
     for entry in m.get("moved_spaces") or []:
         spid = entry if isinstance(entry, str) else (entry.get("id") or entry.get("space_id") if isinstance(entry, dict) else None)
         if not spid or "spaces" not in tables:
             continue
+        cur_owner = _sp_cur_owner(spid) or to_uid
+        orig_from = sp_from_map.get(spid) or from_uid
+        if not orig_from:
+            continue
+        # NOT EXISTS 保护目标侧未回退仍引用该空间的会话不被夺走空间归属。
         cur = con_w.execute(
             "UPDATE spaces SET user_id=?, updated_at=? WHERE id=? AND user_id=? AND NOT EXISTS ("
             "SELECT 1 FROM sessions WHERE space_id=? AND user_id=? AND " + LIVE_SQL + ")",
-            (from_uid, t_ms, spid, to_uid, spid, to_uid),
+            (orig_from, t_ms, spid, cur_owner, spid, cur_owner),
         )
         spaces_rev += cur.rowcount
     for mg in m.get("merged_spaces") or []:
         if not isinstance(mg, dict) or "spaces" not in tables:
             continue
         src_sp, dst_sp = mg.get("source_space"), mg.get("target_space")
-        sids_in = [s for s in (mg.get("session_ids") or []) if s in reverted_sids]
+        mg_members = mg.get("session_ids") or []
+        mg_from = sp_from_map.get(src_sp)
+        if not mg_from:
+            for msid in mg_members:
+                if sid_from_map.get(msid):
+                    mg_from = sid_from_map[msid]
+                    break
+        mg_from = mg_from or from_uid
+        sids_in = [s for s in mg_members if s in reverted_set]
         if sids_in and src_sp and dst_sp:
-            ph = ",".join("?" * len(sids_in))
-            con_w.execute(
-                "UPDATE sessions SET space_id=? WHERE space_id=? AND user_id=? AND id IN (%s)" % ph,
-                [src_sp, dst_sp, from_uid] + sids_in,
-            )
+            # 按会话实际回退归属的 from_uid 分组分片更新（兼容多来源合并移动）。
+            by_from = collections.defaultdict(list)
+            for s in sids_in:
+                by_from[sid_from_map.get(s) or mg_from].append(s)
+            for f_uid, f_sids in by_from.items():
+                for chunk in _batched(f_sids, 400):
+                    ph = ",".join("?" * len(chunk))
+                    con_w.execute(
+                        "UPDATE sessions SET space_id=? WHERE space_id=? AND user_id=? AND id IN (%s)" % ph,
+                        [src_sp, dst_sp, f_uid] + chunk,
+                    )
         if src_sp:
+            sp_owner = _sp_cur_owner(src_sp) or mg_from
             con_w.execute("UPDATE spaces SET deleted_at=?, updated_at=? WHERE id=? AND user_id=?",
-                          (mg.get("deleted_at_before"), t_ms, src_sp, from_uid))
+                          (mg.get("deleted_at_before"), t_ms, src_sp, sp_owner))
             if "space_folders" in tables and mg.get("folders_before"):
                 fcols = _cols(con_w, "space_folders")
                 for row_f in mg["folders_before"]:
@@ -4663,10 +4973,11 @@ def _rollback_spaces_automations(con_w, m, reverted_sids, from_uid, to_uid, warn
         has_other = con_w.execute(
             "SELECT 1 FROM sessions WHERE space_id=? AND " + LIVE_SQL + " LIMIT 1", (spid,)
         ).fetchone()
-        if not has_other:
+        cur_owner = _sp_cur_owner(spid) or to_uid
+        if not has_other and cur_owner:
             copied_spaces_soft += con_w.execute(
                 "UPDATE spaces SET deleted_at=?, updated_at=? WHERE id=? AND user_id=?",
-                (t_ms, t_ms, spid, to_uid),
+                (t_ms, t_ms, spid, cur_owner),
             ).rowcount
     if copied_spaces_soft:
         warnings.append("本批新建的 %d 个目标空间已软删隐藏（文件夹保留，可在空间管理中整理）" % copied_spaces_soft)
@@ -4677,16 +4988,19 @@ def _rollback_spaces_automations(con_w, m, reverted_sids, from_uid, to_uid, warn
             for ai in auto_items:
                 if isinstance(ai, dict) and ai.get("id"):
                     orig_owner = from_uid if legacy_ids is not None else (ai.get("owner_user_id") or ai.get("from_uid") or from_uid)
-                    con_w.execute("UPDATE automations SET owner_user_id=? WHERE id=? AND owner_user_id=?",
-                                  (orig_owner, ai["id"], to_uid))
+                    target_cur_owner = ai.get("to_uid") or to_uid
+                    if orig_owner:
+                        con_w.execute("UPDATE automations SET owner_user_id=? WHERE id=? AND owner_user_id=?",
+                                      (orig_owner, ai["id"], target_cur_owner))
         else:
             aids = m.get("automation_ids") or []
-            if aids:
-                ph = ",".join("?" * len(aids))
-                con_w.execute(
-                    "UPDATE automations SET owner_user_id=? WHERE id IN (%s) AND owner_user_id=?" % ph,
-                    [from_uid] + list(aids) + [to_uid],
-                )
+            if aids and from_uid and to_uid:
+                for chunk in _batched(aids, 400):
+                    ph = ",".join("?" * len(chunk))
+                    con_w.execute(
+                        "UPDATE automations SET owner_user_id=? WHERE id IN (%s) AND owner_user_id=?" % ph,
+                        [from_uid] + chunk + [to_uid],
+                    )
     return spaces_rev
 
 
@@ -4715,41 +5029,68 @@ def _clone_to_source_exec(con_w, cur_row, from_uid, lid, st, pre_title_suffix, p
 
 
 def src_status_busy(status):
-    return status in BUSY_STATUSES
+    return str(status or "").lower() in _BUSY_STATUS_LOWER
+
+
+_SP_AUTO_KEYS = ("moved_spaces", "merged_spaces", "copied_spaces", "automation_ids", "automation_items")
 
 
 def _rollback_v3(batch, items, m, mpath, dry_run):
+    m = dict(m or {})
+    # 批级空间/自动化明细优先取 op_batch.summary_json（防 manifest 未落盘或被清理导致漏回滚空间），manifest 兜底。
+    db_summ = _loads(batch.get("summary_json"), {}) or {}
+    if not isinstance(db_summ, dict):
+        db_summ = {}
+    m_eff = dict(m)
+    for k in _SP_AUTO_KEYS:
+        if k in db_summ and isinstance(db_summ[k], list):
+            m_eff[k] = db_summ[k]
+    space_auto_known = (any(k in db_summ for k in _SP_AUTO_KEYS)
+                        or (isinstance(m, dict) and "moved_spaces" in m))
+    space_auto_unknown = not space_auto_known
+
     oid = batch.get("op_id") or batch.get("id")
-    batch_kind = batch.get("kind") or m.get("kind") or "transfer"
+    batch_kind = batch.get("kind") or m_eff.get("kind") or "transfer"
     con_w = _open_workbuddy_ro()
     try:
         plan_items = _plan_v3_items(con_w, items, batch_kind)
     finally:
         con_w.close()
 
-    counters = {"reverted": 0, "recycled": 0, "conflict_copied": 0, "kept_changed": 0, "skipped": 0, "noop": 0}
     action_to_counter = {
         "revert_move": "reverted", "recycle_clone": "recycled", "clone_to_source": "conflict_copied",
         "keep_changed": "kept_changed", "skip_moved_on": "skipped", "skip_changed": "skipped", "noop": "noop",
         "restore_fast_forward": "reverted", "restore_overwrite": "reverted",
     }
-    for p in plan_items:
-        counters[action_to_counter.get(p["item_action"], "skipped")] += 1
 
+    def _recount():
+        c = {"reverted": 0, "recycled": 0, "conflict_copied": 0, "kept_changed": 0, "skipped": 0, "noop": 0}
+        for pi in plan_items:
+            c[action_to_counter.get(pi["item_action"], "skipped")] += 1
+        return c
+
+    counters = _recount()
     if dry_run:
         report = _rollback_report_text(counters, dry=True)
-        return _rollback_result(True, True, report, counters, plan_items, oid, mpath, m.get("warnings") or [], batch_status=batch.get("status"))
+        return _rollback_result(True, True, report, counters, plan_items, oid, mpath, m_eff.get("warnings") or [],
+                                batch_status=batch.get("status"),
+                                extra={"spaces_rollback_complete": not space_auto_unknown})
 
     # 已完整回滚的批次幂等返回。
     if batch.get("status") == "rolled_back" and batch.get("rolled_back_at"):
         report = "该批次已于 %s 完整回滚，本次不重复处理" % batch["rolled_back_at"]
-        return _rollback_result(True, False, report, counters, plan_items, oid, mpath, m.get("warnings") or [],
+        return _rollback_result(True, False, report, counters, plan_items, oid, mpath, m_eff.get("warnings") or [],
                                 batch_status="rolled_back")
 
-    warnings = list(m.get("warnings") or [])
-    # 为 clone_to_source 预生成暂存文件（在事务外准备）。
+    warnings = list(m_eff.get("warnings") or [])
+    space_unapplied = False
+    if space_auto_unknown:
+        warnings.append("迁移清单文件缺失且账本未记录空间/自动化变更明细：若本批涉及空间/自动化变更，将不会回滚空间与自动化归属")
+
+    # 为 clone_to_source 预生成暂存文件并预计算指纹（均在写事务外完成，写事务内不重哈希/不扫目录）。
     clone_jobs = []
     placed_files = []
+    con_lc_ro = _open_lineage_ro()
     try:
         for p in plan_items:
             if p["item_action"] == "clone_to_source":
@@ -4762,37 +5103,56 @@ def _rollback_v3(batch, items, m, mpath, dry_run):
                     con_w2.close()
                 if not cur_row:
                     p["item_action"] = "skip_moved_on"
-                    counters["conflict_copied"] -= 1
-                    counters["skipped"] += 1
                     continue
-                lid = p["_it"].get("logical_id") or _resolve_logical_key(src_sid)
+                lid = p["_it"].get("logical_id") or _logical_for_sid(con_lc_ro, src_sid)
                 if not lid:
-                    con_lc = _open_lineage(True)
+                    con_lc_w = _open_lineage(True)
                     try:
-                        con_lc.execute("BEGIN IMMEDIATE")
-                        lid = _ensure_logical_for_sid(con_lc, src_sid, title=cur_row.get("title") or "")
-                        con_lc.execute("COMMIT")
+                        con_lc_w.execute("BEGIN IMMEDIATE")
+                        lid = _ensure_logical_for_sid(con_lc_w, src_sid, title=cur_row.get("title") or "")
+                        con_lc_w.execute("COMMIT")
                     finally:
-                        con_lc.close()
+                        con_lc_w.close()
+                mask_c = _family_sids(con_lc_ro, lid) | {src_sid}
                 new_sid = str(uuid.uuid4())
                 st = _prepare_staging(src_sid, new_sid, lid, oid, len(clone_jobs))
-                p["_clone"] = {"st": st, "new_sid": new_sid, "cur_row": cur_row, "lid": lid}
+                mask_c |= {new_sid}
+                ph_clone = _fingerprint_file(st["stage_jsonl"], mask_c, with_raw=False)[0]
+                p["_clone"] = {
+                    "st": st, "new_sid": new_sid, "cur_row": cur_row, "lid": lid, "mask": mask_c,
+                    "pre_hash_stage": ph_clone, "stage_stat": _stat_signature(st["stage_jsonl"]),
+                }
                 clone_jobs.append(p["_clone"])
     except Exception:
         _cleanup_staging([c["st"] for c in clone_jobs])
         raise
+    finally:
+        con_lc_ro.close()
+    counters = _recount()
+
+    def _downgrade_plan(p, new_action, reason):
+        p["item_action"] = new_action
+        p["item_action_label"] = ITEM_ACTION_LABELS.get(new_action, new_action)
+        p["reason"] = reason
+
+    def _stat_changed_since_plan(p, cur_path):
+        snap = p.get("_jsonl_stat")
+        if snap is None:
+            return False  # 无快照时不误判；由 _restore_backup_file 的 pre-restore 备份兜底保护
+        return _stat_signature(cur_path) != snap
 
     hard_skipped = 0
     reverted_sids = []
     reverted_item_plans = []
     moved_to_recycle = []
+    comp_errors = []
     con_w = _open_workbuddy_rw(15)
     db_committed = False
     try:
         con_w.execute("BEGIN IMMEDIATE")
         t_ms = now_ms()
-        primary_from_uid = m.get("from", {}).get("uid") or batch.get("from_uid")
-        primary_to_uid = m.get("to", {}).get("uid") or batch.get("to_uid")
+        primary_from_uid = (m_eff.get("from") or {}).get("uid") or batch.get("from_uid")
+        primary_to_uid = (m_eff.get("to") or {}).get("uid") or batch.get("to_uid")
         # 若首个有效 revert 项有更明确 from/to，优先使用它。
         for p in plan_items:
             if p["item_action"] == "revert_move":
@@ -4800,34 +5160,58 @@ def _rollback_v3(batch, items, m, mpath, dry_run):
                 primary_to_uid = p["_it"].get("to_uid") or (p["_it"].get("post_row_json") or {}).get("user_id") or primary_to_uid
                 break
 
+        # 空间/会话原始来源账号映射（多来源合并移动时按各自真实 from_uid 处理）。
+        sp_from_map, sid_from_map = {}, {}
+        pair_sids_map = collections.defaultdict(list)
+        for p in plan_items:
+            it0 = p["_it"] or {}
+            f_u0 = it0.get("from_uid") or (it0.get("pre_row_json") or {}).get("user_id")
+            if f_u0 and it0.get("src_sid"):
+                sid_from_map[it0["src_sid"]] = f_u0
+            sp0 = (it0.get("pre_row_json") or {}).get("space_id")
+            if sp0 and f_u0 and sp0 not in sp_from_map:
+                sp_from_map[sp0] = f_u0
+
         for p in plan_items:
             ia = p["item_action"]
             it = p["_it"]
             if ia == "revert_move":
                 src_sid = it["src_sid"]
                 pre = it.get("pre_row_json") or {}
+                post_r = it.get("post_row_json") or {}
                 to_u = it.get("to_uid") or primary_to_uid
                 from_u = it.get("from_uid") or pre.get("user_id") or primary_from_uid
+                space_v = _ensure_valid_space_for_target(con_w, from_u, pre.get("space_id"))
+                # 标题保护：仅恢复 DB 当前标题仍与迁移后 post_row_json 一致的字段；用户改名则保留。
+                cur_t = con_w.execute(
+                    "SELECT title, custom_title FROM sessions WHERE id=? AND user_id=?", (src_sid, to_u)
+                ).fetchone()
+                apply_t, apply_ct = pre.get("title"), pre.get("custom_title")
+                if cur_t:
+                    if cur_t[0] != post_r.get("title"):
+                        apply_t = cur_t[0]
+                        warnings.append("会话 %s 在迁移后修改过标题，已保留回滚前的新标题（未用旧标题覆盖）" % src_sid[:10])
+                    if cur_t[1] != post_r.get("custom_title"):
+                        apply_ct = cur_t[1]
                 cur = con_w.execute(
                     "UPDATE sessions SET user_id=?, space_id=?, updated_at=?, title=?, custom_title=? WHERE id=? AND user_id=?",
-                    (from_u, pre.get("space_id"), pre.get("updated_at"), pre.get("title"),
-                     pre.get("custom_title"), src_sid, to_u),
+                    (from_u, space_v, pre.get("updated_at"), apply_t, apply_ct, src_sid, to_u),
                 )
                 if cur.rowcount != 1:
                     _raise("SESSION_CHANGED", "回滚时会话 %s 归属已变化，已整体中止本次回滚" % src_sid[:12])
-                sw_ids = it.get("switch_event_ids") or []
-                if not sw_ids:
-                    # 从文件 JSON 再读一次（items 来自 manifest 时的兼容）。
-                    sw_ids = it.get("switch_ids") or []
+                sw_ids = it.get("switch_event_ids") or it.get("switch_ids") or []
                 if sw_ids and "session_model_switch_events" in _tables(con_w):
-                    ph = ",".join("?" * len(sw_ids))
-                    con_w.execute(
-                        "UPDATE session_model_switch_events SET user_id=? WHERE session_id=? AND id IN (%s)" % ph,
-                        [from_u, src_sid] + list(sw_ids),
-                    )
+                    for sw_chunk in _batched(sw_ids, 400):
+                        ph = ",".join("?" * len(sw_chunk))
+                        con_w.execute(
+                            "UPDATE session_model_switch_events SET user_id=? WHERE session_id=? AND id IN (%s)" % ph,
+                            [from_u, src_sid] + sw_chunk,
+                        )
                 p["_to_uid_applied"] = to_u
                 p["_from_uid_applied"] = from_u
+                p["_space_id_applied"] = space_v
                 reverted_sids.append(src_sid)
+                pair_sids_map[(from_u, to_u)].append(src_sid)
                 reverted_item_plans.append(p)
             elif ia == "clone_to_source":
                 cj = p.get("_clone")
@@ -4836,68 +5220,153 @@ def _rollback_v3(batch, items, m, mpath, dry_run):
                 new_row = _clone_to_source_exec(con_w, cj["cur_row"], it.get("from_uid") or primary_from_uid,
                                                 cj["lid"], cj["st"], "（回滚恢复副本）", placed_files)
                 cj["new_row"] = new_row
-                cj["post_hash"] = _compute_for_sids(cj["new_sid"], extra_sids=(it.get("src_sid"),))[0]
+                placed_p = cj["st"].get("dst_jsonl")
+                if _stat_signature(placed_p) is not None and _stat_signature(placed_p) == cj.get("stage_stat"):
+                    cj["post_hash"] = cj.get("pre_hash_stage")
+                else:
+                    cj["post_hash"] = _fingerprint_file(placed_p, cj.get("mask"), with_raw=False)[0] if placed_p else None
                 p["_from_uid_applied"] = it.get("from_uid") or primary_from_uid
                 reverted_item_plans.append(p)
             elif ia == "recycle_clone":
                 dst_sid = it.get("dst_sid") or p["sid"]
                 to_u = it.get("to_uid") or primary_to_uid
-                con_w.execute("UPDATE sessions SET deleted_at=?, updated_at=? WHERE id=? AND user_id=?",
-                              (t_ms, t_ms, dst_sid, to_u))
-                moved, mw = _move_session_files_to_recycle(dst_sid, oid)
+                # TOCTOU 守卫：写事务内动文件前核对规划时 (size, mtime_ns) 快照，若客户端又写过则保护性跳过。
+                j_path = p.get("_jsonl_path") or (it.get("files") or {}).get("dst_jsonl")
+                if _stat_changed_since_plan(p, j_path):
+                    _downgrade_plan(p, "keep_changed", "回滚执行前目标副本又有新写入，已保护保留不动（未软删、未移走文件）")
+                    warnings.append("副本 %s 在回滚预演后又有新消息写入，已保护跳过回收（文件与归属均保留）" % str(dst_sid)[:10])
+                    continue
+                cur_rc = con_w.execute("UPDATE sessions SET deleted_at=?, updated_at=? WHERE id=? AND user_id=?",
+                                       (t_ms, t_ms, dst_sid, to_u))
+                if cur_rc.rowcount != 1:
+                    _downgrade_plan(p, "keep_changed", "DB 软删未命中目标行（归属已变化），已跳过文件回收保护数据")
+                    warnings.append("副本 %s 软删行数非 1，已跳过文件移入回收区以保护数据一致性" % str(dst_sid)[:10])
+                    continue
+                # 先确认 DB UPDATE 成功，再移动文件（文件失败仅记录 warning 或回滚 DB，绝不出现半移走+DB 报错状态）。
+                moved, mw = _move_session_files_to_recycle(dst_sid, oid, path_hint=j_path)
                 moved_to_recycle.extend(moved)
                 warnings.extend(mw)
+                p["_to_uid_applied"] = to_u
                 reverted_item_plans.append(p)
             elif ia in ("restore_fast_forward", "restore_overwrite"):
                 it_files = it.get("files") or {}
                 fl_backup = it_files.get("backup_jsonl")
-                target_j = it_files.get("dst_jsonl") or _find_jsonl(p["sid"])
-                if not _restore_backup_file(fl_backup, target_j):
-                    _raise("ROLLBACK_FAILED", "快进/覆盖备份文件缺失，无法恢复目标转录")
+                target_j = it_files.get("dst_jsonl") or p.get("_jsonl_path")
+                if _stat_changed_since_plan(p, target_j):
+                    _downgrade_plan(p, "skip_changed", "回滚执行前目标转录文件又有新更新，已保护跳过覆盖（当前文件未改动）")
+                    warnings.append("会话 %s 的目标转录在回滚前又有新更新，已跳过文件覆盖以保护新内容" % str(p["sid"])[:10])
+                    continue
                 if ia == "restore_overwrite":
                     tpr = (it.get("extras") or {}).get("target_pre_row") or {}
                     if tpr and target_j:
-                        con_w.execute(
-                            "UPDATE sessions SET title=?, custom_title=?, updated_at=? WHERE id=?",
-                            (tpr.get("title"), tpr.get("custom_title"), tpr.get("updated_at"), p["sid"]),
-                        )
+                        if tpr.get("user_id"):
+                            cur_u = con_w.execute(
+                                "UPDATE sessions SET title=?, custom_title=?, updated_at=? WHERE id=? AND user_id=?",
+                                (tpr.get("title"), tpr.get("custom_title"), tpr.get("updated_at"), p["sid"], tpr.get("user_id")),
+                            )
+                        else:
+                            cur_u = con_w.execute(
+                                "UPDATE sessions SET title=?, custom_title=?, updated_at=? WHERE id=?",
+                                (tpr.get("title"), tpr.get("custom_title"), tpr.get("updated_at"), p["sid"]),
+                            )
+                        if cur_u.rowcount != 1:
+                            _raise("SESSION_CHANGED", "恢复覆盖前标题时会话 %s 行数异常，已整体回滚" % str(p["sid"])[:10])
+                # 先做 DB 更新确认，再执行文件覆盖；覆盖失败抛错将触发 DB ROLLBACK。
+                if not _restore_backup_file(fl_backup, target_j):
+                    _raise("ROLLBACK_FAILED", "快进/覆盖备份文件缺失，无法恢复目标转录")
                 p["_restored_target"] = target_j
                 reverted_item_plans.append(p)
 
-        # 批级空间/自动化回退（仅有实际 revert 或空间变更时）。
+        # 批级空间/自动化回退（仅有实际 revert 或空间/自动化变更时）。
         any_effective = any(p["item_action"] in ("revert_move", "recycle_clone", "clone_to_source") for p in plan_items)
-        if any_effective or m.get("copied_spaces"):
-            # merged/moved 空间回退只针对 move 回退批次；copy 只走 copied_spaces。
-            m_for_sp = m if any(p["item_action"] == "revert_move" for p in plan_items) else dict(m, moved_spaces=[], merged_spaces=[])
+        has_any_sp_auto = bool(m_for_sp_non_empty(m_eff))
+        space_unapplied = bool(space_auto_unknown and (any_effective or has_any_sp_auto))
+        if (any_effective or has_any_sp_auto) and not space_unapplied:
+            has_revert_move = any(p["item_action"] == "revert_move" for p in plan_items)
+            m_for_sp = m_eff if has_revert_move else dict(m_eff, moved_spaces=[], merged_spaces=[])
             if primary_from_uid and primary_to_uid:
-                _rollback_spaces_automations(con_w, m_for_sp, reverted_sids, primary_from_uid, primary_to_uid, warnings)
-        # manifest 级 switch ids 兜底（仅本批 revert 的会话）。
-        m_sw = m.get("switch_event_ids") or []
+                _rollback_spaces_automations(con_w, m_for_sp, _uniq(reverted_sids), primary_from_uid, primary_to_uid,
+                                             warnings, sp_from_map=sp_from_map, sid_from_map=sid_from_map)
+        # manifest 级 switch ids 兜底（按各回退会话真实 (from_u, to_u) 分组 + 嵌套分片，避免双 IN 参数超限）。
+        m_sw = _uniq(m_eff.get("switch_event_ids") or [])
         if m_sw and reverted_sids and "session_model_switch_events" in _tables(con_w):
-            ph1 = ",".join("?" * len(m_sw))
-            ph2 = ",".join("?" * len(reverted_sids))
-            con_w.execute(
-                "UPDATE session_model_switch_events SET user_id=? WHERE id IN (%s) AND session_id IN (%s) AND user_id=?" % (ph1, ph2),
-                [primary_from_uid] + list(m_sw) + list(reverted_sids) + [primary_to_uid],
-            )
+            for (f_u, t_u), pair_sids in pair_sids_map.items():
+                if not f_u or not t_u:
+                    continue
+                for c_sw in _batched(m_sw, 250):
+                    for c_s in _batched(_uniq(pair_sids), 250):
+                        ph1 = ",".join("?" * len(c_sw))
+                        ph2 = ",".join("?" * len(c_s))
+                        con_w.execute(
+                            "UPDATE session_model_switch_events SET user_id=? WHERE id IN (%s) AND session_id IN (%s) AND user_id=?" % (ph1, ph2),
+                            [f_u] + c_sw + c_s + [t_u],
+                        )
+
+        # 兜底清理跨账号/不存在空间孤儿 space_id：本次回滚涉及的会话若 space_id 不属于其 user_id 或空间不存在则置 NULL。
+        involved_rb_sids = _uniq(reverted_sids + [p.get("_from_uid_applied") and p["sid"] for p in plan_items
+                                                 if p["item_action"] == "revert_move"])
+        if involved_rb_sids and "spaces" in _tables(con_w):
+            sess_sp_rows = []
+            for chunk in _batched(involved_rb_sids, 500):
+                ph = ",".join("?" * len(chunk))
+                sess_sp_rows.extend(con_w.execute(
+                    "SELECT id, user_id, space_id FROM sessions WHERE space_id IS NOT NULL AND id IN (%s)" % ph, chunk
+                ).fetchall())
+            all_sp_ids = _uniq([r[2] for r in sess_sp_rows])
+            sp_owner_map = {}
+            for chunk in _batched(all_sp_ids, 500):
+                ph = ",".join("?" * len(chunk))
+                for spid_r, spu_r in con_w.execute("SELECT id, user_id FROM spaces WHERE id IN (%s)" % ph, chunk).fetchall():
+                    sp_owner_map[spid_r] = spu_r
+            sid_to_p = {p["src_sid"]: p for p in plan_items if p["item_action"] == "revert_move"}
+            nulled_sids = set()
+            for sid_r, u_r, sp_r in sess_sp_rows:
+                if sp_r in sp_owner_map and sp_owner_map[sp_r] == u_r:
+                    continue
+                con_w.execute("UPDATE sessions SET space_id=NULL WHERE id=? AND user_id=?", (sid_r, u_r))
+                nulled_sids.add(sid_r)
+            if nulled_sids:
+                warnings.append("已清理 %d 个回滚会话的跨账号/无效空间引用（space_id 已置 NULL 防孤儿引用）" % len(nulled_sids))
+                for s_null in nulled_sids:
+                    if s_null in sid_to_p:
+                        sid_to_p[s_null]["_space_id_applied"] = None
+
+        counters = _recount()
         con_w.execute("COMMIT")
         db_committed = True
     except Exception as e:
         if not db_committed:
             with contextlib.suppress(Exception):
                 con_w.execute("ROLLBACK")
-            _restore_moved_pairs(moved_to_recycle)
+            comp_errors.extend(_restore_moved_pairs(moved_to_recycle))
+            for fp_new in placed_files:
+                if os.path.exists(fp_new) and not _move_to_recycle(fp_new, os.path.join(oid, "failed-rollback")):
+                    comp_errors.append({"path": fp_new, "action": "recycle_new_rollback_file",
+                                        "error": "回滚中止后新建恢复副本文件移入回收区失败（文件保留在原处）"})
         _cleanup_staging([c["st"] for c in clone_jobs if os.path.exists(c["st"].get("stage_jsonl", ""))])
+        for ce in comp_errors:
+            warnings.append("回滚补偿未完成：%s（%s）：%s" % (ce.get("action"), ce.get("path"), ce.get("error")))
+        comp_txt = ("；注意：%d 个文件补偿未自动完成（原文件未丢，详见 warnings）" % len(comp_errors)) if comp_errors else ""
         if _is_tool_error(e):
+            try:
+                e.compensation_errors = comp_errors
+            except Exception:
+                pass
             raise
-        _raise("DB_ERROR", "回滚数据库失败，已整体回滚数据库与已移动文件：%s" % e)
+        cls_err = _tool_error_class() or _FallbackToolError
+        err_rb = cls_err("DB_ERROR", "回滚数据库失败，已整体回滚数据库与已移动文件：%s%s" % (e, comp_txt))
+        try:
+            err_rb.compensation_errors = comp_errors
+        except Exception:
+            pass
+        raise err_rb
     finally:
         con_w.close()
 
     # DB 提交后：更新 lineage.db（增量 UPDATE，保留 recycled_at 语义）。
     hard_skipped = sum(1 for p in plan_items if p["item_action"] in ("skip_moved_on", "skip_changed"))
     kept_changed = sum(1 for p in plan_items if p["item_action"] == "keep_changed")
-    full_done = hard_skipped == 0
+    full_done = hard_skipped == 0 and not space_unapplied
     now_i = now_iso()
     uid_map, _ = _accounts_info()
     con_l = _open_lineage(True)
@@ -4914,9 +5383,8 @@ def _rollback_v3(batch, items, m, mpath, dry_run):
                 new_status = "rolled_back"
             con_l.execute("UPDATE op_item SET status=? WHERE %s" % where, [new_status] + warg)
             if ia == "revert_move":
-                pre = it.get("pre_row_json") or {}
                 con_l.execute("UPDATE instance SET last_uid=?, space_id=?, updated_at_iso=? WHERE sid=?",
-                              (p.get("_from_uid_applied"), pre.get("space_id"), now_i, it.get("src_sid")))
+                              (p.get("_from_uid_applied"), p.get("_space_id_applied"), now_i, it.get("src_sid")))
             elif ia == "clone_to_source":
                 cj = p.get("_clone")
                 if cj and cj.get("new_row"):
@@ -4929,7 +5397,8 @@ def _rollback_v3(batch, items, m, mpath, dry_run):
                 con_l.execute("UPDATE instance SET recycled_at=?, updated_at_iso=? WHERE sid=?",
                               (now_i, now_i, it.get("dst_sid") or p["sid"]))
             elif ia in ("restore_fast_forward", "restore_overwrite"):
-                rec_h = _compute_for_sids(it.get("dst_sid") or p["sid"], extra_sids=(it.get("src_sid"),))[0]
+                rec_h = _compute_for_sids(it.get("dst_sid") or p["sid"], extra_sids=(it.get("src_sid"),),
+                                          con_l=con_l, jsonl_path=p.get("_restored_target"))[0]
                 con_l.execute("UPDATE instance SET content_hash=?, fp_mask_hash=NULL, updated_at_iso=? WHERE sid=?",
                               (rec_h, now_i, it.get("dst_sid") or p["sid"]))
 
@@ -4950,8 +5419,11 @@ def _rollback_v3(batch, items, m, mpath, dry_run):
             con_l.execute("UPDATE op_batch SET status='rolled_back', rolled_back_at=?, status_label=? WHERE COALESCE(op_id, id)=?",
                           (now_i, "已回滚" if not kept_changed else "已回滚（%d 项复制后已变更已保留）" % kept_changed, oid))
         else:
+            partial_lbl = ("部分回滚（%d 项未还原或已再次迁移，保留当前归属）" % hard_skipped) if hard_skipped else "部分回滚"
+            if space_unapplied:
+                partial_lbl = "部分回滚（空间/自动化变更明细缺失，空间未回滚）"
             con_l.execute("UPDATE op_batch SET status='partial', status_label=? WHERE COALESCE(op_id, id)=?",
-                          ("部分回滚（%d 项未还原或已再次迁移，保留当前归属）" % hard_skipped, oid))
+                          (partial_lbl, oid))
         con_l.execute("COMMIT")
     except Exception as e:
         with contextlib.suppress(Exception):
@@ -4962,13 +5434,13 @@ def _rollback_v3(batch, items, m, mpath, dry_run):
 
     # 非 DB 文件回滚（仅当确有 revert 时恢复记忆/连接器与 mapping；copy 无 mapping）。
     if full_done or counters["reverted"] or counters["recycled"] or counters["conflict_copied"]:
-        _restore_memory_connectors(m, warnings, batch.get("to_uid") or (m.get("to") or {}).get("uid"), mpath=mpath)
+        _restore_memory_connectors(m_eff, warnings, batch.get("to_uid") or (m_eff.get("to") or {}).get("uid"), mpath=mpath)
         if any(p["item_action"] == "revert_move" for p in plan_items):
             cm_recs = []
-            if isinstance(m.get("cloud_mapping"), dict):
-                cm_recs.append(m["cloud_mapping"])
-            cm_recs.extend(m.get("cloud_mapping_records") or [])
-            _restore_cloud_mapping(cm_recs, reverted_sids, warnings)
+            if isinstance(m_eff.get("cloud_mapping"), dict):
+                cm_recs.append(m_eff["cloud_mapping"])
+            cm_recs.extend(m_eff.get("cloud_mapping_records") or [])
+            _restore_cloud_mapping(cm_recs, _uniq(reverted_sids), warnings)
 
     if full_done:
         rb_at = now_i
@@ -4981,6 +5453,7 @@ def _rollback_v3(batch, items, m, mpath, dry_run):
         "at": now_i, "reverted": counters["reverted"], "recycled": counters["recycled"],
         "conflict_copied": counters["conflict_copied"], "kept_changed": counters["kept_changed"],
         "skipped": counters["skipped"], "partial": not full_done, "warnings": warnings,
+        "compensation_errors": comp_errors, "spaces_rollback_complete": not space_unapplied,
         "items": [{k: v for k, v in p.items() if not k.startswith("_")} for p in plan_items],
     }
     m["warnings"] = warnings
@@ -5004,13 +5477,20 @@ def _rollback_v3(batch, items, m, mpath, dry_run):
     label = "已回滚" if full_done else "部分回滚（%d 项未强拽或跳过）" % hard_skipped
     if kept_changed:
         label += "（%d 项复制后已变更已保留）" % kept_changed
+    if space_unapplied:
+        label += "（空间/自动化未回滚）"
     report = "%s：撤回移动 %d、回收副本 %d、另存恢复副本 %d、跳过/保留 %d%s" % (
         label, counters["reverted"], counters["recycled"], counters["conflict_copied"],
         counters["kept_changed"] + counters["skipped"],
         ("；注意：" + "；".join(warnings[-4:])) if warnings else "",
     )
     batch_st = "rolled_back" if full_done else "partial"
-    return _rollback_result(True, False, report, counters, plan_items, oid, mpath, warnings, batch_status=batch_st)
+    return _rollback_result(True, False, report, counters, plan_items, oid, mpath, warnings, batch_status=batch_st,
+                            extra={"compensation_errors": comp_errors, "spaces_rollback_complete": not space_unapplied})
+
+
+def m_for_sp_non_empty(m_dict):
+    return [m_dict.get(k) for k in _SP_AUTO_KEYS if m_dict.get(k)]
 
 
 def _rollback_report_text(counters, dry=False):
@@ -5021,7 +5501,7 @@ def _rollback_report_text(counters, dry=False):
     )
 
 
-def _rollback_result(ok, dry_run, report, counters, plan_items, oid, mpath, warnings, batch_status=""):
+def _rollback_result(ok, dry_run, report, counters, plan_items, oid, mpath, warnings, batch_status="", extra=None):
     items_clean = []
     for p in plan_items:
         items_clean.append({
@@ -5029,7 +5509,7 @@ def _rollback_result(ok, dry_run, report, counters, plan_items, oid, mpath, warn
             "item_action": p.get("item_action"), "item_action_label": p.get("item_action_label"),
             "reason": p.get("reason"),
         })
-    return {
+    out = {
         "ok": ok, "dry_run": bool(dry_run), "report": report,
         "reverted": counters.get("reverted", 0), "recycled": counters.get("recycled", 0),
         "conflict_copied": counters.get("conflict_copied", 0), "kept_changed": counters.get("kept_changed", 0),
@@ -5037,6 +5517,9 @@ def _rollback_result(ok, dry_run, report, counters, plan_items, oid, mpath, warn
         "warnings": list(warnings or []), "items": items_clean, "op_id": oid, "manifest": mpath,
         "status": batch_status, "status_label": batch_status,
     }
+    if extra:
+        out.update(extra)
+    return out
 
 
 def _legacy_preexisting_verified_sids(mpath, ids, from_uid, to_uid):
@@ -5086,11 +5569,13 @@ def _rollback_legacy(m, mpath, dry_run):
     try:
         con_w.execute("BEGIN IMMEDIATE")
         t_ms = now_ms()
-        ph = ",".join("?" * len(ids))
-        rows = con_w.execute(
-            "SELECT id, title, custom_title FROM sessions WHERE id IN (%s) AND user_id=? AND " % ph + LIVE_SQL,
-            ids + [to_uid],
-        ).fetchall()
+        rows = []
+        for chunk in _batched(ids, 500):
+            ph = ",".join("?" * len(chunk))
+            rows.extend(con_w.execute(
+                "SELECT id, title, custom_title FROM sessions WHERE id IN (%s) AND user_id=? AND " % ph + LIVE_SQL,
+                chunk + [to_uid],
+            ).fetchall())
         if not rows:
             con_w.execute("ROLLBACK")
             _raise("ROLLBACK_NO_MATCH",
@@ -5104,26 +5589,33 @@ def _rollback_legacy(m, mpath, dry_run):
             counters = {"reverted": len(rows), "recycled": 0, "conflict_copied": 0, "kept_changed": 0, "skipped": len(ids) - len(rows)}
             return _rollback_result(True, True, _rollback_report_text(counters, dry=True), counters, plan_items,
                                     None, mpath, warnings, batch_status="legacy")
-        cur = con_w.execute(
-            "UPDATE sessions SET user_id=? WHERE id IN (%s) AND user_id=? AND " % ph + LIVE_SQL,
-            [from_uid] + ids + [to_uid],
-        )
-        reverted = cur.rowcount
+        reverted = 0
+        for chunk in _batched(ids, 500):
+            ph = ",".join("?" * len(chunk))
+            cur = con_w.execute(
+                "UPDATE sessions SET user_id=? WHERE id IN (%s) AND user_id=? AND " % ph + LIVE_SQL,
+                [from_uid] + chunk + [to_uid],
+            )
+            reverted += cur.rowcount
         if reverted == 0:
             _raise("ROLLBACK_NO_MATCH", "旧清单没有匹配可回退的会话，未执行任何空间/记忆/连接器回退")
-        reverted_sids = [r[0] for r in con_w.execute(
-            "SELECT id FROM sessions WHERE id IN (%s) AND user_id=?" % ph, ids + [from_uid]
-        ).fetchall()]
+        reverted_sids = []
+        for chunk in _batched(ids, 500):
+            ph = ",".join("?" * len(chunk))
+            reverted_sids.extend(r[0] for r in con_w.execute(
+                "SELECT id FROM sessions WHERE id IN (%s) AND user_id=?" % ph, chunk + [from_uid]
+            ).fetchall())
         sw_ids = [s for s in (m.get("switch_event_ids") or []) if isinstance(s, str)]
         if sw_ids and "session_model_switch_events" in _tables(con_w) and reverted_sids:
-            # 仅回退与本次已核验回退会话相关且当前归属目标账号的模型切换事件
-            phs = ",".join("?" * len(sw_ids))
-            con_w.execute(
-                "UPDATE session_model_switch_events SET user_id=? WHERE id IN (%s) AND user_id=? AND "
-                "(session_id IN (%s) OR session_id IS NULL)" % (
-                    phs, ",".join("?" * len(reverted_sids))),
-                [from_uid] + list(sw_ids) + [to_uid] + list(reverted_sids),
-            )
+            # 仅回退与本次已核验回退会话相关且当前归属目标账号的模型切换事件（嵌套分片，总参数 < 900）。
+            for c_sw in _batched(_uniq(sw_ids), 250):
+                phs = ",".join("?" * len(c_sw))
+                for c_sid in _batched(reverted_sids, 250):
+                    con_w.execute(
+                        "UPDATE session_model_switch_events SET user_id=? WHERE id IN (%s) AND user_id=? AND "
+                        "(session_id IN (%s) OR session_id IS NULL)" % (phs, ",".join("?" * len(c_sid))),
+                        [from_uid] + c_sw + [to_uid] + c_sid,
+                    )
         _rollback_spaces_automations(con_w, m, reverted_sids, from_uid, to_uid, warnings, legacy_ids=ids)
         con_w.execute("COMMIT")
         for r in rows:
@@ -5353,7 +5845,7 @@ def attach_switch(batch_op_id=None, manifest_path=None, switch_op_id=None, to_na
         con_l.close()
 
 
-def link_inferred_family(sids: list[str]) -> dict:
+def link_inferred_family(sids) -> dict:
     sids = _uniq([str(s) for s in (sids or []) if s])
     if len(sids) < 2:
         _raise("INVALID_ARG", "至少需要 2 个会话才能合并同源家族")
@@ -5362,10 +5854,14 @@ def link_inferred_family(sids: list[str]) -> dict:
         try:
             con_l.execute("BEGIN IMMEDIATE")
             lids = []
+            conf_by_lid = {}
             for sid in sids:
                 lid = _ensure_logical_for_sid(con_l, sid)
                 if lid not in lids:
                     lids.append(lid)
+                if lid not in conf_by_lid:
+                    r_cf = con_l.execute("SELECT origin_confidence FROM logical_session WHERE logical_id=?", (lid,)).fetchone()
+                    conf_by_lid[lid] = (r_cf[0] if r_cf and r_cf[0] else "unknown")
             root = lids[0]
             for other in lids[1:]:
                 con_l.execute("UPDATE family_alias SET logical_id=?, updated_at=? WHERE logical_id=?",
@@ -5375,9 +5871,15 @@ def link_inferred_family(sids: list[str]) -> dict:
                 con_l.execute("DELETE FROM logical_session WHERE logical_id=?", (other,))
             for sid in sids:
                 _register_alias(con_l, sid, root)
+            # 合并后遮蔽 sid 集已改变：清空新家族全部 instance 的旧指纹缓存，触发按新遮蔽集重算。
             con_l.execute(
-                "UPDATE logical_session SET origin_confidence='inferred', origin_label=?, updated_at=? WHERE logical_id=?",
-                ("指纹推测同源，经用户确认合并家族", now_iso(), root),
+                "UPDATE instance SET content_hash=NULL, fp_mask_hash=NULL WHERE logical_id=?", (root,)
+            )
+            conf_rank = {"observed": 4, "manifest": 3, "inferred": 2, "unknown": 1}
+            best_conf = max((conf_by_lid.get(l) or "unknown" for l in lids), key=lambda c: conf_rank.get(c, 1))
+            con_l.execute(
+                "UPDATE logical_session SET origin_confidence=?, origin_label=?, updated_at=? WHERE logical_id=?",
+                (best_conf, "指纹推测同源，经用户确认合并家族", now_iso(), root),
             )
             _insert_event(con_l, event_key="link:%s:%s" % (root, uuid.uuid4().hex[:10]), logical_id=root,
                           type_="link", sid=sids[0], confidence="inferred",

@@ -35,6 +35,16 @@
       return { "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c];
     });
   }
+  function safeHexColor(c) {
+    var s = String(c == null ? "" : c);
+    return /^#([0-9a-fA-F]{3}|[0-9a-fA-F]{6})$/.test(s) ? s : "#00BE97";
+  }
+  function setHtmlIfChanged(el, html) {
+    if (!el) return;
+    if (el._wbtLastHtml === html && el.childNodes.length) return;
+    el.innerHTML = html;
+    el._wbtLastHtml = html;
+  }
   function fmtCredit(v) {
     if (v === null || v === undefined || v === "") return "—";
     var n = Number(v);
@@ -443,7 +453,7 @@
           W.opId = st.id || W.opId;
           if (st.kind === "relay") showMigration(st.migration);
           var stage = st.stage || "queued";
-          if (stage === "failed") {
+          if (stage === "failed" || (stage === "done" && st.ok === false)) {
             finish();
             toast = updateToast(toast, "切换到「" + label + "」失败：" + (st.message || st.code || "未知原因"), "err", true);
             W.toast = toast;
@@ -510,7 +520,12 @@
   }
   function stopLogin() {
     if (state.login && state.login.timer) clearTimeout(state.login.timer);
+    if (state.login) { state.login.timer = 0; state.login.active = false; }
     state.login = null;
+  }
+  function loginInProgress() {
+    var L = state.login;
+    return !!(L && L.active !== false && !L.completed);
   }
   function closeLogin() {
     stopLogin();
@@ -519,6 +534,10 @@
     state.loginBusy = false;
     var btn = $("#loginCancel");
     if (btn) btn.disabled = false;
+  }
+  function closeLoginFromChrome() {
+    if (loginInProgress()) cancelLogin();
+    else closeLogin();
   }
   function startLogin(name) {
     if (state.busy || state.loginBusy) return;
@@ -580,7 +599,7 @@
     stopLogin();
     var isAdd = !!opts.addNew;
     var mask = $("#loginMask"), link = $("#loginLink"), title = $("#loginTitle"), desc = $("#loginDesc"), cancel = $("#loginCancel");
-    var L = { loginId: d.loginId, name: name, timer: 0, startedAt: Date.now(), addNew: isAdd, onDone: opts.onDone || null };
+    var L = { loginId: d.loginId, name: name, timer: 0, startedAt: Date.now(), addNew: isAdd, onDone: opts.onDone || null, active: true, completed: false };
     state.login = L;
     var url = d.verificationUri || "";
     title.textContent = isAdd ? "添加账号（浏览器授权登录）" : "重新登录此账号：" + name;
@@ -635,18 +654,22 @@
     function pollLogin() {
       var cur = state.login;
       if (!cur || cur.loginId !== L.loginId) return;
+      cur.timer = 0;
+      if (cur.completed || cur.active === false) return;
       if (state.view === "insights" && document.visibilityState === "hidden") { cur.timer = setTimeout(pollLogin, 2500); return; }
       req("/api/action", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "login_poll", loginId: L.loginId }) })
         .then(function (r) {
           var still = state.login;
           if (!still || still.loginId !== L.loginId) return;
           if (!r || r.ok === false) {
+            still.active = false; still.completed = true; still.timer = 0;
             setLoginStatus(msgOf(r || {}), "err");
             var cb = $("#loginCancel"); if (cb) { cb.textContent = "关闭"; cb.disabled = false; }
             return;
           }
           var lr = r.login || {};
           if (lr.completed) {
+            still.active = false; still.completed = true; still.timer = 0;
             if (lr.ok) {
               var acc = lr.account || {};
               var msg = r.report || (L.addNew
@@ -671,7 +694,7 @@
         })
         .catch(function () {
           var still = state.login;
-          if (still && still.loginId === L.loginId) still.timer = setTimeout(pollLogin, 3000);
+          if (still && still.loginId === L.loginId && still.active !== false && !still.completed) still.timer = setTimeout(pollLogin, 3000);
         });
     }
   }
@@ -679,6 +702,7 @@
     var L = state.login;
     if (!L) { closeLogin(); return; }
     if (L.timer) clearTimeout(L.timer);
+    L.timer = 0; L.active = false; L.completed = true;
     var loginId = L.loginId;
     req("/api/action", { method: "POST", headers: { "Content-Type": "application/json" }, body: JSON.stringify({ action: "login_cancel", loginId: loginId }) })
       .catch(function () {});
@@ -1899,13 +1923,13 @@
   var MG = {
     tab: "workbench", mode: "copy", filter: "all", sort: "time",
     decisions: {}, extras: { spaces: true, memory: false, connectors: true, automations: false, cloud_mapping: false },
-    confirmMap: false, precheck: null, preMap: {}, precheckLoading: false, precheckSeq: 0, precheckTimer: null,
-    idempotencyKey: "", wbGroups: null, wbGroupsLoading: false, wbInflightUid: "", wbLoadedAt: 0,
+    confirmMap: false, precheck: null, preMap: {}, precheckLoading: false, precheckSeq: 0, precheckTimer: null, wbExecPrechecking: false,
+    idempotencyKey: "", wbGroups: null, wbGroupsLoading: false, wbInflightUid: "", wbInflight: null, wbLoadedAt: 0,
     overview: null, overviewLoading: false, confFilter: "all", sameTitleOnly: false, ledgerQuery: "", scanTimer: null,
     passport: { key: "", loadedKey: "", data: null, a: "", b: "" },
     groups: [], groupsLoaded: false, gSelectedId: "", gDraft: null, gDirty: false,
-    gPreview: null, gPreviewLoading: false, gPreviewSeq: 0, gOverrides: {},
-    addPick: null, addSessions: [], addUid: "", addQuery: "",
+    gPreview: null, gPreviewLoading: false, gPreviewSeq: 0, gPreviewSpecJson: "", gPreviewStale: false, gOverrides: {},
+    addPick: null, addSessions: [], addUid: "", addQuery: "", addCandSeq: 0,
     batches: null, batchSummary: {}, histFilter: "all", histQuery: "", highlightOp: "", rollbackRef: null,
     relayGroups: null, relayGroupsAt: 0, pendingPassport: "",
     showTech: false, _prefsModeTouched: false, _prefsFilterTouched: false, _prefsInitDone: false
@@ -2281,37 +2305,42 @@
     opts = opts || {};
     var silent = !!opts.silent;
     if (!uid) {
+      MG.wbInflight = null;
+      MG.wbInflightUid = "";
       state.sessionsReq = (state.sessionsReq || 0) + 1;
       state.sessions = []; state.sessionsUid = ""; state.sessionsLoading = false;
       if (state.view === "migration" && MG.tab === "workbench") renderSessions();
       return Promise.resolve();
     }
-    var uidChanged = String(state.sessionsUid) !== String(uid);
+    var uidStr = String(uid);
+    var uidChanged = String(state.sessionsUid) !== uidStr;
     if (uidChanged) { state.sessions = []; state.sessionsError = ""; }
-    var cachedFresh = state.sessionsUid === String(uid) && state.sessions.length && (Date.now() - (MG.wbLoadedAt || 0) < 15000);
+    var inflight = (MG.wbInflight && MG.wbInflight.uid === uidStr) ? MG.wbInflight : null;
+    if (inflight) {
+      if (!force) return inflight.promise;
+      return inflight.promise.then(function () { return loadSessions(uid, force, opts); }, function () { return loadSessions(uid, force, opts); });
+    }
+    var cachedFresh = state.sessionsUid === uidStr && state.sessions.length && (Date.now() - (MG.wbLoadedAt || 0) < 15000);
     if (!force && !silent && cachedFresh) {
       if (state.view === "migration" && MG.tab === "workbench") { renderSessions(); applyPendingSelect(); }
       return Promise.resolve();
     }
-    if (silent && MG.wbInflightUid === String(uid)) return Promise.resolve();
     var reqId = state.sessionsReq = (state.sessionsReq || 0) + 1;
     state.sessionsLoading = !silent;
     if (!silent) state.sessionsError = "";
-    MG.wbInflightUid = String(uid);
     if (state.view === "migration" && MG.tab === "workbench" && !silent) renderSessions();
-    return req("/api/sessions?uid=" + encodeURIComponent(uid) + "&limit=500&include_cloud=1&lineage=1")
+    var p = req("/api/sessions?uid=" + encodeURIComponent(uidStr) + "&limit=500&include_cloud=1&lineage=1")
       .then(function (d) {
         if (reqId !== state.sessionsReq) return;
         state.sessionsLoading = false;
-        MG.wbInflightUid = "";
         MG.wbLoadedAt = Date.now();
         if (d && d.ok) {
           state.sessions = d.sessions || [];
-          state.sessionsUid = String(uid);
+          state.sessionsUid = uidStr;
           state.sessionsError = "";
         } else {
           state.sessions = [];
-          state.sessionsUid = String(uid);
+          state.sessionsUid = uidStr;
           state.sessionsError = msgOf(d);
         }
         var navC = $("#navSessions");
@@ -2324,13 +2353,22 @@
       .catch(function (e) {
         if (reqId !== state.sessionsReq) return;
         state.sessionsLoading = false;
-        MG.wbInflightUid = "";
         state.sessions = [];
-        state.sessionsUid = String(uid);
+        state.sessionsUid = uidStr;
         state.sessionsError = "读取会话失败：" + (e && e.message ? e.message : e);
         if (e && e.unauthorized) return handleUnauthorized();
         if (state.view === "migration" && MG.tab === "workbench") renderSessions();
       });
+    var tracked = p.then(function (r) { cleanupInflight(tracked); return r; }, function (e) { cleanupInflight(tracked); throw e; });
+    function cleanupInflight(tp) {
+      if (MG.wbInflight && MG.wbInflight.promise === tp) {
+        MG.wbInflight = null;
+        MG.wbInflightUid = "";
+      }
+    }
+    MG.wbInflight = { uid: uidStr, promise: tracked };
+    MG.wbInflightUid = uidStr;
+    return tracked;
   }
 
   function visibleSessions() {
@@ -2358,11 +2396,18 @@
   }
 
   function highlight(text, q) {
-    var safe = esc(text);
-    if (!q) return safe;
-    var needle = esc(q).replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
-    if (!needle) return safe;
-    return safe.replace(new RegExp(needle, "gi"), function (m) { return '<mark class="hit">' + m + "</mark>"; });
+    var src = String(text == null ? "" : text);
+    var needle = String(q == null ? "" : q);
+    if (!needle) return esc(src);
+    var re = new RegExp(needle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&"), "gi");
+    var out = "", last = 0, m, guard = 0;
+    while ((m = re.exec(src)) !== null && guard < 2000) {
+      guard++;
+      if (!m[0]) { re.lastIndex++; continue; }
+      out += esc(src.slice(last, m.index)) + '<mark class="hit">' + esc(m[0]) + "</mark>";
+      last = m.index + m[0].length;
+    }
+    return out + esc(src.slice(last));
   }
 
   function wbPillHtml(s, it) {
@@ -2515,21 +2560,28 @@
     MG.precheckTimer = setTimeout(function () { runPrecheck(false); }, delay == null ? 250 : delay);
   }
 
-  function runPrecheck(force) {
+  function runPrecheck(force, specArg) {
     clearTimeout(MG.precheckTimer);
+    var spec = specArg || buildPrecheckSpec();
+    var selectedN = spec.ids ? spec.ids.length : state.checked.size;
     if (!state.checked.size) {
+      MG.precheckSeq++;
       MG.precheck = { ok: true, summary: { selected: 0, execute: 0, skip: 0, conflict: 0, cloud_skipped: 0, blocked_items: 0, identical_skip: 0, keep_both: 0 }, items: [], gates: [], blocked: true, block_reasons: ["先在左边勾选要处理的对话，没勾选不会改动任何内容"] };
       MG.preMap = {};
       MG.precheckLoading = false;
       renderPrecheck();
       renderPrecheckPills();
+      updateExecBtn();
       return Promise.resolve(MG.precheck);
     }
     if (!state.toName && !allBoundAccounts().length) {
+      MG.precheckSeq++;
       MG.precheck = { ok: true, summary: { selected: state.checked.size, execute: 0, skip: 0, conflict: 0, cloud_skipped: 0 }, items: [], gates: [], blocked: true, block_reasons: ["还没有已绑定的目标账号：请先到「账号与接力」绑定目标"] };
       MG.preMap = {};
+      MG.precheckLoading = false;
       renderPrecheck();
       renderPrecheckPills();
+      updateExecBtn();
       return Promise.resolve(MG.precheck);
     }
     var seq = ++MG.precheckSeq;
@@ -2537,13 +2589,13 @@
     var stEl = $("#wbPreState");
     if (stEl) stEl.textContent = "正在检查…";
     updateExecBtn();
-    return postAction(Object.assign({ action: "sessions_precheck" }, buildPrecheckSpec())).then(function (d) {
-      if (seq !== MG.precheckSeq) return MG.precheck;
+    return postAction(Object.assign({ action: "sessions_precheck" }, spec)).then(function (d) {
+      if (seq !== MG.precheckSeq) return null;
       MG.precheckLoading = false;
       if (d && d.ok) {
         MG.precheck = d;
       } else {
-        MG.precheck = { ok: false, summary: { selected: state.checked.size, execute: 0, skip: 0, conflict: 0, cloud_skipped: 0 }, items: [], gates: [], blocked: true, block_reasons: [msgOf(d)] };
+        MG.precheck = { ok: false, summary: { selected: selectedN, execute: 0, skip: 0, conflict: 0, cloud_skipped: 0 }, items: [], gates: [], blocked: true, block_reasons: [msgOf(d)] };
       }
       var map = {};
       (MG.precheck.items || []).forEach(function (it) { if (it && it.src_sid) map[it.src_sid] = it; });
@@ -2552,10 +2604,10 @@
       renderPrecheckPills();
       return MG.precheck;
     }).catch(function (e) {
-      if (seq !== MG.precheckSeq) return MG.precheck;
+      if (seq !== MG.precheckSeq) return null;
       MG.precheckLoading = false;
-      if (e && e.unauthorized) { handleUnauthorized(); return MG.precheck; }
-      MG.precheck = { ok: false, summary: { selected: state.checked.size, execute: 0, skip: 0, conflict: 0, cloud_skipped: 0 }, items: [], gates: [], blocked: true, block_reasons: ["检查请求失败：" + (e && e.message ? e.message : e)] };
+      if (e && e.unauthorized) { handleUnauthorized(); updateExecBtn(); return null; }
+      MG.precheck = { ok: false, summary: { selected: selectedN, execute: 0, skip: 0, conflict: 0, cloud_skipped: 0 }, items: [], gates: [], blocked: true, block_reasons: ["检查请求失败：" + (e && e.message ? e.message : e)] };
       MG.preMap = {};
       renderPrecheck();
       renderPrecheckPills();
@@ -2654,16 +2706,18 @@
     if (!btn) return;
     var p = MG.precheck, s = (p && p.summary) || {};
     var m = Number(s.execute || 0);
-    btn.disabled = !!(state.busy || MG.precheckLoading || !state.checked.size || !p || p.blocked || p.ok === false || m <= 0);
+    btn.disabled = !!(state.busy || MG.precheckLoading || MG.wbExecPrechecking || !state.checked.size || !p || p.blocked || p.ok === false || m <= 0);
     btn.textContent = (MG.mode === "copy" ? "复制所选（" : "移动所选（") + m + " 项）";
   }
 
   /* ---------- 通用宽弹窗与确认 ---------- */
   var mgModalCloser = null;
+  var mgModalGen = 0;
   function openMgModal(opts) {
     opts = opts || {};
     var mask = $("#mgModal"), box = $("#mgModalBox"), foot = $("#mgModalFoot");
-    if (!mask) return;
+    if (!mask) { mgModalGen++; return mgModalGen; }
+    var gen = ++mgModalGen;
     if (mgModalCloser) { var f = mgModalCloser; mgModalCloser = null; f(false); }
     box.className = "modal" + (opts.wide ? " mg-modal-xl" : "");
     if (opts.width) box.style.maxWidth = opts.width; else box.style.maxWidth = "";
@@ -2701,9 +2755,11 @@
       }
       if (target && target.focus) target.focus();
     })();
+    return gen;
   }
 
   function closeMgModal(fromButton) {
+    mgModalGen++;
     var mask = $("#mgModal");
     if (!mask) return;
     if (CSEL.open && mask.contains(CSEL.open.sel)) cselClose();
@@ -2715,60 +2771,88 @@
 
   function mgRichConfirm(opts) {
     return new Promise(function (resolve) {
-      var settled = false;
+      var settled = false, okRunning = false;
       function fin(v) { if (settled) return; settled = true; resolve(v); }
-      openMgModal({
+      var myGen = openMgModal({
         title: opts.title || "请确认", html: opts.html || "", wide: !!opts.wide,
         buttons: [
           { label: opts.cancelText || "取消", cls: "btn ghost", onClick: function () { fin(false); } },
           { label: opts.okText || "确认执行", cls: opts.okCls || "btn primary", close: false, onClick: function (btn) {
+            if (okRunning) return false;
+            okRunning = true;
             btn.disabled = true;
-            Promise.resolve(opts.onOk ? opts.onOk() : true).then(function (ok) {
-              if (ok !== false) { closeMgModal(true); fin(true); }
-              else { btn.disabled = false; }
+            Promise.resolve().then(function () { return opts.onOk ? opts.onOk() : true; }).then(function (ok) {
+              if (ok !== false) {
+                fin(true);
+                if (mgModalGen === myGen) closeMgModal(true);
+              } else {
+                okRunning = false;
+                if (mgModalGen === myGen) btn.disabled = false;
+              }
             }).catch(function (e) {
-              btn.disabled = false;
+              okRunning = false;
+              if (mgModalGen === myGen) btn.disabled = false;
               showToast("操作异常：" + (e && e.message ? e.message : e), "err");
             });
+            return false;
           } }
         ],
-        onClose: function () { fin(false); }
+        onClose: function () { if (!okRunning) fin(false); }
       });
     });
   }
 
   /* ---------- 工作台执行流程 ---------- */
   function startWorkbenchExecute() {
-    if (state.busy) return;
-    runPrecheck(true).then(function (p) {
-      if (!p || p.ok === false || p.blocked || !p.summary || !(p.summary.execute > 0)) {
+    if (state.busy || MG.wbExecPrechecking) return;
+    MG.wbExecPrechecking = true;
+    updateExecBtn();
+    function attempt(n) {
+      var specSnap = JSON.parse(JSON.stringify(buildPrecheckSpec()));
+      return runPrecheck(true, specSnap).then(function (p) {
+        var sameSpec = JSON.stringify(specSnap) === JSON.stringify(buildPrecheckSpec());
+        if (p && sameSpec) return { ok: true, p: p, spec: specSnap };
+        if (n < 3) return attempt(n + 1);
+        return { ok: false, reason: "勾选或参数在预检期间发生变化，请确认当前勾选后再执行。" };
+      });
+    }
+    attempt(1).then(function (res) {
+      MG.wbExecPrechecking = false;
+      updateExecBtn();
+      if (!res.ok) { showToast(res.reason || "预检未完成，请稍后再试。", "warn"); return; }
+      var p = res.p, spec = res.spec;
+      if (p.ok === false || p.blocked || !p.summary || !(p.summary.execute > 0)) {
         showToast(plainify((p && p.block_reasons && p.block_reasons[0]) || "当前检查未通过，没有改动任何内容。"), "err");
         renderPrecheck();
         return;
       }
       var s = p.summary || {};
-      var spec = buildPrecheckSpec();
-      var modeTxt = MG.mode === "copy"
+      var extrasObj = spec.extras || {};
+      var modeTxt = spec.mode === "copy"
         ? '<div class="mg-banner copy"><b>复制后原账号仍保留这些对话；内容一样的会自动跳过</b></div>'
         : '<div class="mg-banner warn"><b>移动后原账号列表里不再显示这些对话</b>（执行前会自动备份数据）</div>';
       var items = (p.items || []).slice().sort(function (a, b) { return (b.executable ? 1 : 0) - (a.executable ? 1 : 0); });
       var rows = items.slice(0, 8).map(function (it) {
         var act = it.planned_action === "copy" ? "复制" : (it.planned_action === "move" ? "移动" : (it.planned_action === "skip" ? "跳过" : "暂不处理"));
         return '<tr><td><b>' + esc(it.title || shortId(it.src_sid)) + '</b><span class="sub">' + esc(plainify(it.reason || it.status_label || "")) + "</span></td>" +
-          "<td>" + esc(it.from_label || shortId(it.from_uid)) + " → " + esc(it.to_label || state.toName) + "</td>" +
+          "<td>" + esc(it.from_label || shortId(it.from_uid)) + " → " + esc(it.to_label || spec.to) + "</td>" +
           '<td><span class="chip ' + (it.planned_action === "copy" || it.planned_action === "move" ? "ok" : "plain") + '">' + act + "</span></td></tr>";
       }).join("");
-      var extrasTxt = Object.keys(extraFlags()).filter(function (k) { return extraFlags()[k]; }).map(function (k) { return EXTRA_LABEL[k] || k; }).join("、") || "无";
+      var extrasTxt = Object.keys(extrasObj).filter(function (k) { return extrasObj[k]; }).map(function (k) { return EXTRA_LABEL[k] || k; }).join("、") || "无";
       var html = modeTxt +
-        '<p>方向：<b>' + esc(p.from_label || "所选来源") + " → " + esc(p.to_label || state.toName) + "</b>　共勾选 " + spec.ids.length + " 项</p>" +
+        '<p>方向：<b>' + esc(p.from_label || "所选来源") + " → " + esc(p.to_label || spec.to) + "</b>　共勾选 " + spec.ids.length + " 项</p>" +
         '<div class="mg-kpi4 mg-mb10"><div class="c"><b>' + (s.execute || 0) + '</b><span>直接处理</span></div><div class="c"><b>' + (s.skip || 0) + '</b><span>内容相同跳过</span></div><div class="c"><b>' + (s.conflict || 0) + '</b><span>需选择处理</span></div><div class="c"><b>' + (s.cloud_skipped || 0) + '</b><span>其他跳过</span></div></div>' +
         '<div class="mg-table-wrap"><table class="mg-table"><thead><tr><th>对话与原因（前 8 条）</th><th>方向</th><th>本次动作</th></tr></thead><tbody>' + (rows || '<tr><td colspan="3">无明细</td></tr>') + "</tbody></table></div>" +
         '<p class="mg-card-sub">一起带过去的其他数据：' + esc(extrasTxt) + "。执行前会自动备份数据；之后如需撤回，可在「历史与恢复」里按批撤销（移入回收文件夹，绝不直接删除）。" + "</p>";
       mgRichConfirm({
-        title: (MG.mode === "copy" ? "确认复制所选对话" : "确认移动所选对话"), wide: true, html: html,
-        okText: (MG.mode === "copy" ? "确认复制（" : "确认移动（") + (s.execute || 0) + " 项）", defaultCancel: true,
+        title: (spec.mode === "copy" ? "确认复制所选对话" : "确认移动所选对话"), wide: true, html: html,
+        okText: (spec.mode === "copy" ? "确认复制（" : "确认移动（") + (s.execute || 0) + " 项）", defaultCancel: true,
         onOk: function () { return performWorkbenchExecute(spec); }
       });
+    }, function (e) {
+      MG.wbExecPrechecking = false;
+      updateExecBtn();
+      showToast("预检异常：" + (e && e.message ? e.message : e), "err");
     });
   }
 
@@ -3193,13 +3277,13 @@
     if (!a || !b) { showToast("请选择两份本地副本进行对比。", "err"); return; }
     if (a === b) { showToast("请分别选择两份不同的副本。", "err"); return; }
     var la = passportSideLabel(a), lb = passportSideLabel(b);
-    openMgModal({
+    var gen = openMgModal({
       title: "对比差异 · " + la + " ↔ " + lb, wide: true,
       html: '<div class="sess-loading"><span class="spin"></span>正在逐条比对消息内容…</div>',
       buttons: [{ label: "关闭", cls: "btn ghost" }]
     });
     postAction({ action: "lineage_diff", a: a, b: b }).then(function (d) {
-      if (!$("#mgModal").classList.contains("show")) return;
+      if (gen !== mgModalGen || !$("#mgModal") || !$("#mgModal").classList.contains("show")) return;
       if (!d || !d.ok) {
         $("#mgModalBody").innerHTML = '<div class="mg-banner danger">' + esc(plainify(msgOf(d))) + "</div>";
         return;
@@ -3277,6 +3361,7 @@
         $("#mgModalBody").appendChild(noteP);
       }
     }).catch(function (e) {
+      if (gen !== mgModalGen || !$("#mgModal") || !$("#mgModal").classList.contains("show")) return;
       $("#mgModalBody").innerHTML = '<div class="mg-banner danger">对比失败：' + esc(String(e)) + "</div>";
     });
   }
@@ -3355,7 +3440,7 @@
       var memN = g.local_resolved_count != null ? g.local_resolved_count : (g.resolved_count || (g.resolved_members || []).length);
       var trg = (g.trigger_manual ? '<span class="chip plain">切号</span>' : "") + (g.trigger_relay ? '<span class="chip plain">接力</span>' : "");
       return '<button type="button" class="mg-grp-item' + (on ? " active" : "") + '" data-act="mg_grp_select" data-gid="' + esc(g.group_id) + '">' +
-        '<div class="mg-grp-item-top"><span class="mg-grp-dot" style="background:' + esc(g.color || "#00BE97") + '"></span><b>' + esc(g.name) + "</b>" +
+        '<div class="mg-grp-item-top"><span class="mg-grp-dot" style="background:' + safeHexColor(g.color) + '"></span><b>' + esc(g.name) + "</b>" +
         '<span class="chip ' + (g.enabled !== false ? "ok" : "plain") + '">' + (g.enabled !== false ? "启用" : "停用") + "</span></div>" +
         '<div class="mg-grp-item-meta"><span>' + memN + ' 个成员</span><span>· ' + (g.mode === "move" ? "移动" : "复制") + '</span>' + trg + "</div></button>";
     }).join("");
@@ -3370,6 +3455,7 @@
     MG.gDraft.extras = defaultGroupExtras(g.extras);
     MG.gDirty = false;
     MG.gOverrides = {};
+    invalidateGroupPreview();
     renderGroupList();
     renderGroupEditor();
   }
@@ -3470,8 +3556,15 @@
     }).join("") : '<div class="mg-mini-empty">暂无成员，点击「添加对话到组」选择对话。</div>';
   }
 
+  function invalidateGroupPreview() {
+    MG.gPreviewStale = true;
+    var rb = $("#grpRunBtn");
+    if (rb) rb.disabled = true;
+  }
+
   function markGroupDirty() {
     MG.gDirty = true;
+    invalidateGroupPreview();
     var el = $("#geDirtyHint");
     if (el) { el.className = "mg-dirty-pill is-dirty"; el.textContent = "有未保存修改"; }
     var btn = $("#geSaveBtn");
@@ -3575,14 +3668,24 @@
   }
 
   function loadAddCandidates(uid) {
+    MG.addCandSeq = (MG.addCandSeq || 0) + 1;
+    var seq = MG.addCandSeq;
     MG.addUid = uid || MG.addUid;
-    req("/api/sessions?uid=" + encodeURIComponent(MG.addUid) + "&limit=500").then(function (d) {
-      if (!$("#gaList")) return;
+    var reqUid = MG.addUid, gen = mgModalGen;
+    function stillCurrent() {
+      var mm = $("#mgModal");
+      return seq === MG.addCandSeq && MG.addUid === reqUid && gen === mgModalGen &&
+        !!$("#gaList") && !!(mm && mm.classList.contains("show"));
+    }
+    req("/api/sessions?uid=" + encodeURIComponent(reqUid) + "&limit=500").then(function (d) {
+      if (!stillCurrent()) return;
       if (!d || !d.ok) { $("#gaList").innerHTML = '<div class="empty">' + esc(msgOf(d)) + "</div>"; return; }
-      MG.addSessions = (d.sessions || []).map(function (s) { s._uidLabel = acctLabelOfUid(s.uid || MG.addUid); return s; });
+      MG.addSessions = (d.sessions || []).map(function (s) { s._uidLabel = acctLabelOfUid(s.uid || reqUid); return s; });
       renderAddMemberList();
-    }).catch(function () {
-      if ($("#gaList")) $("#gaList").innerHTML = '<div class="empty">读取会话失败</div>';
+    }).catch(function (e) {
+      if (!stillCurrent()) return;
+      if (e && e.unauthorized) { handleUnauthorized(); return; }
+      $("#gaList").innerHTML = '<div class="empty">读取会话失败</div>';
     });
   }
 
@@ -3633,6 +3736,7 @@
   function syncGroupPreviewSelects() {
     var f = $("#gpFrom"), t = $("#gpTarget");
     if (!f || !t) return;
+    var prevF = f.value, prevT = t.value;
     var locs = localAccounts();
     var fHtml = locs.map(function (a) { return '<option value="' + esc(a.uid) + '">' + esc(a.label || a.name) + "</option>"; }).join("");
     var fChanged = f.innerHTML !== fHtml;
@@ -3656,6 +3760,7 @@
       if (String(curT) === String(f.value) && other) curT = other.uid;
     }
     if (curT && t.value !== curT) t.value = curT;
+    if (f.value !== prevF || t.value !== prevT) invalidateGroupPreview();
   }
 
   function renderGroupPreviewPlaceholder() {
@@ -3681,30 +3786,55 @@
 
   function runGroupPreview(opts) {
     opts = opts || {};
+    var seq = ++MG.gPreviewSeq;
+    MG.gPreviewLoading = true;
+    MG.gPreviewStale = true;
+    var rb = $("#grpRunBtn");
+    if (rb) rb.disabled = true;
+    var spec = groupPreviewSpec();
+    var specJson = JSON.stringify(spec);
     var doReq = function () {
-      var spec = groupPreviewSpec();
       if (!spec.target_uid && !spec.target_name) {
-        if (!opts.silent) showToast("请先选择预览的目标账号。", "err");
+        if (seq === MG.gPreviewSeq) {
+          MG.gPreviewLoading = false;
+          MG.gPreviewSpecJson = "";
+          MG.gPreviewStale = true;
+          if (rb) rb.disabled = true;
+          if (!opts.silent) showToast("请先选择预览的目标账号。", "err");
+        }
         return Promise.resolve();
       }
-      var seq = ++MG.gPreviewSeq;
-      MG.gPreviewLoading = true;
-      if (!opts.silent) $("#grpPreviewOut").innerHTML = '<div class="sess-loading"><span class="spin"></span>正在计算会带哪些对话…</div>';
+      var out0 = $("#grpPreviewOut");
+      if (!opts.silent && out0) out0.innerHTML = '<div class="sess-loading"><span class="spin"></span>正在计算会带哪些对话…</div>';
       return postAction(Object.assign({ action: "groups_preview" }, spec)).then(function (d) {
         if (seq !== MG.gPreviewSeq) return;
         MG.gPreviewLoading = false;
         MG.gPreview = (d && d.ok) ? d : { ok: false, summary: {}, items: [], blocked_reason: plainify(msgOf(d)), can_execute: false };
+        var unchanged = specJson === JSON.stringify(groupPreviewSpec());
+        MG.gPreviewSpecJson = (unchanged && MG.gPreview.ok && MG.gPreview.can_execute) ? specJson : "";
+        MG.gPreviewStale = !unchanged || !MG.gPreviewSpecJson;
         renderGroupPreview();
       }).catch(function (e) {
         if (seq !== MG.gPreviewSeq) return;
         MG.gPreviewLoading = false;
-        if (e && e.unauthorized) return handleUnauthorized();
+        MG.gPreviewSpecJson = "";
+        MG.gPreviewStale = true;
+        if (rb) rb.disabled = true;
+        if (e && e.unauthorized) { handleUnauthorized(); return; }
         MG.gPreview = { ok: false, summary: {}, items: [], blocked_reason: "预览请求失败：" + e, can_execute: false };
         renderGroupPreview();
       });
     };
     if (!opts.skipSave && MG.gDraft && MG.gDirty) {
-      return saveGroupDraft(true).then(function (ok) { if (ok) return doReq(); });
+      return saveGroupDraft(true).then(function (ok) {
+        if (ok) return doReq();
+        if (seq === MG.gPreviewSeq) {
+          MG.gPreviewLoading = false;
+          MG.gPreviewSpecJson = "";
+          MG.gPreviewStale = true;
+          if (rb) rb.disabled = true;
+        }
+      });
     }
     return doReq();
   }
@@ -3769,13 +3899,17 @@
       "</div>" + blockedNote +
       '<div class="mg-gp-items">' + (rows || '<div class="mg-mini-empty">暂无可列出的对话明细</div>') + "</div>";
     enhanceSelectsIn(out);
-    if (rb) rb.disabled = !(p.ok && p.can_execute);
+    if (rb) rb.disabled = !(p.ok && p.can_execute && !MG.gPreviewLoading && !MG.gPreviewStale && MG.gPreviewSpecJson && MG.gPreviewSpecJson === JSON.stringify(groupPreviewSpec()));
   }
 
   function runGroupPlan() {
     var spec = groupPreviewSpec();
     var p = MG.gPreview;
-    if (!p || !p.can_execute) { showToast(plainify((p && p.blocked_reason) || "当前预览还不能同步，请先选好不一样内容的处理方式。"), "err"); return; }
+    if (!p || !p.can_execute || MG.gPreviewLoading || MG.gPreviewStale || MG.gPreviewSpecJson !== JSON.stringify(spec)) {
+      showToast("分组参数已修改，正在重新生成预览，请确认最新预览后再执行", "warn");
+      runGroupPreview({ skipSave: true });
+      return;
+    }
     var s = p.summary || {};
     var pairs = {};
     (p.items || []).forEach(function (it) {
@@ -4572,17 +4706,25 @@
   function loadState(opts) {
     // 轮询跟着可见性和页面走：隐藏时不发请求；每次请求带序号与发起时所在页面，
     // 后台返回时如果已切页 / 有更新的请求，就丢弃渲染，避免旧响应覆盖新页面状态
-    if (document.visibilityState === "hidden" && !(opts && opts.force)) return Promise.resolve();
+    if (document.visibilityState === "hidden" && !(opts && opts.force)) return Promise.resolve({ ok: false, skipped: true });
     var seq = ++state.reqSeq;
     var viewAt = state.view;
     var daysAt = state.days;
+    state.activeStateReqs = (state.activeStateReqs || 0) + 1;
     setSyncing(true);
+    var settledOnce = false;
+    function settleReq() {
+      if (settledOnce) return;
+      settledOnce = true;
+      state.activeStateReqs = Math.max(0, (state.activeStateReqs || 1) - 1);
+      if (state.activeStateReqs === 0) setSyncing(false);
+    }
     var url = "/api/state?days=" + encodeURIComponent(daysAt) + ((opts && opts.refresh) ? "&refresh=1" : ((opts && opts.force) ? "&local=1" : ""));
     var reqOpts = {};
     if (opts && opts.signal) reqOpts.signal = opts.signal;
     return req(url, reqOpts).then(function (d) {
-      if (seq !== state.reqSeq) return;
-      setSyncing(false);
+      settleReq();
+      if (seq !== state.reqSeq) return { ok: false, stale: true };
       if (d && d.ok) {
         lastLoadedAt = Date.now();
         state.data = d;
@@ -4603,22 +4745,25 @@
         applyNavCounts();
         var lbl = $("#syncLbl");
         if (lbl) lbl.textContent = "更新于 " + clockNow();
-        if (state.view !== viewAt || state.days !== daysAt) return; // 已切页/切范围：只更新数据，不重绘当前页面
+        if (state.view !== viewAt || state.days !== daysAt) return { ok: true, data: d, staleView: true }; // 已切页/切范围：只更新数据，不重绘当前页面
         var rsig = _stateRenderSig(d);
         if (!rsig || rsig !== state._lastRenderSig) {
           render(d);
           if (rsig) state._lastRenderSig = rsig;
         }
         applySwitchState(d.switch_state);
+        return { ok: true, data: d };
       } else {
         showErrBar([msgOf(d || { ok: false })], { force: true });
+        return { ok: false, data: d };
       }
     }).catch(function (e) {
-      if (e && e.name === "AbortError") { if (seq === state.reqSeq) setSyncing(false); return; }
-      if (seq !== state.reqSeq) return;
-      setSyncing(false);
-      if (e && e.unauthorized) return handleUnauthorized();
+      settleReq();
+      if (e && e.name === "AbortError") return { ok: false, aborted: true };
+      if (seq !== state.reqSeq) return { ok: false, stale: true };
+      if (e && e.unauthorized) { handleUnauthorized(); return { ok: false }; }
       showErrBar(["无法连接本地服务：" + e], { force: true });
+      return { ok: false };
     });
   }
 
@@ -4671,7 +4816,7 @@
     var meta = VIEW_META[view];
     $("#viewTitle").textContent = meta.title;
     $("#viewSub").textContent = meta.sub;
-    if (changed && view === "insights" && !INS.loading) loadInsights();
+    if (view === "insights") loadInsights(); // 洞察拉取唯一入口（wrapper 不再重复调用，loadInsights 内按查询串去重）
     if (view === "migration") {
       if (state.data) renderSelects(state.data);
       activateMgTab(MG.tab);
@@ -4717,8 +4862,8 @@
     sort: "recent", group: false, mergeDup: true, hideArchived: true, expandedLids: {}, _famByRep: {}, data: null, loading: false, timer: null,
     page: 1, pageSize: 12, _autoPageSid: "",
     sid: "", focus: "", hlSid: "", more: { skill: false, tool: false, cmd: false },
-    cal: null, calMonth: "", calPick: false, calPickYear: 0, calCache: {}, calLoading: "",
-    beforeDay: null, pending: false,
+    cal: null, calMonth: "", calPick: false, calPickYear: 0, calCache: {}, calLoading: "", calSeq: 0,
+    beforeDay: null, pending: false, pendingQuery: "", reqSeq: 0, inflightQuery: "",
     openSids: {}, restoreScroll: 0,
     msgQuery: "", msgAny: false, msgMerge: true, msgHideArchived: true, msgExpanded: {}, msgData: null, msgLoading: false, msgSeq: 0, msgRetry: null, msgRetryN: 0
   };
@@ -4748,7 +4893,7 @@
   }
   function pct(v, digits) { return (Number(v || 0) * 100).toFixed(digits == null ? 1 : digits) + "%"; }
 
-  function insQuery() {
+  function insQuery(offset) {
     var p = new URLSearchParams();
     if (INS.all) p.set("all", "1");
     else if (INS.start && INS.end) {
@@ -4766,36 +4911,89 @@
     if (INS.search) p.set("search", INS.search);
     if (INS.sid) p.set("sid", INS.sid);
     p.set("sort", INS.sort);
-    p.set("limit", "160");
+    p.set("limit", "1000");
+    if (offset) p.set("offset", String(offset));
     p.set("hide_archived", INS.hideArchived !== false ? "1" : "0");
     return "/api/insights?" + p.toString();
   }
 
   function loadInsights() {
-    // 请求进行中又有新的筛选/范围变化时不能直接丢弃，否则用户刚选的范围会被在途响应覆盖
-    if (INS.loading) { INS.pending = true; return Promise.resolve(); }
+    // 请求进行中：相同查询串直接复用在途请求；查询串变化才排队一次新请求
+    var baseUrl = insQuery(0);
+    if (INS.loading) {
+      if (baseUrl !== INS.inflightQuery) { INS.pending = true; INS.pendingQuery = baseUrl; }
+      return Promise.resolve();
+    }
     INS.loading = true;
+    INS.inflightQuery = baseUrl;
+    INS.pending = false;
+    INS.pendingQuery = "";
+    var mySeq = ++INS.reqSeq;
+    var uidAt = INS.uid || "";
+    function isStale() { return mySeq !== INS.reqSeq || INS.pending; }
     function done() {
       INS.loading = false;
-      if (INS.pending) { INS.pending = false; loadInsights(); }
+      INS.inflightQuery = "";
+      if (INS.pending) { INS.pending = false; INS.pendingQuery = ""; loadInsights(); }
     }
-    return req(insQuery()).then(function (d) {
+    // 单页最多 1000 条，超过 1000 时继续拉剩余候选（最多 5 次请求 / 5000 个会话），合并后按会话 id 去重
+    function collectAll() {
+      return req(baseUrl).then(function (d) {
+        if (!d || !d.ok) return d;
+        if (isStale()) return { __stale: true };
+        var total = Number(d.sessions_total);
+        if (!isFinite(total) || total < 0) total = (d.sessions || []).length;
+        var target = Math.min(total, 5000);
+        var merged = [], seen = {};
+        function addAll(arr) {
+          (arr || []).forEach(function (c) {
+            if (!c) return;
+            var k = String(c.id);
+            if (!Object.prototype.hasOwnProperty.call(seen, k)) { seen[k] = c; merged.push(c); }
+            else if (c.focus) { seen[k].focus = true; }
+          });
+        }
+        addAll(d.sessions);
+        function loop(offset, reqCount) {
+          var loaded = Object.keys(seen).length;
+          if (loaded >= target || reqCount >= 5) return Promise.resolve(null);
+          return req(insQuery(offset)).then(function (more) {
+            if (isStale()) return { __stale: true };
+            var arr = (more && more.sessions) || [];
+            if (!arr.length) return null;
+            addAll(arr);
+            return loop(offset + 1000, reqCount + 1);
+          });
+        }
+        return loop(1000, 1).then(function (stop) {
+          if (isStale() || (stop && stop.__stale)) return { __stale: true };
+          d.sessions = merged;
+          d._sessionsPartial = total > Object.keys(seen).length;
+          return d;
+        });
+      });
+    }
+    return collectAll().then(function (d) {
+      if (d && d.__stale) return;
       if (d && d.ok) {
         lastInsAt = Date.now();
         INS.data = d;
         if (d.calendar && d.calendar.month) {
-          INS.cal = d.calendar;
-          INS.calMonth = d.calendar.month;
-          INS.calCache[INS.calMonth] = d.calendar;
-          INS.calLoading = "";
-          prefetchCal(INS.calMonth);
+          INS.calCache[uidAt + ":" + d.calendar.month] = d.calendar;
+          if (!INS.calMonth || INS.calMonth === d.calendar.month) {
+            INS.cal = d.calendar;
+            INS.calMonth = d.calendar.month;
+            INS.calLoading = "";
+          }
+          prefetchCal(INS.calMonth || d.calendar.month);
         }
         renderInsights();
-      } else {
+      } else if (d) {
         showErrBar([msgOf(d || { ok: false })], { force: true });
       }
     }).catch(function (e) {
-      if (e && e.unauthorized) return handleUnauthorized();
+      if (isStale()) return;
+      if (e && e.unauthorized) { handleUnauthorized(); return; }
       showErrBar(["读取洞察数据失败：" + e], { force: true });
     }).then(done, done);
   }
@@ -4840,7 +5038,7 @@
       m.className = "ins-more-menu";
       m.id = "wbtInsMoreMenu";
       m.setAttribute("role", "menu");
-      m.setAttribute("data-ins-more-menu", "1");
+      m.setAttribute("data-ins-menu-pop", "1");
       m.hidden = true;
       m.innerHTML =
         '<button type="button" role="menuitem" class="ins-more-item" data-im-action="lineage">' +
@@ -4860,7 +5058,7 @@
       document.addEventListener("click", function (ev) {
         var t = ev.target;
         if (!t || typeof t.closest !== "function") return;
-        var mb = t.closest("[data-ins-more]");
+        var mb = t.closest("[data-ins-menu]");
         if (mb) {
           ev.preventDefault();
           ev.stopPropagation();
@@ -4868,7 +5066,7 @@
           else openInsMoreMenu(mb);
           return;
         }
-        if (t.closest("[data-ins-more-menu]")) {
+        if (t.closest("[data-ins-menu-pop]")) {
           ev.preventDefault();
           ev.stopPropagation();
           var item = t.closest("[data-im-action]");
@@ -4894,7 +5092,7 @@
       }, true);
       window.addEventListener("resize", closeInsMoreMenu);
       window.addEventListener("scroll", function (ev) {
-        if (INS_MORE.el && !INS_MORE.el.hidden && !(ev.target && ev.target.closest && ev.target.closest("[data-ins-more-menu]"))) closeInsMoreMenu();
+        if (INS_MORE.el && !INS_MORE.el.hidden && !(ev.target && ev.target.closest && ev.target.closest("[data-ins-menu-pop]"))) closeInsMoreMenu();
       }, true);
     }
     return m;
@@ -4902,7 +5100,7 @@
 
   function openInsMoreMenu(btn) {
     var m = ensureInsMoreMenu();
-    var sid = btn.getAttribute("data-ins-more") || "";
+    var sid = btn.getAttribute("data-ins-menu") || "";
     var uid = btn.getAttribute("data-ins-uid") || "";
     if (INS_MORE.anchor && INS_MORE.anchor !== btn && INS_MORE.anchor.setAttribute) INS_MORE.anchor.setAttribute("aria-expanded", "false");
     INS_MORE.sid = sid;
@@ -4968,14 +5166,16 @@
     openPassportDrawer(sid);
   }
 
-  /* 预取相邻月份到本地缓存，翻月时先渲染缓存再请求完整数据 */
+  /* 预取相邻月份到本地缓存，翻月时先渲染缓存再请求完整数据（缓存键带账号隔离） */
   function prefetchCal(ym) {
     if (!ym) return;
+    var uidAt = INS.uid || "";
     [shiftMonth(ym, -1), shiftMonth(ym, 1)].forEach(function (m) {
-      if (!m || INS.calCache[m]) return;
-      var q = "/api/insights/calendar?month=" + encodeURIComponent(m) + (INS.uid ? "&uid=" + encodeURIComponent(INS.uid) : "");
+      var ckey = uidAt + ":" + m;
+      if (!m || INS.calCache[ckey]) return;
+      var q = "/api/insights/calendar?month=" + encodeURIComponent(m) + (uidAt ? "&uid=" + encodeURIComponent(uidAt) : "");
       req(q).then(function (c) {
-        if (c && c.ok && c.month) INS.calCache[c.month] = c;
+        if (c && c.ok && c.month) INS.calCache[uidAt + ":" + c.month] = c;
       }).catch(function () {});
     });
   }
@@ -4983,23 +5183,27 @@
   /* 翻月只换月历视图（不联动整页范围）：单独拉该月数据 */
   function insLoadCal(ym) {
     if (!ym) return;
-    if (INS.calCache[ym]) {
-      INS.cal = INS.calCache[ym];
+    var uidAt = INS.uid || "";
+    var ckey = uidAt + ":" + ym;
+    var seq = ++INS.calSeq;
+    if (INS.calCache[ckey]) {
+      INS.cal = INS.calCache[ckey];
       INS.calLoading = "";
       renderInsights();
       return;
     }
     INS.calLoading = ym;
     renderInsights();
-    var q = "/api/insights/calendar?month=" + encodeURIComponent(ym) + (INS.uid ? "&uid=" + encodeURIComponent(INS.uid) : "");
+    var q = "/api/insights/calendar?month=" + encodeURIComponent(ym) + (uidAt ? "&uid=" + encodeURIComponent(uidAt) : "");
     req(q).then(function (c) {
-      if (c && c.ok && c.month) INS.calCache[c.month] = c;
-      if (INS.calMonth !== ym) return;
+      if (c && c.ok && c.month) INS.calCache[uidAt + ":" + c.month] = c;
+      if (uidAt !== (INS.uid || "") || INS.calMonth !== ym || seq !== INS.calSeq) return;
       INS.calLoading = "";
       if (c && c.ok && c.month) { INS.cal = c; prefetchCal(ym); }
       renderInsights();
     }).catch(function (e) {
-      if (e && e.unauthorized) return handleUnauthorized();
+      if (uidAt !== (INS.uid || "") || INS.calMonth !== ym || seq !== INS.calSeq) return;
+      if (e && e.unauthorized) { handleUnauthorized(); return; }
       INS.calLoading = "";
       showToast("读取该月活动数据失败：" + e, "err");
       renderInsights();
@@ -5335,7 +5539,7 @@
           (pickMode
             ? '<button type="button" class="ins-pick-btn' + (opts.picked ? " is-on" : "") + '" data-wt-pick-sid="' + esc(c.id) + '" aria-pressed="' + (opts.picked ? "true" : "false") + '" title="' + (opts.picked ? "已勾选 · 再点一下取消" : "点一下勾选这条会话") + '" aria-label="' + (opts.picked ? "取消勾选" : "勾选这条会话") + '">' +
               '<svg width="15" height="15" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5 12.5l4.2 4.2L19 7"/></svg></button>'
-            : '<button type="button" class="ins-more-btn" data-ins-more="' + esc(c.id) + '" data-ins-uid="' + esc(c.uid || "") + '" aria-haspopup="menu" aria-expanded="false" title="更多操作：副本与来源、迁移、重命名" aria-label="更多操作">' +
+            : '<button type="button" class="ins-more-btn" data-ins-menu="' + esc(c.id) + '" data-ins-uid="' + esc(c.uid || "") + '" aria-haspopup="menu" aria-expanded="false" title="更多操作：副本与来源、迁移、重命名" aria-label="更多操作">' +
               '<svg width="15" height="15" viewBox="0 0 24 24" fill="currentColor" aria-hidden="true"><circle cx="5" cy="12" r="1.85"/><circle cx="12" cy="12" r="1.85"/><circle cx="19" cy="12" r="1.85"/></svg>' +
             '</button>') +
         '</div>' +
@@ -5449,7 +5653,7 @@
         var b = t && t.closest ? t.closest("[data-ins-page]") : null;
         if (!b || !pager.contains(b) || b.disabled) return;
         var v = b.getAttribute("data-ins-page");
-        var total = (INS.data && INS.data.sessions || []).length;
+        var total = insPagedSource().length;
         var ps = Number(INS.pageSize) || 12;
         var tp = Math.max(1, Math.ceil(total / ps));
         var cur = Number(INS.page) || 1;
@@ -5469,6 +5673,54 @@
       });
     }
     return pager;
+  }
+
+  // 统一分页源：渲染、分页栏与翻页点击都从这里取同一个 paginateList（副本折叠后）
+  function insPagedSource() {
+    var cards = (INS.data && INS.data.sessions) || [];
+    var famByRep = {}, paginateList = cards;
+    if (INS.mergeDup) {
+      var groupsByKey = {}, famOrder = [];
+      cards.forEach(function (c) {
+        var hasMk = c.merge_key !== undefined;
+        var mk = hasMk ? String(c.merge_key || "") : "";
+        if (hasMk && mk) {
+          var mkKey = "mk:" + mk;
+          if (!groupsByKey[mkKey]) { groupsByKey[mkKey] = []; famOrder.push({ key: mkKey, lid: mk }); }
+          groupsByKey[mkKey].push(c);
+          return;
+        }
+        if (!hasMk) {
+          var lid = String(c.lid || "");
+          if (lid) {
+            var lgKey = "legacy:" + lid;
+            if (!groupsByKey[lgKey]) { groupsByKey[lgKey] = []; famOrder.push({ key: lgKey, lid: lid }); }
+            groupsByKey[lgKey].push(c);
+            return;
+          }
+        }
+        famOrder.push({ single: c });
+      });
+      paginateList = [];
+      famOrder.forEach(function (item) {
+        if (item.single) { paginateList.push(item.single); return; }
+        var members = groupsByKey[item.key];
+        var rep = null, mi;
+        for (mi = 0; mi < members.length; mi++) { if (members[mi].merge_rep_sid && String(members[mi].id) === String(members[mi].merge_rep_sid)) { rep = members[mi]; break; } }
+        if (!rep) for (mi = 0; mi < members.length; mi++) { if (members[mi].origin_sid && String(members[mi].id) === String(members[mi].origin_sid)) { rep = members[mi]; break; } }
+        if (!rep) for (mi = 0; mi < members.length; mi++) { if (members[mi].is_owner) { rep = members[mi]; break; } }
+        if (!rep) for (mi = 0; mi < members.length; mi++) { if (!members[mi].is_clone) { rep = members[mi]; break; } }
+        if (!rep) rep = members[0];
+        var dups = [];
+        for (mi = 0; mi < members.length; mi++) if (String(members[mi].id) !== String(rep.id)) dups.push(members[mi]);
+        var isOrigin = !!(rep && ((rep.origin_sid && String(rep.id) === String(rep.origin_sid)) || !rep.is_clone));
+        var ownerTag = rep.merge_owner_label !== undefined ? String(rep.merge_owner_label || "") : (isOrigin ? "源本" : "代表会话");
+        famByRep[String(rep.id)] = { lid: item.lid, dups: dups, isOrigin: isOrigin, ownerTag: ownerTag };
+        paginateList.push(rep);
+      });
+    }
+    INS._famByRep = famByRep;
+    return paginateList;
   }
 
   function renderInsPager(total) {
@@ -5517,7 +5769,9 @@
       [12, 24, 48].map(function (n) {
         return '<option value="' + n + '"' + (n === ps ? " selected" : "") + ">" + n + " 条/页</option>";
       }).join("") + "</select>";
-    var html = '<span class="ins-pager-info">共 ' + total + " 个 · 第 " + cur + " / " + totalPages + " 页</span>" +
+    var partialTip = (INS.data && INS.data._sessionsPartial)
+      ? '<small style="display:block;font-size:11px;font-weight:400">结果较多，仅加载前 5000 个会话，可缩小日期范围或加筛选</small>' : "";
+    var html = '<span class="ins-pager-info">共 ' + total + " 个 · 第 " + cur + " / " + totalPages + " 页" + partialTip + "</span>" +
       '<div class="ins-pager-btns">' +
       '<button type="button" class="ins-pager-btn ins-pager-nav" data-ins-page="prev"' + (cur <= 1 ? " disabled" : "") + ">上一页</button>" +
       pageBtns +
@@ -5626,7 +5880,7 @@
     var bucketNote = bucketed.unit === "month" ? "范围较长，已按月聚合。" : (bucketed.unit === "week" ? "范围较长，已按周聚合（每根柱为该周合计）。" : "");
     var stackOk = hasStackFields(daily);
     if (stackOk) {
-      $("#insChart").innerHTML = insStackSvg(daily);
+      setHtmlIfChanged($("#insChart"), insStackSvg(daily));
       var sr = stackRows(daily);
       var sFresh = 0, sIn = 0, sOut = 0, sCache = 0, sTotal = 0;
       sr.forEach(function (x) { sFresh += x.fresh; sIn += x.input; sOut += x.output; sCache += x.cached; sTotal += x.total; });
@@ -5651,7 +5905,7 @@
         }).join("");
       }
     } else {
-      $("#insChart").innerHTML = insChartSvgLegacy(daily);
+      setHtmlIfChanged($("#insChart"), insChartSvgLegacy(daily));
       var hintLegacy = $("#insChartHint");
       hintLegacy.className = "hint";
       hintLegacy.removeAttribute("title");
@@ -5666,12 +5920,12 @@
 
     // 构成
     var comp = d.composition || [];
-    $("#insRing").innerHTML = ringSvg(comp, 158, 21, { value: compact(k.total), label: "计费 Token" });
-    $("#insCompLegend").innerHTML = comp.map(function (it, i) {
+    setHtmlIfChanged($("#insRing"), ringSvg(comp, 158, 21, { value: compact(k.total), label: "计费 Token" }));
+    setHtmlIfChanged($("#insCompLegend"), comp.map(function (it, i) {
       return '<div class="lg-row"><span class="lg-dot" style="background:' + COMP_COLORS[i % 7] + '"></span>' +
         '<span class="lg-name" title="' + esc(it.label) + '">' + esc(it.label) + '</span><span class="lg-share">' + pct(it.share) + "</span>" +
         '<span class="lg-val">' + compact(it.value) + "</span></div>";
-    }).join("");
+    }).join(""));
     var ringWrap = $("#insRing"), compCard = ringWrap && ringWrap.closest ? ringWrap.closest(".card") : null;
     var compHintEl = compCard && compCard.querySelector(".ins-comp + .hint");
     if (compHintEl) { compHintEl.classList.add("comp-bottom-hint"); compHintEl.title = compHintEl.textContent; }
@@ -5683,7 +5937,11 @@
     // 热力图（压缩月历）：只展示 INS.calMonth 这一个月，翻月与整页范围解耦
     var cal = (INS.cal && INS.cal.month === INS.calMonth) ? INS.cal : null;
     if (!cal && d.calendar && d.calendar.month === INS.calMonth) cal = d.calendar;
-    $("#insHeat").innerHTML = renderCalendar(cal);
+    var heatEl = $("#insHeat"), heatAe = document.activeElement;
+    // 年份下拉聚焦时不重建月历 DOM，避免后台刷新销毁展开的下拉
+    if (!(heatEl && heatAe && heatEl.contains(heatAe) && heatAe.tagName === "SELECT")) {
+      setHtmlIfChanged(heatEl, renderCalendar(cal));
+    }
     var heatHint = $("#insHeatHint");
     if (heatHint) {
       var calLabel = (cal && cal.month) ? shortYm(cal.month) : (INS.calMonth ? shortYm(INS.calMonth) : "—");
@@ -5694,9 +5952,9 @@
     }
     renderHeatNotice(r);
     var t = d.tallies || {}, tt = d.tally_totals || {};
-    $("#insSkills").innerHTML = tallyHtml(t.skills, "skill", INS.skill, INS.more.skill);
-    $("#insTools").innerHTML = tallyHtml(t.tools, "tool", INS.tool, INS.more.tool);
-    $("#insCmds").innerHTML = tallyHtml(t.cmds, "cmd", INS.cmd, INS.more.cmd);
+    setHtmlIfChanged($("#insSkills"), tallyHtml(t.skills, "skill", INS.skill, INS.more.skill));
+    setHtmlIfChanged($("#insTools"), tallyHtml(t.tools, "tool", INS.tool, INS.more.tool));
+    setHtmlIfChanged($("#insCmds"), tallyHtml(t.cmds, "cmd", INS.cmd, INS.more.cmd));
     $("#insSkillCount").textContent = (tt.skills != null ? tt.skills : (t.skills || []).length) + " 个技能";
     $("#insToolCount").textContent = (tt.tools != null ? tt.tools : (t.tools || []).length) + " 个工具";
     $("#insCmdCount").textContent = (tt.cmds != null ? tt.cmds : (t.cmds || []).length) + " 个程序";
@@ -5704,59 +5962,18 @@
     syncMoreBtn("tool", (t.tools || []).length, tt.tools);
     syncMoreBtn("cmd", (t.cmds || []).length, tt.cmds);
 
-    // 会话卡片（按页切片后再渲染；聚焦会话自动落到所在页）
+    // 会话卡片（按页切片后再渲染；聚焦会话自动落到所在页；分页源与分页栏/翻页点击共用 insPagedSource）
     var cards = d.sessions || [];
-    // #insSessCount 按契约保持显示未合并的会话总数
-    $("#insSessCount").textContent = (d.sessions_total || cards.length) + " 个";
+    var paginateList = insPagedSource();
+    var famByRep = INS._famByRep || {};
+    var scEl = $("#insSessCount");
+    if (scEl) {
+      scEl.textContent = paginateList.length + " 个";
+      scEl.title = (d.sessions_total && d.sessions_total > paginateList.length) ? ("含副本合并，原始匹配 " + d.sessions_total + " 个会话") : "";
+    }
     var box = $("#insCards");
     var pageSize = Number(INS.pageSize) || 12;
     if ([12, 24, 48].indexOf(pageSize) < 0) pageSize = 12;
-
-    // 合并相同对话（默认开启）：优先按 merge_key 分组（空字符串不合并），老数据无 merge_key 回退 lid；副本点击展开
-    var famByRep = {}, paginateList = cards;
-    if (INS.mergeDup) {
-      var groupsByKey = {}, famOrder = [];
-      cards.forEach(function (c) {
-        var hasMk = c.merge_key !== undefined;
-        var mk = hasMk ? String(c.merge_key || "") : "";
-        if (hasMk && mk) {
-          var mkKey = "mk:" + mk;
-          if (!groupsByKey[mkKey]) { groupsByKey[mkKey] = []; famOrder.push({ key: mkKey, lid: mk }); }
-          groupsByKey[mkKey].push(c);
-          return;
-        }
-        if (!hasMk) {
-          var lid = String(c.lid || "");
-          if (lid) {
-            var lgKey = "legacy:" + lid;
-            if (!groupsByKey[lgKey]) { groupsByKey[lgKey] = []; famOrder.push({ key: lgKey, lid: lid }); }
-            groupsByKey[lgKey].push(c);
-            return;
-          }
-        }
-        famOrder.push({ single: c });
-      });
-      paginateList = [];
-      famOrder.forEach(function (item) {
-        if (item.single) { paginateList.push(item.single); return; }
-        var members = groupsByKey[item.key];
-        var rep = null, mi;
-        for (mi = 0; mi < members.length; mi++) { if (members[mi].merge_rep_sid && String(members[mi].id) === String(members[mi].merge_rep_sid)) { rep = members[mi]; break; } }
-        if (!rep) for (mi = 0; mi < members.length; mi++) { if (members[mi].origin_sid && String(members[mi].id) === String(members[mi].origin_sid)) { rep = members[mi]; break; } }
-        if (!rep) for (mi = 0; mi < members.length; mi++) { if (members[mi].is_owner) { rep = members[mi]; break; } }
-        if (!rep) for (mi = 0; mi < members.length; mi++) { if (!members[mi].is_clone) { rep = members[mi]; break; } }
-        if (!rep) rep = members[0];
-        var dups = [];
-        for (mi = 0; mi < members.length; mi++) if (String(members[mi].id) !== String(rep.id)) dups.push(members[mi]);
-        var isOrigin = !!(rep && ((rep.origin_sid && String(rep.id) === String(rep.origin_sid)) || !rep.is_clone));
-        var ownerTag = rep.merge_owner_label !== undefined ? String(rep.merge_owner_label || "") : (isOrigin ? "源本" : "代表会话");
-        famByRep[String(rep.id)] = { lid: item.lid, dups: dups, isOrigin: isOrigin, ownerTag: ownerTag };
-        paginateList.push(rep);
-      });
-      INS._famByRep = famByRep;
-    } else {
-      INS._famByRep = {};
-    }
 
     if (cards.length) {
       var focusKey = INS.focus || (INS.sid && INS._autoPageSid !== INS.sid ? INS.sid : "");
@@ -5790,7 +6007,7 @@
       }
     });
     if (!cards.length) {
-      box.innerHTML = "";
+      setHtmlIfChanged(box, "");
       var empEl = $("#insEmpty");
       if (empEl) {
         empEl.textContent = INS.hideArchived !== false ? "所选范围内没有匹配的未归档会话（归档会话已隐藏）。" : "所选范围内没有匹配的会话。";
@@ -5809,14 +6026,14 @@
           if (!groups[g]) { groups[g] = []; order.push(g); }
           groups[g].push(c);
         });
-        box.innerHTML = order.map(function (g) {
+        setHtmlIfChanged(box, order.map(function (g) {
           var cnt = fullGroups[g] ? fullGroups[g].length : groups[g].length;
           var label = esc(g) + " · " + cnt + " 个会话" + (groups[g].length !== cnt ? "（本页 " + groups[g].length + " 个）" : "");
           return '<div class="ins-group-title">' + label + "</div>" +
             groups[g].map(insCardHtml).join("");
-        }).join("");
+        }).join(""));
       } else {
-        box.innerHTML = renderSlice.map(insCardHtml).join("");
+        setHtmlIfChanged(box, renderSlice.map(insCardHtml).join(""));
       }
       // 恢复上次展开的会话与紫环：重绘不把用户手动展开/聚焦的视觉状态冲掉（hlSid 仅前端展示，不触发后端定位）
       if (INS.openSids || INS.hlSid) {
@@ -5887,18 +6104,21 @@
      刷新或重新打开后能回到原来的查看位置，而不是退回默认视图。 */
   var INS_VIEW_KEY = "wbt-ins-view";
   function insSaveView() {
-    try {
-      var open = [];
-      Object.keys(INS.openSids || {}).forEach(function (k) { if (INS.openSids[k]) open.push(k); });
-      if (open.length > 60) open = open.slice(-60);
-      localStorage.setItem(INS_VIEW_KEY, JSON.stringify({
-        sort: INS.sort || "recent", group: !!INS.group, mergeDup: INS.mergeDup !== false,
-        hideArchived: INS.hideArchived !== false, search: INS.search || "",
-        skill: INS.skill || "", tool: INS.tool || "", cmd: INS.cmd || "", uid: INS.uid || "",
-        day: INS.day || "", calMonth: INS.calMonth || "", more: INS.more || {},
-        open: open, scrollY: Math.round(window.scrollY || 0), ts: Date.now()
-      }));
-    } catch (e) {}
+    clearTimeout(insSaveView._t);
+    insSaveView._t = setTimeout(function () {
+      try {
+        var open = [];
+        Object.keys(INS.openSids || {}).forEach(function (k) { if (INS.openSids[k]) open.push(k); });
+        if (open.length > 60) open = open.slice(-60);
+        localStorage.setItem(INS_VIEW_KEY, JSON.stringify({
+          sort: INS.sort || "recent", group: !!INS.group, mergeDup: INS.mergeDup !== false,
+          hideArchived: INS.hideArchived !== false, search: INS.search || "",
+          skill: INS.skill || "", tool: INS.tool || "", cmd: INS.cmd || "", uid: INS.uid || "",
+          day: INS.day || "", calMonth: INS.calMonth || "", more: INS.more || {},
+          open: open, scrollY: Math.round(window.scrollY || 0), ts: Date.now()
+        }));
+      } catch (e) {}
+    }, 500);
   }
   function insLoadView() {
     try {
@@ -6147,12 +6367,12 @@
   }
 
   /* ---------- 查看会话弹窗 ---------- */
-  var SESS = { id: "", data: null, seq: 0, term: "", marks: [], markIdx: -1, flashTimer: null, findTimer: null };
+  var SESS = { id: "", data: null, seq: 0, term: "", marks: [], textEls: [], markIdx: -1, flashTimer: null, findTimer: null };
 
-  function sessMsgHtml(m, terms) {
+  function sessMsgHtml(m) {
     return '<div class="sess-msg role-' + (m.role === "user" ? "user" : "assistant") + '" id="sess-m-' + m.idx + '">' +
       '<div class="sess-msg-head"><b>' + (m.role === "user" ? "我" : "助手") + "</b><span>" + esc(fmtMsgTs(m.ts)) + "</span></div>" +
-      '<div class="sess-msg-text">' + hlTerms(m.text || "", terms, "sess-mark") + "</div></div>";
+      '<div class="sess-msg-text">' + esc(m.text || "") + "</div></div>";
   }
 
   function tocLabel(text) {
@@ -6167,6 +6387,7 @@
     SESS.id = "";
     SESS.data = null;
     SESS.marks = [];
+    SESS.textEls = [];
     SESS.markIdx = -1;
     SESS.term = "";
     if (SESS.flashTimer) { clearTimeout(SESS.flashTimer); SESS.flashTimer = null; }
@@ -6232,6 +6453,9 @@
     var msgs = d.messages || [];
     var box = $("#sessMsgs");
     if (!msgs.length) {
+      SESS.textEls = [];
+      SESS.marks = [];
+      SESS.markIdx = -1;
       var run = d.index && d.index.running;
       box.innerHTML = '<div class="sess-empty">这个会话还没有可显示的消息' + (run ? "；全文索引正在后台建立，稍后会自动重试…" : "。") + "</div>";
       $("#sessToc").innerHTML = '<div class="sess-toc-empty">暂无目录</div>';
@@ -6243,7 +6467,8 @@
       return '<button type="button" class="sess-toc-item" data-sess-jump="' + m.idx + '" title="' + esc(String(m.text || "").slice(0, 160)) + '">' +
         "<em>" + (i + 1) + ".</em>" + esc(tocLabel(m.text)) + "</button>";
     }).join("");
-    box.innerHTML = msgs.map(function (m) { return sessMsgHtml(m, null); }).join("");
+    box.innerHTML = msgs.map(function (m) { return sessMsgHtml(m); }).join("");
+    SESS.textEls = $$(".sess-msg-text", box);
     SESS.marks = [];
     SESS.markIdx = -1;
     if (opts.term) {
@@ -6273,31 +6498,63 @@
     }
   }
 
+  // 会话内查找：消息 DOM 只构建一次，这里仅对已渲染的 .sess-msg-text 做纯文本区间切分替换（不解析 HTML）
   function applySessFind(term) {
     var d = SESS.data;
     if (!d) return;
     var box = $("#sessMsgs");
+    if (!box) return;
     var t = String(term || "").trim();
-    SESS.term = t;
-    SESS.marks = [];
-    SESS.markIdx = -1;
     var msgs = d.messages || [];
-    if (!t) {
-      box.innerHTML = msgs.map(function (m) { return sessMsgHtml(m, null); }).join("");
+    var els = (SESS.textEls && SESS.textEls.length === msgs.length) ? SESS.textEls : $$(".sess-msg-text", box);
+    var terms = t ? t.split(/\s+/).filter(function (x) { return x; }) : [];
+    var re = terms.length ? new RegExp(terms.map(hlEscapeReg).join("|"), "ig") : null;
+    var allMarks = [];
+    for (var i = 0; i < msgs.length; i++) {
+      var tx = els[i];
+      if (!tx) continue;
+      if (tx.__sessTerm !== t) {
+        var raw = String(msgs[i].text || "");
+        var mks = [];
+        if (!re) {
+          tx.textContent = raw;
+        } else {
+          re.lastIndex = 0;
+          var frag = document.createDocumentFragment();
+          var last = 0, m, guard = 0;
+          while ((m = re.exec(raw)) !== null && guard < 5000) {
+            guard++;
+            if (!m[0]) { re.lastIndex++; continue; }
+            if (m.index > last) frag.appendChild(document.createTextNode(raw.slice(last, m.index)));
+            var mk = document.createElement("mark");
+            mk.className = "sess-mark";
+            mk.textContent = m[0];
+            frag.appendChild(mk);
+            mks.push(mk);
+            last = m.index + m[0].length;
+          }
+          if (last < raw.length) frag.appendChild(document.createTextNode(raw.slice(last)));
+          tx.textContent = "";
+          tx.appendChild(frag);
+        }
+        tx.__sessTerm = t;
+        tx.__sessMarks = mks;
+      }
+      var curMks = tx.__sessMarks || [];
+      for (var k = 0; k < curMks.length; k++) allMarks.push(curMks[k]);
+    }
+    SESS.term = t;
+    SESS.marks = allMarks;
+    SESS.markIdx = -1;
+    if (!allMarks.length) {
       $("#sessFindCount").textContent = "0 / 0";
       return;
     }
-    var terms = t.split(/\s+/).filter(function (x) { return x; });
-    box.innerHTML = msgs.map(function (m) { return sessMsgHtml(m, terms); }).join("");
-    SESS.marks = $$("mark.sess-mark", box);
-    if (!SESS.marks.length) {
-      $("#sessFindCount").textContent = "0 / 0";
-      return;
-    }
-    gotoSessMark(0);
+    // 输入匹配只标记首个命中不自动长滚；点上一个/下一个或按 Enter 才平滑跳转
+    gotoSessMark(0, true);
   }
 
-  function gotoSessMark(i) {
+  function gotoSessMark(i, noScroll) {
     if (!SESS.marks.length) {
       $("#sessFindCount").textContent = "0 / 0";
       return;
@@ -6308,7 +6565,7 @@
     var el = SESS.marks[SESS.markIdx];
     el.classList.add("cur");
     var box = $("#sessMsgs");
-    if (box) {
+    if (box && !noScroll) {
       var top = Math.max(0, el.offsetTop - Math.round(box.clientHeight / 2));
       try { box.scrollTo({ top: top, behavior: "smooth" }); } catch (e) { box.scrollTop = top; }
     }
@@ -6363,7 +6620,6 @@
     if (!ym) return;
     INS.calMonth = ym;
     INS.calPick = false;
-    if (INS.cal && INS.cal.month === ym) { renderInsights(); return; }
     insLoadCal(ym);
   }
 
@@ -6459,8 +6715,7 @@
   setView = function (view) {
     _setViewBase(view);
     if (view === "insights") {
-      hideErrBar();
-      loadInsights();
+      hideErrBar(); // loadInsights 统一由底层 setView 触发，避免双层重复请求
     } else if (state.data) {
       showErrBar(state.data.errors || []);
     }
@@ -6677,7 +6932,12 @@
   document.addEventListener("change", function (ev) {
     var t = ev.target;
     if (!t) return;
-    if (t.id === "insScope") { INS.uid = t.value || ""; INS.sid = ""; INS.calCache = {}; INS.page = 1; loadInsights(); }
+    if (t.id === "insScope") {
+      INS.uid = t.value || ""; INS.sid = "";
+      INS.calCache = {}; INS.calSeq = (INS.calSeq || 0) + 1; INS.calLoading = ""; INS.cal = null;
+      if (INS.data) INS.data.calendar = null;
+      INS.page = 1; loadInsights();
+    }
     else if (t.id === "insSort") { INS.sort = t.value || "recent"; INS.page = 1; loadInsights(); }
     else if (t.id === "insGroup") { INS.group = !!t.checked; INS.page = 1; renderInsights(); }
     else if (t.id === "insMergeDup") { INS.mergeDup = !!t.checked; INS.page = 1; insSaveView(); renderInsights(); }
@@ -7480,6 +7740,7 @@
   /* ---------- 对设置与引导模块暴露的稳定桥接接口（settings.js 依赖） ---------- */
   window.WBTBridge = {
     postAction: function (payload) { return postAction(payload); },
+    req: function (path, opts) { return req(path, opts); },
     showToast: function (text, kind) { showToast(text, kind); },
     loadState: function (opts) { return loadState(opts); },
     getState: function () { return state; },
@@ -7548,6 +7809,7 @@
       if (opts.sort) p.set("sort", String(opts.sort));
       if (opts.search) p.set("search", String(opts.search));
       p.set("limit", String(opts.limit || 500));
+      if (opts.offset) p.set("offset", String(opts.offset));
       p.set("hide_archived", opts.hideArchived === false ? "0" : "1");
       return req("/api/insights?" + p.toString());
     },
@@ -7640,12 +7902,12 @@
   // 登录弹窗按钮
   var loginCancelBtn = $("#loginCancel");
   if (loginCancelBtn) loginCancelBtn.addEventListener("click", function () {
-    if (state.login && state.login.timer) cancelLogin(); else closeLogin();
+    if (loginInProgress()) cancelLogin(); else closeLogin();
   });
   var loginCloseBtn = $("#loginClose");
-  if (loginCloseBtn) loginCloseBtn.addEventListener("click", closeLogin);
+  if (loginCloseBtn) loginCloseBtn.addEventListener("click", closeLoginFromChrome);
   var loginMaskEl = $("#loginMask");
-  if (loginMaskEl) loginMaskEl.addEventListener("click", function (e) { if (e.target === loginMaskEl) closeLogin(); });
+  if (loginMaskEl) loginMaskEl.addEventListener("click", function (e) { if (e.target === loginMaskEl) closeLoginFromChrome(); });
 
   // 前台刷新跟着可见性与焦点走：隐藏时暂停，回到前台立即补一次
   document.addEventListener("visibilitychange", function () {

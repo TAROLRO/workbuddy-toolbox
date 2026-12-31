@@ -18,8 +18,8 @@
 |---|---|---|
 | `share` 或 `share status` | 只读：共享圈状态、各账号缺口、新账号提示与临时车道信息（返回 `{ok, status, lane}`） | 无 |
 | `share preview` | 只读预演共享配置（不保存、不复制、0 写入），返回预计池规模与各账号预计补齐数 | `--settings-json '<JSON>'` 或 `--settings-file <路径>` |
-| `share apply` | 应用共享圈配置（写） | `--settings-json` / `--settings-file`（必填内容），可选 `--habits-json` / `--habits-file`、`--mark-guide-done`、`--snooze-guide`、`--yes` |
-| `share fill-now` | 立即补齐共享圈差异副本（写，默认复制副本保留源会话） | 可选 `--to-uids uid1 uid2`（或逗号分隔；缺省补齐全部规则目标），`--yes` |
+| `share apply` | 应用共享圈配置（写） | `--settings-json` / `--settings-file` **二选一必填**（非空 JSON 对象，且**必须显式包含 `scope_mode`**：`all`/`custom`/`none`；缺省或空 `{}` 报 `BAD_REQUEST` 0 写入，绝不默认按「全部账号全量共享」处理），可选 `--habits-json` / `--habits-file`、`--mark-guide-done`、`--snooze-guide`、`--yes` |
+| `share fill-now` | 立即补齐共享圈差异副本（写，默认复制副本保留源会话） | 可选 `--to-uids uid1 uid2`（或逗号分隔；**省略/None 表示补齐全部圈成员**；若显式传入则必须非空且全部是圈内 `account_uids` 成员，越界或空列表报 `BAD_REQUEST`），`--yes` |
 | `share inherit-apply` | 把现有共享策略同步给指定（如新绑定）账号（写） | `--target-uids uid1,uid2`（必填），可选 `--contribute-own`（目标自己的会话也贡献进共享池）、`--no-fill`（只写规则本次不立即补齐），`--yes` |
 | `share lane-return` | 结束临时车道保护，回到全局积分池顺位（写） | `--yes` |
 | `share lane-protect` | 设置临时车道保护分钟数（写） | `--minutes N`（默认 60），`--yes` |
@@ -50,7 +50,18 @@
   - 触发：`accounts switch <非全局默认下一站账号>`（含 Web 切号弹窗勾选「开启临时接管保护」）在**切号写登录态成功后**自动激活；CLI 加 `--no-lane` 关闭本次保护、`--lane-minutes N` 指定分钟（5–240）。切到全局默认下一站或点「回到全局顺位」（`lane_return_global`）立即归位清空；到达 `protect_until`（默认 `lane_protect_minutes=30` 分钟）读取时自动过期归位。
   - 效果（只作用于临时层，长期配置与池排序 0 改动）：
     1. 保护期内 `_auto_relay_step` 低余额自动值守让位，只更新 `relay_auto_state` 为 `paused_by_lane` 提醒、绝不关客户端（每 60 秒节流写一次状态）。
-    2. 手动 `relay now` / `_relay_handoff_core` 未显式指定 `--to` 时下一跳以当前 `anchor_uid` 向后顺延并跳过 `skipped_uids`（剩余候选均已跳过则返回 `LANE_STAY` 驻守当前号，绝不回弹到 #1）；接力成功后 `anchor_uid` 更新为新目标、截止时间不变。显式指定 `--to` 时完全尊重用户指定。
+    2. 手动 `relay now` / `_relay_handoff_core` 未显式指定 `--to` 时下一跳以当前 `anchor_uid` 向后顺延并跳过 `skipped_uids`（剩余候选均已跳过则返回 `LANE_STAY` 驻守当前号，绝不回弹到 #1）；接力切号**在 worker 确认客户端登录成功后**才把 `anchor_uid` 更新为新目标、截止时间不变（切号失败不提前推进锚点）。显式指定 `--to` 时完全尊重用户指定。注意 `LANE_STAY` 返回 `ok:false, error.code="LANE_STAY"`（退出码 1）属于**保护性驻守而非故障**，不要绕过车道盲目重试或强切。
+
+### 共享预览/关闭与补齐结果的返回口径
+- **关闭共享 `scope_mode:"none"`**：`apply` 会同时把原共享圈对应的工具分组停用（`enabled=false`、`trigger_manual=false`、`trigger_relay=false`，保留成员列表以便回溯，不动全局 `mg_follow_switch`），确保之后切号/接力不会再自动复制旧圈对话。若停用旧分组失败，整个 `apply` 报 `SHARE_DISABLE_FAILED` 失败且**不写 `config.json`**（保持原配置不动，绝不出现「界面显示已独立、后台仍复制」）。
+- **`share preview` 缺口字段口径**：`missing_total` 与新增的 `missing_copies_total` 都是「各成员缺口副本份数之和」（前端「还缺 N 篇」口径，保持不变）；新增的 `pending_count` 是「至少被一个圈内成员缺失的逻辑家族数」（与 `share status` 的 `pending_count` 口径一致）。`preview` 与 `apply` 共用同一套参数校验（非布尔开关、`custom` 人数 <2 均报 `BAD_REQUEST`），不会出现预演通过、保存被拒。
+- **配置归一化 fail-closed**：`config.json` 中 `share_circle_config` 若显式写了非法 `scope_mode`/`content_mode` 枚举值或非布尔开关（如字符串 `"false"`），非严格加载视为未配置共享（0 共享），**不会**回退成 `"all"` 把池主全部对话共享出去；`manual` 空 `session_ids` 同样为 0 共享。
+- **`share inherit-apply` 结果三态（`ok`、`errors`、`incomplete_count` 必须一起看）**：
+  - 完全成功：`ok:true`、`errors:[]`、`incomplete_count:0`，`report` 写明实际新复制份数；
+  - 部分成功（有复制成功但有失败项）：按契约 `ok:true`，**但 `errors` 非空、`incomplete_count > 0`**，`report` 写「本次已复制 C 份，仍有 Y 项未完成：…」。**调用方与前端不能只看 `ok` 就当全成**，须同时检查 `errors`/`incomplete_count`；
+  - 全部失败（`copied=0` 且存在未完成项，或补齐调用异常）：`ok:false`、`error.code="SHARE_FILL_FAILED"`，`report` 写「共享策略已保存给…，但对话补齐未完成（复制 0 份…）」，并带 `errors` 明细。注意即使补齐失败，共享策略本身已保存（`config_patch` 仍会写入），报告已如实区分「策略已保存」与「对话未补齐」，可稍后重试补齐。
+  - 继承操作保留原分组的手动暂停状态（原来 `enabled=false` 的组不会被继承强行重新启用）；补齐源严格只从 `pool_owner_uids` 池主账号选，不会抓圈外账号版本；`manual` 模式的 `member_sids` 与建圈口径一致（经过 `_build_pool` 过滤，不混入未过滤的原始 `session_ids`）。
+- **`share fill-now` 源与目标约束**：目标只能来自 `account_uids`，来源严格来自池主 `pool_owner_uids`；指定 `pair_from_uid`/`pair_to_uid` 时校验二者均在对应集合内，否则报 `BAD_REQUEST`。
     3. `lane_return_global` 一键回到全局顺位；已复制的对话副本保留不撤回。若用户希望长期改变接力习惯，引导其在「设置」里显式修改，不自动把临时跳过写进全局配置。
 - 程序化操作走 `ui_action`（需用户明确确认后执行写操作）：`share_setup_apply`（`settings:{scope_mode,account_uids,content_mode,spaces,session_ids,follow_switch,follow_relay,keep_both,initial_fill,new_account_policy}`、`habits:{auto_checkin,travel_auto_enabled,travel_time,mg_show_tech,lane_protect_minutes}`、`mark_guide_done`）、`share_fill_now`（可选 `to_uids` 或 `pair_from_uid`+`pair_to_uid`）、`share_inherit_apply`（`target_uids`、`contribute_own`、`fill_now`）、`share_dismiss_hint`（`uids`）、`lane_return_global`、`lane_set_protect`（`minutes`）、只读 `share_status`、`share_setup_preview`（传 `settings` 同 `share_setup_apply`，返回后端同源 `_build_pool` 去重池 `pool_total` 与各号 `have`/`missing`/`planned`、`initial_fill` 联动后的 `planned_copies_total`，零写副作用，供向导第 2 步预览使用）。`ui_state` 在 `data.share_status` 与 `data.share_lane` 下发最新快照。设置项 `share_new_account_policy` 与 `lane_protect_minutes` 也可通过 `settings set --json` 修改。
 
@@ -68,7 +79,8 @@
   - 分组跟随：默认读设置 `mg_follow_relay`（默认开，开启后把 `trigger_relay` 分组并入交接清单，跨组按家族去重），CLI `--follow-groups` / `--no-follow-groups` 显式指定时优先于设置。若分组有 `pause`（界面「先暂停问我」）未决冲突，会在迁移前报 `GROUP_CONFLICT_PAUSE`（数据未动）。Web 控制台「积分接力」卡的手动交接使用独立勾选框，未勾选且未选全量时绝不搬全部。
   - **手动目标阈值规则（v1.5.2）**：显式指定 `--to` / 页面选定目标账号时不再拿自动阈值卡目标余额（余额偏低只在报告里温馨提示，尊重用户选择）；未指定目标时按 `--threshold`（缺省读 `relay_threshold`）从积分池临期优先里挑余额高于阈值的下一站。自动接力仍严格要求目标余额 > 阈值。
   - 迁移完成后写 `group_transfer_done=True` 并以 `follow_groups=False` 启动切换 worker，避免接力已迁移后又触发一次分组随迁。目标令牌刷新在 `_apply_switch` 内会再次串行复核。
-  - **必须先向用户确认**：会处理对话并重启客户端（当前回应中断）；返回 `RELAY_SCHEDULED` 时分开说明「会话处理结果」与「稍后自动切号」，若返回 `RELAY_PARTIAL` 表示会话已处理但切号未排上（可在 Web「历史与恢复」点「仅重试切换」，不会重复迁移会话）。
+  - **必须先向用户确认**：会处理对话并重启客户端（当前回应中断）；返回 `RELAY_SCHEDULED` 时分开说明「会话处理结果」与「稍后自动切号」，若返回 `RELAY_PARTIAL`（`result` 为 `"RELAY_PARTIAL"`，**`error.code` 也为 `"RELAY_PARTIAL"`**，具体切号原因见 `switch_code` 如 `SWITCH_SPAWN_FAILED`）表示会话已处理但切号未排上（可在 Web「历史与恢复」点「仅重试切换」，不会重复迁移会话）。
+  - **参数与 OAuth 门禁**：`--ids`、`--all`、`--session-id` **三选一**（同时传多个报 `BAD_REQUEST`，空选择报 `NO_SELECTION` 而非 `NO_SESSION`）。若目标账号是网页 OAuth 快照（`auth_source="external_oauth"`），手动 `relay now` 必须显式加 `--confirm-oauth-switch`（与 `accounts switch` 同一风险门禁，否则报 `OAUTH_SWITCH_CONFIRM_REQUIRED` 0 迁移）；**自动接力不会自动切入 `external_oauth` 快照**（自动跳过该类候选，无可切安全目标则安全跳过本轮并记状态）。切号已有在途任务时返回 `SWITCH_BUSY` 安全跳过，不会并发迁移到 A 却切登录到 B。
 - 自动接力（v1.5.2 起与手动接力共用 `_relay_handoff_core` 规则）：`... relay auto on [--threshold 30] [--every 5]` / `off` / `status`
   - **生效方式**：`config.json` 保存 `relay_auto` / `relay_threshold` / `relay_every_min` 后由守护进程每 20 秒热读生效；守护进程在运行时**绝不重启它**（避免脱离计划任务 `svchost.exe` 托管），也不调用 `schtasks`；仅当守护进程完全未运行时才兜底拉起并在 report 如实说明。
   - **1 分钟宽限期**：刚开启（False→True）或守护进程刚启动时，首次检查安排在约 **60 秒后**（`_relay_auto_tick_decision`），不会一打开开关就立即关客户端重启。

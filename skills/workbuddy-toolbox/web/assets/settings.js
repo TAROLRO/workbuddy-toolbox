@@ -290,11 +290,17 @@
     }
     if (act === "acct-refresh") {
       el.disabled = true;
-      var p = (b && typeof b.loadState === "function") ? b.loadState({ force: true, refresh: true }) : Promise.resolve();
-      Promise.resolve(p).then(function () {
-        toast("已刷新账号状态", "ok");
+      var p = (b && typeof b.loadState === "function") ? b.loadState({ force: true, refresh: true }) : Promise.resolve({ ok: true });
+      Promise.resolve(p).then(function (res) {
+        if (el && document.contains(el)) el.disabled = false;
+        var ok = !!(res && res.ok);
+        toast(ok ? "已刷新账号状态" : "刷新未完成，请查看面板提示", ok ? "ok" : "warn");
         refreshAcctLiveBox();
-      }, function () { refreshAcctLiveBox(); });
+      }, function () {
+        if (el && document.contains(el)) el.disabled = false;
+        toast("刷新未完成，请查看面板提示", "warn");
+        refreshAcctLiveBox();
+      });
       return;
     }
     if (act === "acct-start-add") {
@@ -426,6 +432,10 @@
       .replace(/"/g, "&quot;").replace(/'/g, "&#39;");
   }
 
+  function safeHttpUrl(u) {
+    var s = String(u == null ? "" : u);
+    return /^https?:\/\//i.test(s) ? s : "https://github.com/TAROLRO/workbuddy-toolbox";
+  }
   function clone(o) { return JSON.parse(JSON.stringify(o)); }
 
   function validTime(t) {
@@ -672,7 +682,7 @@
   function currentVerText() {
     var st = null, b = bridge();
     try { if (b && typeof b.getState === "function") st = b.getState(); } catch (e) {}
-    var v = (st && st.version) || (st && st.data && st.data.version) || serverRenderedVer() || "1.7.1";
+    var v = (st && st.version) || (st && st.data && st.data.version) || serverRenderedVer() || "1.7.2";
     v = String(v);
     return v.charAt(0) === "v" ? v : ("v" + v);
   }
@@ -822,7 +832,7 @@
         confirmHtml +
         '<div class="st-update-ops st-update-secondary-ops">' +
           '<button type="button" class="btn small" id="stCopyUpdBtn" data-stact="copy-update-prompt"' + (updateState.applying ? " disabled" : "") + '>复制给 AI 帮我更新</button>' +
-          '<a class="link-btn" href="' + esc(r.repo_url || "https://github.com/TAROLRO/workbuddy-toolbox") + '" target="_blank" rel="noopener noreferrer">去 GitHub 看看 →</a>' +
+          '<a class="link-btn" href="' + esc(safeHttpUrl(r.repo_url)) + '" target="_blank" rel="noopener noreferrer">去 GitHub 看看 →</a>' +
         "</div>" +
         '<div class="st-update-tip">一键更新会自动备份并只重启本地工具箱服务；也可以复制更新说明发给 AI 帮你更新（不会动你的账号与配置）。</div>' +
       "</div>" +
@@ -899,12 +909,18 @@
     var polling = false;
     function tick() {
       if (!updateState.applying || updateState.phase !== "restarting") { clearUpdatePollTimer(); return; }
+      if (Date.now() - startedAt >= 45000) { onUpdatePollTimeout(); return; }
       if (polling) return;
       polling = true;
-      fetch("/api/health", { cache: "no-store" }).then(function (resp) {
+      var ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+      var timer = ctrl ? setTimeout(function () { try { ctrl.abort(); } catch (e) {} }, 3000) : null;
+      var opts = { cache: "no-store" };
+      if (ctrl) opts.signal = ctrl.signal;
+      fetch("/api/health", opts).then(function (resp) {
         if (!resp || (typeof resp.ok === "boolean" && !resp.ok)) return null;
         return resp.json().catch(function () { return null; });
       }).then(function (j) {
+        if (timer) clearTimeout(timer);
         polling = false;
         if (!updateState.applying || updateState.phase !== "restarting") return;
         if (j && j.ok && String(j.version) === String(targetVer)) {
@@ -917,6 +933,7 @@
         }
         if (Date.now() - startedAt >= 45000) onUpdatePollTimeout();
       }, function () {
+        if (timer) clearTimeout(timer);
         polling = false;
         if (Date.now() - startedAt >= 45000) onUpdatePollTimeout();
       });
@@ -953,9 +970,18 @@
   }
   function startDownloadStagePoll() {
     clearDownloadStageTimer();
+    var polling = false;
     downloadStageTimer = setInterval(function () {
       if (!updateState.applying || updateState.phase !== "downloading") { clearDownloadStageTimer(); return; }
-      fetch("/api/health", { cache: "no-store" }).then(function (r) { return r.json(); }).then(function (j) {
+      if (polling) return;
+      polling = true;
+      var ctrl = typeof AbortController !== "undefined" ? new AbortController() : null;
+      var timer = ctrl ? setTimeout(function () { try { ctrl.abort(); } catch (e) {} }, 3000) : null;
+      var opts = { cache: "no-store" };
+      if (ctrl) opts.signal = ctrl.signal;
+      fetch("/api/health", opts).then(function (r) { return r.json(); }).then(function (j) {
+        if (timer) clearTimeout(timer);
+        polling = false;
         if (!updateState.applying || updateState.phase !== "downloading") return;
         var txt = stageTextOf(j && j.update_stage);
         if (txt) {
@@ -964,7 +990,10 @@
           var span = box && box.querySelector(".st-update-loading-txt span:last-child");
           if (span) span.textContent = txt;
         }
-      }).catch(function () {});
+      }, function () {
+        if (timer) clearTimeout(timer);
+        polling = false;
+      });
     }, 1500);
   }
 
@@ -1527,7 +1556,7 @@
       if (d && d.ok) {
         localCfgCache = d.config || getConfig();
         if (d.config && typeof b.applyMigrationPrefs === "function") {
-          try { b.applyMigrationPrefs(d.config, true); } catch (e) {}
+          try { b.applyMigrationPrefs(d.config, false); } catch (e) {}
         }
         try { window.dispatchEvent(new CustomEvent("wbt-settings-saved", { detail: { config: d.config || {} } })); } catch (e0) {}
         var p = (typeof b.loadState === "function") ? b.loadState({ force: true }) : Promise.resolve();
@@ -1647,13 +1676,17 @@
     }
     if (sessionInflight[uid]) return sessionInflight[uid];
     var url = "/api/sessions?uid=" + encodeURIComponent(uid) + "&limit=500&include_cloud=0";
-    var p = fetch(url, { headers: { "X-WBT-Token": (window.WBT_TOKEN || "") } })
-      .then(function (resp) {
-        if (!resp || !resp.ok) throw new Error("HTTP " + (resp && resp.status));
-        return resp.json();
-      })
+    var b = bridge();
+    var rawP = (b && typeof b.req === "function")
+      ? b.req(url)
+      : fetch(url, { headers: { "X-WBT-Token": (window.WBT_TOKEN || "") } }).then(function (resp) {
+          if (!resp || !resp.ok) throw new Error("HTTP " + (resp && resp.status));
+          return resp.json();
+        });
+    var p = Promise.resolve(rawP)
       .then(function (j) {
-        var arr = (j && Array.isArray(j.sessions)) ? j.sessions : [];
+        if (!j || j.ok !== true) throw new Error((j && j.error && j.error.message) || "读取会话失败");
+        var arr = Array.isArray(j.sessions) ? j.sessions : [];
         var clean = [];
         arr.forEach(function (s) {
           if (!s || s.transport === "cloud" || !s.id) return;
@@ -2566,6 +2599,11 @@
       }
       clearInterval(timer);
       if (forceParam) {
+        try {
+          var u = new URL(window.location.href);
+          u.searchParams.delete("guide");
+          history.replaceState(null, "", u.pathname + u.search + u.hash);
+        } catch (e) {}
         setTimeout(function () {
           if (!otherModalOpen()) openGuide(true);
         }, 500);

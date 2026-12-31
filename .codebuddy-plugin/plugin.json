@@ -1,7 +1,7 @@
 {
   "$schema": "https://agent-plugins.org/schemas/1.0.0/plugin.schema.json",
   "name": "workbuddy-toolbox",
-  "version": "1.7.1",
+  "version": "1.7.2",
   "description": "WorkBuddy 本地工具箱：共享圈配置与自动补齐、新账号一键套用策略、临时切换保护、一键签到与派猫定时、多账号切换与分组跟随、网页 OAuth 添加账号入池与凭据切号、离线可用与上次积分回退、AI 会话批量重命名（六种风格/24套模板/按需求改/全账号副本同步/可回滚）、跨账号对话检索与迁移复制、血缘对比与守卫回滚、积分池与接力、开机自启、GitHub 一键更新与回滚",
   "agents": [
     "./agents/session-titler.md"

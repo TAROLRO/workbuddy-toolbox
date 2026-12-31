@@ -24,6 +24,7 @@ import hashlib
 import io
 import html as html_lib
 import json
+import math
 import os
 import re
 import shutil
@@ -35,11 +36,12 @@ import threading
 import time
 import urllib.error
 import urllib.request
+import uuid
 from datetime import datetime
 from string import Template
 from xml.sax.saxutils import escape as xml_escape
 
-VERSION = "1.7.1"
+VERSION = "1.7.2"
 # v1.6.0 省心共享配置向导：升级自 1.5.x 的用户引导完成/跳过后写 1.6.0，本版本不再重复弹
 GUIDE_VERSION = "1.6.0"
 
@@ -76,6 +78,10 @@ _SHARE_MOD = None
 _TITLES_MOD = None
 _TITLES_WEB_RUN_LOCK = threading.Lock()
 _TITLES_WEB_RUN_ACTIVE = set()
+_TITLES_SUMMARY_SEM = threading.Semaphore(2)
+_CONFIG_RMW_LOCK = threading.RLock()
+_LAST_GOOD_CONFIG_LOCK = threading.RLock()
+_LAST_GOOD_CONFIG = None
 _TOKEN_BACKOFF_LOCK = threading.Lock()
 _SHARE_AUTO_FILL_QUEUE_LOCK = threading.Lock()
 _SHARE_AUTO_FILL_TICK_LOCK = threading.Lock()
@@ -94,6 +100,7 @@ class _NamedMutex:
 
     def __enter__(self):
         if os.name != "nt":
+            self.acquired = True
             return self
         try:
             import ctypes
@@ -111,7 +118,8 @@ class _NamedMutex:
             if not h:
                 return self
             self.handle = h
-            self.acquired = (k32.WaitForSingleObject(h, self.timeout_ms) == 0)
+            rc = k32.WaitForSingleObject(h, self.timeout_ms)
+            self.acquired = (rc in (0, 0x80))
         except Exception:  # noqa: BLE001
             self.acquired = False
         return self
@@ -540,7 +548,7 @@ def _titles_run_summary_batch(samples, model_id):
         "model": model_id,
         "stream": True,
         "reasoning_effort": "none",
-        "max_tokens": 1500,
+        "max_tokens": max(1500, min(6000, len(compact) * 120 + 300)),
         "messages": [
             {"role": "system", "content": sys_prompt},
             {"role": "user", "content": user_prompt},
@@ -548,7 +556,8 @@ def _titles_run_summary_batch(samples, model_id):
     }
 
     try:
-        content = _titles_http_sse_chat(url, headers, body, timeout_sec=35, budget_sec=55)
+        with _TITLES_SUMMARY_SEM:
+            content = _titles_http_sse_chat(url, headers, body, timeout_sec=35, budget_sec=55)
     except _TitlesSseTimeout:
         return {"ok": False, "error": {"code": "SUMMARY_TIMEOUT", "message": "模型归纳请求超时（预算 55 秒内未完成）"},
                 "report": "模型归纳超时，可重试或改用「复制给 AI」让会话内子代理归纳"}
@@ -579,23 +588,28 @@ def _titles_run_summary_batch(samples, model_id):
                 "report": "后台归纳异常，可改用「复制给 AI」方式"}
 
     arr = _titles_extract_json_array(content)
+    if not isinstance(arr, list):
+        return {"ok": False,
+                "error": {"code": "SUMMARY_PARSE_FAILED", "message": "模型返回内容未包含可解析的 JSON 数组"},
+                "report": "模型返回格式异常，未能解析出 JSON 数组，可重试或改用「复制给 AI」"}
     want = {c["sid"] for c in compact}
+    req_sids = {c["sid"] for c in compact if c.get("req")}
     out = []
     seen = set()
-    if isinstance(arr, list):
-        for it in arr:
-            if not isinstance(it, dict):
-                continue
-            sid = str(it.get("sid") or "").strip()
-            summ = re.sub(r"\s+", " ", str(it.get("summary") or it.get("title") or "")).strip()
-            summ = summ.strip("`\"'“”‘’ ")
-            if sid in want and sid not in seen and summ:
-                seen.add(sid)
-                out.append({"sid": sid, "summary": summ[:40]})
-    # 即使部分/全部未匹配上，也返回 ok:True + 已命中的 out，让上层 web_auto_run 对未命中项自动用本地规则草稿兜底，
-    # 避免因为个别 sid 未返回而整批失败重试。
-    return {"ok": True, "summaries": out, "used_model": model_id,
-            "report": "已归纳 %d/%d 条主题%s" % (len(out), len(compact), "（未命中项走规则草稿兜底）" if len(out) < len(compact) else "")}
+    for it in arr:
+        if not isinstance(it, dict):
+            continue
+        sid = str(it.get("sid") or "").strip()
+        summ = re.sub(r"\s+", " ", str(it.get("summary") or it.get("title") or "")).strip()
+        summ = summ.strip("`\"'“”‘’ ")
+        if sid in want and sid not in seen and summ:
+            seen.add(sid)
+            out.append({"sid": sid, "summary": summ[:120] if sid in req_sids else summ[:60]})
+    # 未命中项由上层 web_auto_run 安全跳过保留原标题，不再承诺自动规则草稿兜底
+    report = "已归纳 %d/%d 条主题" % (len(out), len(compact))
+    if len(out) < len(compact):
+        report += "（%d 条未返回有效主题，将在面板标注保留原标题）" % (len(compact) - len(out))
+    return {"ok": True, "summaries": out, "used_model": model_id, "report": report}
 
 
 _TITLES_CATALOG_CACHE = {}
@@ -808,6 +822,7 @@ def _titles():
         "resolve_group_scope": _titles_resolve_group_scope,
         "group_sync_targets": _titles_group_sync_targets,
         "title_auto_enabled": _title_auto_hook_enabled,
+        "title_auto_sync_group": _titles_approved_sync_group,
     })
     return _TITLES_MOD
 
@@ -839,7 +854,7 @@ def _title_auto_find_group(group_id):
     ldb = str(lg.lineage_db_path())
     if not os.path.exists(ldb):
         return None
-    uri = "file:%s?mode=ro" % ldb.replace("?", "%3F").replace("\\", "/")
+    uri = _sqlite_ro_uri(ldb)
     con = _sqlite3.connect(uri, uri=True, timeout=3)
     try:
         con.execute("PRAGMA busy_timeout=3000")
@@ -942,10 +957,9 @@ def _title_auto_set_payload(payload):
             "error": {"code": "SHARE_ALL_REQUIRED",
                       "message": prereq["reason"] or "请先开启「全部账号共享全部对话」，再开启自动命名整理。"},
         }
-    raw_cfg = read_json(config_path(), None)
-    raw_cfg = dict(raw_cfg) if isinstance(raw_cfg, dict) else {}
-    raw_cfg["title_auto_tidy_enabled"] = enabled
-    save_config(raw_cfg)
+    def _mut_title_auto(raw):
+        raw["title_auto_tidy_enabled"] = enabled
+    _config_update(_mut_title_auto)
     try:
         _invalidate_state_cache()
     except Exception:  # noqa: BLE001
@@ -967,7 +981,7 @@ def _titles_group_ctx_ro(group_id=None):
     import sqlite3 as _sqlite3
     lg = _lineage()
     ldb = lg.lineage_db_path()
-    uri = "file:%s?mode=ro" % str(ldb).replace("?", "%3F").replace("\\", "/")
+    uri = _sqlite_ro_uri(ldb)
     con_l = _sqlite3.connect(uri, uri=True, timeout=5)
     con_w = None
     try:
@@ -1060,6 +1074,7 @@ def _titles_group_sync_targets(group_id):
                 "ok": True,
                 "group_id": gid,
                 "group_name": gd.get("name") or gid,
+                "enabled": bool(gd.get("enabled")),
                 "allowed_target_uids": targets,
                 "member_count": len(entries),
             }
@@ -1069,6 +1084,21 @@ def _titles_group_sync_targets(group_id):
     except Exception as e:  # noqa: BLE001
         return {"ok": False, "error": "%s: %s" % (type(e).__name__, short(e, 200)),
                 "group_id": gid, "allowed_target_uids": [], "member_count": 0}
+
+
+def _titles_approved_sync_group():
+    """供 wb_titles 副本同步使用：输出本次总开关前置校验实际批准的分组 ID 与目标账号。
+
+    保证「前置检查的分组 A」与「实际同步读取目标的分组 B」不再各自独立猜组（B-P2-30）。
+    """
+    prereq = _title_auto_prereq(load_config())
+    return {
+        "ok": bool(prereq.get("ok")),
+        "group_id": str(prereq.get("group_id") or DEFAULT_SHARED_GROUP_ID),
+        "enabled": bool(prereq.get("group_enabled")),
+        "allowed_target_uids": list(prereq.get("target_uids") or []),
+        "reason": str(prereq.get("reason") or ""),
+    }
 
 
 def _titles_group_options():
@@ -1150,6 +1180,7 @@ def _titles_ui_action(action, payload):
         if action == "titles_policy_save":
             pol = payload.get("policy") if isinstance(payload.get("policy"), dict) else {}
             return t.save_policy({"policy": pol, "as_new": bool(payload.get("as_new")),
+                                  "set_default": bool(payload.get("set_default")),
                                   "current_id": str(payload.get("current_id") or "")})
         if action == "titles_policy_delete":
             return t.delete_policy(str(payload.get("id") or payload.get("policy_id") or "").strip())
@@ -1220,9 +1251,14 @@ def _titles_ui_action(action, payload):
                 allow_while_client_running=bool(payload.get("allow_while_client_running")),
             )
         if action == "titles_record":
+            raw_res = payload.get("results")
+            if raw_res is None and payload.get("results_json"):
+                raw_res = _titles_load_json_arg(payload.get("results_json"), payload.get("results_file"))
+            if not isinstance(raw_res, list):
+                return {"ok": False, "error": {"code": "BAD_JSON", "message": "results 必须是数组"}}
             return t.record_results(
                 str(payload.get("plan_id") or payload.get("batch_id") or "").strip(),
-                payload.get("results") if isinstance(payload.get("results"), list) else [],
+                raw_res,
                 phase=str(payload.get("phase") or "apply"),
             )
         if action == "titles_sync_state":
@@ -1247,8 +1283,14 @@ def _titles_ui_action(action, payload):
         if action == "titles_focus_client":
             return t.focus_workbuddy_window()
         if action == "titles_execute_web":
-            started, msg = _titles_start_web_run(str(payload.get("plan_id") or "").strip())
-            return {"ok": True, "started": bool(started), "report": msg}
+            plan_id = str(payload.get("plan_id") or "").strip()
+            started, msg = _titles_start_web_run(plan_id)
+            if not plan_id:
+                return {"ok": False, "started": False, "report": msg or "缺少 plan_id",
+                        "error": {"code": "BAD_PLAN", "message": msg or "缺少 plan_id"}}
+            if not started:
+                return {"ok": True, "started": False, "report": msg}
+            return {"ok": True, "started": True, "report": msg}
     except ToolError as e:
         return e.to_dict()
     except Exception as e:  # noqa: BLE001
@@ -1287,8 +1329,14 @@ def emit(obj, exit_code=0, pretty=True):
     try:
         sys.stdout.write(text + "\n")
         sys.stdout.flush()
-    except Exception:
-        pass
+    except Exception as e:  # noqa: BLE001
+        try:
+            if sys.stderr is not None:
+                sys.stderr.write("emit stdout failed: %s\n" % type(e).__name__)
+                sys.stderr.flush()
+        except Exception:  # noqa: BLE001
+            pass
+        return exit_code if exit_code else 3
     return exit_code
 
 
@@ -1348,12 +1396,12 @@ def read_json(path, default=None):
         return default
 
 
-def write_json_atomic(path, obj):
+def write_json_atomic(path, obj, allow_nan=True):
     ensure_dir(os.path.dirname(path) or ".")
     fd, tmp = tempfile.mkstemp(dir=os.path.dirname(path) or ".", prefix=".tmp-", suffix=".json")
     try:
         with os.fdopen(fd, "w", encoding="utf-8") as f:
-            json.dump(obj, f, ensure_ascii=False, indent=2)
+            json.dump(obj, f, ensure_ascii=False, indent=2, allow_nan=allow_nan)
             f.write("\n")
         os.replace(tmp, path)
     finally:
@@ -1807,7 +1855,9 @@ def run_helper(request, timeout=20.0):
     data = json.dumps(dict(request, version=1), ensure_ascii=True).encode("ascii")
     last = None
     # Electron 助手进程并发启动时可能整进程退出（无输出，rc=5），因此串行化 + 协议级失败重试
-    with _HELPER_LOCK, _NamedMutex():
+    with _HELPER_LOCK, _NamedMutex() as mtx:
+        if not mtx.acquired:
+            raise ToolError("HELPER_TIMEOUT", "凭据助手互斥锁获取超时，请稍后重试")
         for attempt in range(3):
             try:
                 return _run_helper_once(runtime, request, data, timeout)
@@ -2135,18 +2185,16 @@ def build_headers(ctx, force=False):
 
 
 def call_with_token_retry(ctx, call):
-    """call(headers) -> (code, body)；遇 401/403 时强制重新解密并重试一次。"""
+    """call(headers) -> (code, body)；仅遇 401 登录失效时强制重新解密并重试一次（403 权限/活动拒绝重发无用）。"""
     headers = build_headers(ctx)
     code, body = call(headers)
-    if code in (401, 403):
+    if code == 401:
         invalidate_token(ctx)
         try:
             headers = build_headers(ctx, force=True)
         except ToolError:
             return code, body
         code2, body2 = call(headers)
-        if code2 in (401, 403):
-            return code2, body2
         return code2, body2
     return code, body
 
@@ -2512,6 +2560,17 @@ def _checkin_status(headers, endpoint):
 
 def checkin_one(ctx):
     base = {"account": account_brief(ctx)}
+    if not _travel_supported(ctx):
+        return {
+            "ok": True,
+            "result": "SKIPPED",
+            "code": "CHECKIN_UNSUPPORTED",
+            "needs_attention": False,
+            "http": None,
+            "message": "国际版账号不支持成长中心签到，已跳过",
+            "report": "国际版账号不支持成长中心签到，已跳过",
+            "account": base["account"],
+        }
     endpoint = ctx["endpoint"]
 
     def _status(h):
@@ -2973,6 +3032,8 @@ def travel_claim(ctx):
     if not st.get("ok"):
         return _travel_result(ctx, False, "TRAVEL_ERROR", "读取旅行状态失败：%s" % st.get("error"))
     view = _travel_view_from_status(st)
+    if st.get("state") == "idle":
+        return _travel_result(ctx, True, "TRAVEL_IDLE", "当前没有可领取的旅行奖励（已领取或未在途）", view)
     if st["state"] != "arrived":
         return _travel_result(ctx, True, "TRAVEL_NOT_ARRIVED", "猫猫还没回来，暂时没有可领取的奖励", view)
     record_id = st.get("record_id") or 0
@@ -3105,19 +3166,28 @@ def _fmt_claim_time(epoch):
 
 
 def _travel_claim_after(arrive_at=0, server_now=0, depart_at=0, duration_hours=0, now=None):
-    """统一领取时间点（本地 epoch 秒）：派出后 4 小时 10 分（15000 秒）。
-    若已知服务端派出时间，则按已过去的时间折算剩余等待（同一个每日批次会落在同一时刻）。"""
+    """统一领取时间点（本地 epoch 秒）：优先按预计到达时间 arrive_at（秒/毫秒自动归一）后 30 秒宽限领取，
+    否则按派出后 4 小时 10 分（15000 秒）折算剩余等待。"""
     now = time.time() if now is None else float(now)
 
-    def _num(v):
+    def _ts_to_sec(v):
         try:
-            return float(v or 0)
+            f = float(v or 0)
         except (TypeError, ValueError):
             return 0.0
+        if f <= 0:
+            return 0.0
+        return f / 1000.0 if f > 1e11 else f
 
-    dep, sno = _num(depart_at), _num(server_now)
+    arr = _ts_to_sec(arrive_at)
+    if arr > 0:
+        return max(now, arr + 30.0)
+    dep, sno = _ts_to_sec(depart_at), _ts_to_sec(server_now)
     if dep > 0 and sno > 0:
         elapsed = max(0.0, sno - dep)
+        return now + max(0.0, TRAVEL_CLAIM_DELAY_SEC - elapsed)
+    if dep > 0:
+        elapsed = max(0.0, now - dep)
         return now + max(0.0, TRAVEL_CLAIM_DELAY_SEC - elapsed)
     return now + TRAVEL_CLAIM_DELAY_SEC
 
@@ -3179,17 +3249,44 @@ def _travel_auto_claim_pending(st, now):
         try:
             ctx = _resolve_uid_account(uid, p.get("target") or rec.get("target"))
         except ToolError as e:
-            rec["last_msg"] = "等待领取：%s" % e.message
+            if e.code in ("ACCOUNT_NOT_FOUND", "NO_ACCOUNT"):
+                rec.pop("pending", None)
+                rec["last_msg"] = "账号登录态已不存在，已清理待领取状态：%s" % short(e.message, 100)
+                rec["last_at"] = now
+                changed = True
+                continue
+            p["retries"] = int(p.get("retries") or 0) + 1
             rec["last_at"] = now
-            p["claim_after"] = now + TRAVEL_CLAIM_RETRY_SEC * 3
+            if p["retries"] >= TRAVEL_CLAIM_MAX_RETRIES:
+                rec.pop("pending", None)
+                rec["last_msg"] = "多次无法解析账号登录态，已放弃本次领取：%s" % short(e.message, 100)
+            else:
+                rec["last_msg"] = "等待领取：%s" % e.message
+                p["claim_after"] = now + TRAVEL_CLAIM_RETRY_SEC * 3
+            changed = True
+            continue
+        except Exception as e:  # noqa: BLE001
+            p["retries"] = int(p.get("retries") or 0) + 1
+            rec["last_at"] = now
+            if p["retries"] >= TRAVEL_CLAIM_MAX_RETRIES:
+                rec.pop("pending", None)
+                rec["last_msg"] = "多次解析账号异常，已放弃本次领取：%s" % short(e, 100)
+            else:
+                rec["last_msg"] = "等待领取（解析异常稍后重试）：%s" % short(e, 100)
+                p["claim_after"] = now + TRAVEL_CLAIM_RETRY_SEC * 3
             changed = True
             continue
         try:
             out = travel_claim(ctx)
         except Exception as e:  # noqa: BLE001
-            rec["last_msg"] = "领取失败，稍后重试：%s" % short(e, 120)
+            p["retries"] = int(p.get("retries") or 0) + 1
             rec["last_at"] = now
-            p["claim_after"] = now + TRAVEL_CLAIM_RETRY_SEC * 3
+            if p["retries"] >= TRAVEL_CLAIM_MAX_RETRIES:
+                rec.pop("pending", None)
+                rec["last_msg"] = "多次领取异常，已放弃本次领取：%s" % short(e, 120)
+            else:
+                rec["last_msg"] = "领取失败，稍后重试：%s" % short(e, 120)
+                p["claim_after"] = now + TRAVEL_CLAIM_RETRY_SEC * 3
             changed = True
             continue
         res = out.get("result")
@@ -3200,10 +3297,29 @@ def _travel_auto_claim_pending(st, now):
             rec["last_at"] = now
             st["last_claim"] = {"at": now, "name": label, "report": rec["last_msg"]}
             _daemon_log("travel auto claim ok [%s]: %s" % (label, rec["last_msg"]))
-        elif res == "TRAVEL_NOT_ARRIVED":
-            p["claim_after"] = now + TRAVEL_CLAIM_RETRY_SEC
-            rec["last_msg"] = "预计到达时间已到但服务端还未到达，5 分钟后再试"
+        elif res == "TRAVEL_IDLE":
+            rec.pop("pending", None)
+            rec["last_msg"] = "奖励已领取（或无在途行程），已清理待领取状态"
             rec["last_at"] = now
+        elif res == "TRAVEL_NOT_ARRIVED":
+            p["retries"] = int(p.get("retries") or 0) + 1
+            rec["last_at"] = now
+            if p["retries"] >= TRAVEL_CLAIM_MAX_RETRIES * 3:
+                srv_idle = False
+                try:
+                    stt = travel_status(ctx)
+                    srv_idle = bool(stt.get("ok") and stt.get("state") == "idle")
+                except Exception:  # noqa: BLE001
+                    srv_idle = False
+                if srv_idle or p["retries"] >= TRAVEL_CLAIM_MAX_RETRIES * 6:
+                    rec.pop("pending", None)
+                    rec["last_msg"] = "长时间未到达，已清理待领取状态（下次派出前会重新核对服务端状态）"
+                else:
+                    p["claim_after"] = now + TRAVEL_CLAIM_RETRY_SEC * 3
+                    rec["last_msg"] = "服务端仍未到达，稍后继续观察"
+            else:
+                p["claim_after"] = now + TRAVEL_CLAIM_RETRY_SEC
+                rec["last_msg"] = "预计到达时间已到但服务端还未到达，5 分钟后再试"
         elif res == "TRAVEL_SKIPPED":
             rec.pop("pending", None)
             rec["last_msg"] = report or "该账号不支持派猫猫旅行"
@@ -3231,6 +3347,7 @@ def _travel_auto_run_checkin(st, today):
     """进程内逐账号签到并分类：区分「已全部签到/仅部分账号需重新登录」（不再自动重试 401）与「临时网络失败需补签」。"""
     done = 0
     auth_labels = []
+    forbidden_labels = []
     transient_labels = []
     for t in _travel_targets():
         uid = t["uid"]
@@ -3241,7 +3358,10 @@ def _travel_auto_run_checkin(st, today):
             ctx = resolve_account(t.get("name"))
             out = checkin_one(ctx)
         except ToolError as e:
-            out = {"result": "ERROR", "needs_attention": True, "http": 0, "report": e.message}
+            out = {"result": "ERROR", "needs_attention": True, "http": getattr(e, "http_status", None) or 0, "report": e.message}
+            if e.code == "FORBIDDEN":
+                out["result"] = "FORBIDDEN"
+                out["http"] = 403
         except Exception as e:  # noqa: BLE001
             out = {"result": "ERROR", "needs_attention": True, "http": 0, "report": "签到异常：%s" % short(e, 80)}
         try:
@@ -3250,14 +3370,21 @@ def _travel_auto_run_checkin(st, today):
             pass
         res = str(out.get("result") or "").upper()
         http_code = out.get("http")
-        if not out.get("needs_attention") and res in ("SUCCESS", "ALREADY"):
+        if res == "SKIPPED" and not out.get("needs_attention"):
+            rec["checkin_state"] = "skipped"
+            rec["checkin_msg"] = out.get("report") or "国际版不支持签到，已跳过"
+        elif not out.get("needs_attention") and res in ("SUCCESS", "ALREADY"):
             done += 1
             rec["checkin_state"] = "ok"
             rec["checkin_msg"] = out.get("report") or "今日已签到"
-        elif http_code in (401, 403) or res in ("AUTH_REJECTED", "AUTH_ERROR", "FORBIDDEN") or _travel_msg_is_auth(out.get("report")):
+        elif http_code == 403 or res == "FORBIDDEN":
+            forbidden_labels.append(label)
+            rec["checkin_state"] = "forbidden"
+            rec["checkin_msg"] = "权限/活动受限（HTTP 403），签到被拒绝"
+        elif http_code == 401 or res in ("AUTH_REJECTED", "AUTH_ERROR") or "登录已失效" in str(out.get("report") or "") or "HTTP 401" in str(out.get("report") or ""):
             auth_labels.append(label)
             rec["checkin_state"] = "auth"
-            rec["checkin_msg"] = "登录已失效（HTTP %s），请重新登录" % (http_code if http_code in (401, 403) else 401)
+            rec["checkin_msg"] = "登录已失效（HTTP 401），请重新登录"
         else:
             transient_labels.append(label)
             rec["checkin_state"] = "transient"
@@ -3268,6 +3395,9 @@ def _travel_auto_run_checkin(st, today):
     note = ""
     if transient_labels:
         note = "签到异常（%s 未完成）" % "、".join(transient_labels)
+    if forbidden_labels:
+        f_note = "%s 权限/活动受限(403)" % "、".join(forbidden_labels)
+        note = (note + "；" + f_note) if note else f_note
     if auth_labels:
         auth_note = "%s 登录已失效需重新登录" % "、".join(auth_labels)
         note = (note + "；" + auth_note) if note else ("签到已完成（%s）" % auth_note)
@@ -3651,15 +3781,20 @@ def cmd_travel_auto(args):
 
 
 def cmd_search(args):
+    q = " ".join(getattr(args, "query", None) or []).strip()
+    if not q:
+        raise ToolError("EMPTY_QUERY", "请输入检索关键词（不支持空关键词全量读取消息）")
     mod = _insights()
     if not getattr(args, "no_index", False):
         try:
-            mod.sync_index()
+            mod.sync_index(force=False)
+        except TypeError:
+            try:
+                mod.sync_index()
+            except Exception:  # noqa: BLE001
+                pass
         except Exception:  # noqa: BLE001
             pass
-    q = " ".join(getattr(args, "query", None) or []).strip()
-    if not q:
-        raise ToolError("BAD_REQUEST", "请输入检索关键词")
     uid = (getattr(args, "uid", None) or "").strip() or None
     acct = (getattr(args, "account", None) or "").strip()
     if acct and not uid:
@@ -3697,11 +3832,48 @@ def fetch_checkin_status(headers, endpoint):
     return code, body
 
 
+def _expire_epoch_ms(val):
+    """把秒/毫秒时间戳或 ISO/日期时间字符串统一解析为 epoch 毫秒；解析失败返回 None。"""
+    if val is None or isinstance(val, bool):
+        return None
+    if isinstance(val, (int, float)):
+        if not math.isfinite(val) or val <= 0:
+            return None
+        return float(val) * 1000.0 if val < 1e11 else float(val)
+    s = str(val).strip()
+    if not s:
+        return None
+    if re.fullmatch(r"-?\d+(?:\.\d+)?", s):
+        try:
+            f = float(s)
+        except ValueError:
+            return None
+        if f <= 0 or not math.isfinite(f):
+            return None
+        return f * 1000.0 if f < 1e11 else f
+    try:
+        iso = s.replace("Z", "+00:00") if s.endswith("Z") else s
+        dt = datetime.fromisoformat(iso)
+        if dt.tzinfo is None:
+            return dt.astimezone().timestamp() * 1000.0
+        return dt.timestamp() * 1000.0
+    except Exception:  # noqa: BLE001
+        return None
+
+
+def _expire_sort_key(val):
+    ms = _expire_epoch_ms(val)
+    if ms is None:
+        return (1, 0.0)
+    return (0, ms)
+
+
 def _fetch_packages_ex(headers, endpoint, codes):
-    """返回 (http_code, out)；遇到 401/403 立即返回该码，便于上层强制重新解密后重试。"""
+    """返回 (http_code, out)；遇到 401/403 立即返回该码，任一子接口失败返回非 200 失败码，不伪造完整列表。"""
     out = []
     if not codes:
         return 200, out
+    fail_code = None
     for path, source in (
         ("/billing/meter/get-user-resource-free-packages", "free"),
         ("/billing/meter/get-user-resource-paid-packages", "paid"),
@@ -3710,6 +3882,10 @@ def _fetch_packages_ex(headers, endpoint, codes):
         if code in (401, 403):
             return code, out
         if not api_ok(code, body):
+            if isinstance(code, int) and (code < 200 or code >= 300):
+                fail_code = code
+            else:
+                fail_code = fail_code or 502
             continue
         data = unwrap_data(body)
         for item in data.get("Accounts") or []:
@@ -3731,7 +3907,9 @@ def _fetch_packages_ex(headers, endpoint, codes):
                 "expire_at": item.get("CycleEndTime") or item.get("ExpiredTime") or "",
                 "expired_at": item.get("ExpiredTime") or "",
             })
-    out.sort(key=lambda x: x.get("expire_at") or "9999")
+    out.sort(key=lambda x: _expire_sort_key(x.get("expire_at")))
+    if fail_code is not None:
+        return fail_code, out
     return 200, out
 
 
@@ -3746,8 +3924,10 @@ def fetch_credits_snapshot(ctx):
     code, body = call_with_token_retry(
         ctx, lambda h: post_read(endpoint + "/billing/meter/get-user-resource-summary", h, {})
     )
-    if code in (401, 403):
-        raise ToolError("AUTH_REJECTED", "查询积分失败：登录已失效（HTTP %s），请重新登录" % code)
+    if code == 401:
+        raise ToolError("AUTH_REJECTED", "查询积分失败：登录已失效（HTTP 401），请重新登录")
+    if code == 403:
+        raise ToolError("FORBIDDEN", "查询积分被拒绝（HTTP 403）：权限或活动条件不满足")
     if not api_ok(code, body):
         detail = body_detail(body)
         if not detail:
@@ -3773,9 +3953,11 @@ def fetch_credits_snapshot(ctx):
     for p in data.get("Packages") or []:
         if isinstance(p, dict) and p.get("PackageCode"):
             codes.append(p["PackageCode"])
-    packages = call_with_token_retry(
+    pcode, packages = call_with_token_retry(
         ctx, lambda h: _fetch_packages_ex(h, endpoint, codes)
-    )[1]
+    )
+    if not (200 <= pcode < 300):
+        raise ToolError("CREDITS_PACKAGES_FAILED", "查询积分套餐明细失败（HTTP %s），套餐列表不完整" % pcode)
     return {
         "total": total,
         "subscription": data.get("SubscriptionPackageName") or "",
@@ -3790,7 +3972,7 @@ def _session_ids_of(uid):
     db = db_file()
     if not os.path.isfile(db):
         return [], {}
-    con = sqlite3.connect("file:%s?mode=ro" % db.replace("?", "%3F"), uri=True)
+    con = sqlite3.connect(_sqlite_ro_uri(db), uri=True)
     try:
         rows = con.execute("SELECT id FROM sessions WHERE user_id = ?", (uid,)).fetchall()
         return [r[0] for r in rows], {}
@@ -3969,7 +4151,7 @@ def _load_usage_inputs(uids):
     db = db_file()
     if not os.path.isfile(db):
         raise ToolError("NO_DB", "未找到本机数据库：%s" % db)
-    con = sqlite3.connect("file:%s?mode=ro" % db.replace("?", "%3F"), uri=True)
+    con = sqlite3.connect(_sqlite_ro_uri(db), uri=True)
     rows_by_uid = {}
     all_ids = []
     try:
@@ -4901,12 +5083,14 @@ def _oauth_public(rec):
         return None
     out = {
         "loginId": rec.get("loginId"),
+        "login_id": rec.get("loginId"),
         "variant": rec.get("variant"),
         "variant_label": (OAUTH_SPECS.get(rec.get("variant")) or {}).get("label"),
         "completed": bool(rec.get("done")),
         "cancelled": bool(rec.get("cancelled")),
         "ok": rec.get("ok"),
         "error": rec.get("error"),
+        "error_code": rec.get("error_code"),
         "verificationUri": rec.get("verificationUri"),
         "expires_at": rec.get("expires_at"),
         "expires_in": rec.get("expires_in"),
@@ -4923,11 +5107,26 @@ def _oauth_fail(login_id, error, code="LOGIN_FAILED"):
         if rec:
             rec["done"] = True
             rec["ok"] = False
-            rec["error"] = error
-            rec["error_code"] = code
+            if rec.get("cancelled") or code == "OAUTH_CANCELLED":
+                rec["cancelled"] = True
+                rec["error"] = "登录已取消"
+                rec["error_code"] = "OAUTH_CANCELLED"
+            else:
+                rec["error"] = error
+                rec["error_code"] = code
             rec["updated_at"] = now_iso()
             _oauth_save(obj)
-    return _oauth_public(rec) if rec else {"loginId": login_id, "completed": True, "ok": False, "error": error}
+    return _oauth_public(rec) if rec else {"loginId": login_id, "login_id": login_id, "completed": True, "ok": False, "error": error, "error_code": code}
+
+
+def _oauth_result_label(rec):
+    if not rec.get("completed"):
+        return "LOGIN_PENDING"
+    if rec.get("ok"):
+        return "LOGIN_DONE"
+    if rec.get("cancelled") or rec.get("error_code") == "OAUTH_CANCELLED":
+        return "LOGIN_CANCELLED"
+    return "LOGIN_FAILED"
 
 
 def _oauth_snapshot_bytes(tokens, profile, variant, base_raw=None, encrypt_fn=None):
@@ -4997,8 +5196,12 @@ def _oauth_snapshot_bytes(tokens, profile, variant, base_raw=None, encrypt_fn=No
     if profile.get("nickname"):
         account["nickname"] = profile.get("nickname")
     for k in ("email", "enterpriseId", "enterpriseName"):
-        if profile.get(k) and not account.get(k):
-            account[k] = profile.get(k)
+        if not isinstance(profile, dict):
+            break
+        if profile.get(k):
+            account[k] = profile[k]
+        else:
+            account.pop(k, None)
     obj["account"] = account
     # accounts / allAccounts：保留原条目，确保目标 uid 存在且只有它 lastLogin=true
     for key in ("accounts", "allAccounts"):
@@ -5335,19 +5538,36 @@ def oauth_poll(login_id, http_fn=None):
         }
         if not refresh:
             return _oauth_fail(login_id, "登录响应缺少 refreshToken，无法保存可轮换的登录态", "OAUTH_BAD_RESPONSE")
+        with OAUTH_LOCK:
+            cur = _oauth_load()["logins"].get(login_id)
+        if cur and cur.get("cancelled"):
+            return _oauth_fail(login_id, "登录已取消", "OAUTH_CANCELLED")
+        if cur and cur.get("done"):
+            return _oauth_public(cur)
         try:
             result = _oauth_apply_login(rec, tokens, profile)
         except ToolError as e:
             return _oauth_fail(login_id, e.message, e.code)
         except Exception as e:  # noqa: BLE001
             return _oauth_fail(login_id, "保存登录态失败：%s" % short(e), "OAUTH_SAVE_FAILED")
+        cancelled_now = False
         with OAUTH_LOCK:
             obj = _oauth_load()
             r2 = obj["logins"].get(login_id)
             if r2:
-                r2.update({"done": True, "ok": True, "error": None, "result": result, "updated_at": now_iso()})
+                if r2.get("cancelled"):
+                    cancelled_now = True
+                    r2.update({"done": True, "ok": False, "error_code": "OAUTH_CANCELLED",
+                               "error": "登录已取消", "result": None, "updated_at": now_iso()})
+                else:
+                    r2.update({"done": True, "ok": True, "error": None, "error_code": None, "result": result, "updated_at": now_iso()})
                 _oauth_save(obj)
                 rec = r2
+        if cancelled_now:
+            _switch_log("oauth cancelled during apply %s" % login_id)
+            out = _oauth_public(rec)
+            out["report"] = "登录已取消"
+            return out
         _switch_log("oauth ok %s -> %s (uid=%s)" % (login_id, result.get("name"), str(result.get("uid"))[:8]))
         out = _oauth_public(rec)
         if result.get("is_new"):
@@ -5358,20 +5578,26 @@ def oauth_poll(login_id, http_fn=None):
 
 
 def oauth_cancel(login_id):
-    with OAUTH_LOCK:
-        obj = _oauth_load()
-        rec = obj["logins"].get(login_id)
-        if not rec:
-            raise ToolError("OAUTH_NOT_FOUND", "登录请求不存在或已过期")
-        if not rec.get("done"):
-            rec["cancelled"] = True
-            rec["done"] = True
-            rec["ok"] = False
-            rec["error"] = "登录已取消"
-            rec["error_code"] = "OAUTH_CANCELLED"
-            rec["updated_at"] = now_iso()
-            _oauth_save(obj)
-        return _oauth_public(rec)
+    lock_name = "Local\\WorkBuddyToolboxLogin-%s" % re.sub(r"[^0-9A-Za-z]", "", str(login_id or ""))[:40]
+    with _NamedMutex(lock_name, timeout_ms=2000):
+        with OAUTH_LOCK:
+            obj = _oauth_load()
+            rec = obj["logins"].get(login_id)
+            if not rec:
+                raise ToolError("OAUTH_NOT_FOUND", "登录请求不存在或已过期")
+            if not rec.get("done") or (rec.get("done") and not rec.get("ok") and rec.get("error_code") == "OAUTH_CANCELLED"):
+                rec["cancelled"] = True
+                rec["done"] = True
+                rec["ok"] = False
+                rec["error"] = "登录已取消"
+                rec["error_code"] = "OAUTH_CANCELLED"
+                rec["updated_at"] = now_iso()
+                _oauth_save(obj)
+            return _oauth_public(rec)
+
+
+def _login_result_code(rec):
+    return _oauth_result_label(rec)
 
 
 def oauth_latest(account_name=None):
@@ -5402,8 +5628,26 @@ def _login_env(rec, result, report=None):
 
 
 def _login_emit(rec, result, report=None):
-    """CLI 输出：与 _login_env 同构，直接输出 JSON。"""
-    return emit(_login_env(rec, result, report))
+    """CLI 输出登录 JSON：失败/取消终态顶层 ok=False 且退出码 1；poll 成功 LOGIN_DONE 退出码 0。"""
+    pub = _oauth_public(rec) if isinstance(rec, dict) else rec
+    if isinstance(pub, dict) and not pub.get("login_id") and pub.get("loginId"):
+        pub = dict(pub, login_id=pub.get("loginId"))
+    if result == "LOGIN_DONE" and isinstance(pub, dict) and pub.get("completed") and pub.get("ok") is False:
+        result = _oauth_result_label(rec)
+    env = _login_env(pub, result, report or (pub or {}).get("report") or (rec or {}).get("report"))
+    if result in ("LOGIN_FAILED", "LOGIN_CANCELLED") or (result == "LOGIN_DONE" and isinstance(pub, dict) and pub.get("ok") is False):
+        err_code = (rec or {}).get("error_code") or (pub or {}).get("error_code")
+        if not err_code:
+            err_code = "OAUTH_CANCELLED" if result == "LOGIN_CANCELLED" else "OAUTH_FAILED"
+        err_msg = (rec or {}).get("error") or (pub or {}).get("error") or report or "登录未完成"
+        if isinstance(err_msg, dict):
+            err_msg = err_msg.get("message") or str(err_msg)
+        env["ok"] = False
+        env["error"] = {"code": err_code, "message": err_msg}
+        if not env.get("report"):
+            env["report"] = str(err_msg)
+        return emit(env, 1)
+    return emit(env, 0)
 
 
 def cmd_accounts_login(args):
@@ -5436,15 +5680,19 @@ def cmd_accounts_login(args):
         return _login_emit(rec, "LOGIN_STARTED", report)
     if action == "poll":
         rec = oauth_poll(args.login_id)
-        result = "LOGIN_DONE" if rec.get("completed") else "LOGIN_PENDING"
-        report = rec.get("report") if rec.get("report") else None
+        result = _oauth_result_label(rec)
+        report = rec.get("report") or rec.get("error") or None
         return _login_emit(rec, result, report)
     if action == "cancel":
         rec = oauth_cancel(args.login_id)
-        return _login_emit(rec, "LOGIN_CANCELLED")
+        pub = _oauth_public(rec) if isinstance(rec, dict) else rec
+        # cancel 动作本身成功执行返回 ok:True + result:"LOGIN_CANCELLED"；调用方据 result/login.cancelled 停止轮询
+        return emit(_login_env(pub, "LOGIN_CANCELLED", (rec or {}).get("error") or "已取消这次登录请求"), 0)
     # status
     rec = oauth_latest(getattr(args, "account", None))
-    return emit({"ok": True, "result": "LOGIN_STATUS", "login": rec})
+    pub = _oauth_public(rec) if isinstance(rec, dict) else rec
+    top_lid = (pub or {}).get("login_id") if isinstance(pub, dict) else None
+    return emit({"ok": True, "result": "LOGIN_STATUS", "login_id": top_lid, "login": pub}, 0)
 
 
 def _oauth_hints_from_raw(raw, domain_hint=""):
@@ -5542,9 +5790,7 @@ def cmd_accounts_bind(args):
             out_b = _share().share_inherit_apply(
                 cfg_b, _toolbox_dir(), _lineage(), [uid],
                 contribute_own=False, fill_now=True, active_uid=current_uid() or uid)
-            cfg2 = load_config()
-            cfg2.update(out_b.get("config_patch") or {})
-            save_config(cfg2)
+            _config_update(lambda raw: raw.update(out_b.get("config_patch") or {}))
             res["report"] = str(res.get("report") or "") + "；已按默认策略自动加入共享圈并补齐"
             _invalidate_state_cache()
     except Exception as e:  # noqa: BLE001
@@ -5595,7 +5841,7 @@ def _backend_command(argv):
     return [sys.executable, os.path.abspath(__file__)] + argv
 
 
-def _spawn_switch_worker(name, delay, launch=True, op_id=None, allow_unverified=False, follow_groups=False, follow_group_ids=None, lane_plan=None, precheck_sha=None):
+def _spawn_switch_worker(name, delay, launch=True, op_id=None, allow_unverified=False, follow_groups=False, follow_group_ids=None, lane_plan=None, precheck_sha=None, confirm_oauth_switch=False):
     """拉起独立的切换 worker 进程。
 
     在 DETACHED_PROCESS | CREATE_NEW_PROCESS_GROUP 之外优先追加
@@ -5620,6 +5866,8 @@ def _spawn_switch_worker(name, delay, launch=True, op_id=None, allow_unverified=
         argv += ["--lane-plan", json.dumps(lane_plan, ensure_ascii=False)]
     if precheck_sha:
         argv += ["--precheck-sha", str(precheck_sha)]
+    if confirm_oauth_switch:
+        argv.append("--confirm-oauth-switch")
     kwargs = {
         "stdin": subprocess.DEVNULL,
         "stdout": subprocess.DEVNULL,
@@ -5867,9 +6115,10 @@ def _client_running():
                 entry = PROCESSENTRY32W()
                 entry.dwSize = ctypes.sizeof(PROCESSENTRY32W)
                 ok = k32.Process32FirstW(snap, ctypes.byref(entry))
+                protected = _ancestor_pids()
                 while ok:
                     exe = (entry.szExeFile or "").lower()
-                    if exe in ("workbuddy-app.exe", "workbuddy.exe"):
+                    if exe in ("workbuddy-app.exe", "workbuddy.exe") and int(entry.th32ProcessID) not in protected:
                         return True
                     ok = k32.Process32NextW(snap, ctypes.byref(entry))
                 return False
@@ -5878,15 +6127,29 @@ def _client_running():
     except Exception:  # noqa: BLE001
         pass
     try:
+        protected = _ancestor_pids()
         tasklist = os.path.join(os.environ.get("SystemRoot", r"C:\Windows"), "System32", "tasklist.exe")
-        proc = subprocess.run(
-            [tasklist if os.path.isfile(tasklist) else "tasklist", "/FI", "IMAGENAME eq WorkBuddy-app.exe", "/NH"],
-            capture_output=True,
-            text=True,
-            creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
-            check=False,
-        )
-        return "WorkBuddy-app.exe" in (proc.stdout or "")
+        found = False
+        for image in ("WorkBuddy-app.exe", "WorkBuddy.exe"):
+            proc = subprocess.run(
+                [tasklist if os.path.isfile(tasklist) else "tasklist", "/FI", "IMAGENAME eq %s" % image, "/NH"],
+                capture_output=True,
+                text=True,
+                creationflags=getattr(subprocess, "CREATE_NO_WINDOW", 0),
+                check=False,
+            )
+            for line in (proc.stdout or "").splitlines():
+                parts = line.split()
+                if len(parts) >= 2 and parts[0].lower() in _CLIENT_IMAGES:
+                    try:
+                        if int(parts[1]) not in protected:
+                            found = True
+                    except ValueError:
+                        if image.lower() in line.lower():
+                            found = True
+            if found:
+                break
+        return found
     except OSError:
         return False
 
@@ -5996,6 +6259,42 @@ def switch_state_cancel(op_id=None):
     state["updated_at"] = now_iso()
     _write_switch_state(state)
     return state
+
+
+def _state_ts_seconds(val):
+    try:
+        f = float(val)
+        if f > 1e11:
+            f /= 1000.0
+        return f if f > 0 else 0.0
+    except (TypeError, ValueError):
+        pass
+    s = str(val or "").strip()
+    if not s:
+        return 0.0
+    try:
+        dt = datetime.fromisoformat(s.replace("Z", "+00:00") if s.endswith("Z") else s)
+        return dt.astimezone().timestamp() if dt.tzinfo is None else dt.timestamp()
+    except Exception:  # noqa: BLE001
+        return 0.0
+
+
+def _check_switch_not_busy(max_age_sec=600):
+    """若存在未结束且最近 10 分钟内仍有更新的切号/接力任务，抛 SWITCH_BUSY 防并发迁移错位。"""
+    try:
+        st = read_switch_state()
+    except Exception:  # noqa: BLE001
+        return
+    if not st:
+        return
+    stage = str(st.get("stage") or "").strip()
+    if not stage or stage in ("done", "failed"):
+        return
+    ts = _state_ts_seconds(st.get("updated_at")) or _state_ts_seconds(st.get("started_at"))
+    if ts <= 0:
+        return
+    if time.time() - ts < max_age_sec:
+        raise ToolError("SWITCH_BUSY", "已有正在进行的切号或接力任务（%s），请等待完成后再操作" % (st.get("name") or st.get("id") or stage))
 
 
 def _refresh_lock(uid):
@@ -6292,10 +6591,9 @@ def _sync_client_to_snapshot(uid, reason=""):
                         and s_auth.get("refreshToken") == auth.get("refreshToken")):
                     return "unchanged"
             mt_snap = os.path.getmtime(snap)
-        # 后台被动回写（auto 等）严格遵守 mtime，绝不用旧桌面文件覆盖较新快照；
-        # 仅当快照刚刚已被服务端证实 401 失效、由 probe401 显式修复「当前桌面在线账号」快照时，
-        # 快照的较新 mtime 已无意义（里面装的是被拒令牌），允许桌面有效凭据覆盖修复（仍须先备份）。
-        if os.path.isfile(snap) and mt_info <= mt_snap and reason != "probe401":
+        # 后台被动回写与 probe401 修复都严格遵守 mtime：绝不用比快照旧或同旧的桌面文件覆盖较新快照。
+        # 只有桌面文件比快照更新（mt_info > mt_snap，客户端刚刷新落盘而本地快照过期）才允许回写。
+        if os.path.isfile(snap) and mt_info <= mt_snap:
             return "skipped:client_older"
 
         # 覆盖前必须先成功备份旧快照；备份失败绝不覆盖。
@@ -6417,28 +6715,149 @@ def _refresh_token_plain(auth):
     return None
 
 
-def _persist_rotated_snapshot(snap_path, payload):
-    """把轮换后的新令牌写回账号快照；失败时必须留下可恢复副本，绝不能让新令牌丢失。
-
-    返回 (ok, reason)。参考实现里「刷新成功但写回失败」只记错误就继续返回账号，
-    这里必须阻止后续切换：快照里留着已作废的旧令牌，下次切换必然失败且无从恢复。
-    """
+def _snapshot_json_valid(raw, uid=None):
     try:
-        write_bytes_atomic(snap_path, payload)
-        return True, ""
-    except Exception as e:  # noqa: BLE001
-        err = "%s: %s" % (type(e).__name__, short(e))
-    stamp = datetime.now().strftime("%Y%m%d-%H%M%S")
+        obj = json.loads(raw.decode("utf-8"))
+    except Exception:  # noqa: BLE001
+        return False
+    if not isinstance(obj, dict):
+        return False
+    acc = obj.get("account") if isinstance(obj.get("account"), dict) else {}
+    if uid and str(acc.get("uid") or "") != str(uid):
+        return False
+    auth = obj.get("auth") if isinstance(obj.get("auth"), dict) else {}
+    return _token_value_present(auth.get("accessToken")) and _token_value_present(auth.get("refreshToken"))
+
+
+def _cleanup_stale_rotated_copies(snap_path, new_payload):
+    """主快照写回成功后，清理明显早于主文件 mtime 且 refreshToken 与当前一致的旧救急副本。"""
+    try:
+        mt_main = os.path.getmtime(snap_path)
+        obj_new = json.loads(new_payload.decode("utf-8"))
+        rt_new = (obj_new.get("auth") or {}).get("refreshToken")
+        for cand in glob.glob(snap_path + ".rotated-*"):
+            try:
+                if os.path.getmtime(cand) >= mt_main - 0.01:
+                    continue
+                with open(cand, "rb") as cf:
+                    raw_c = cf.read()
+                obj_c = json.loads(raw_c.decode("utf-8"))
+                if rt_new is not None and (obj_c.get("auth") or {}).get("refreshToken") == rt_new:
+                    os.remove(cand)
+            except Exception:  # noqa: BLE001
+                continue
+    except Exception:  # noqa: BLE001
+        pass
+
+
+def _recover_rotated_snapshot_if_needed(snap_path, uid=None):
+    """自愈恢复 .rotated-* 救急副本：主文件缺失/损坏时恢复最新有效副本；
+    或救急副本 mtime 晚于主文件（说明轮换写主文件失败留下孤儿新令牌）时原子恢复并校验。"""
+    if not snap_path:
+        return False
+    try:
+        cands = sorted(glob.glob(snap_path + ".rotated-*"),
+                       key=lambda p: os.path.getmtime(p) if os.path.isfile(p) else 0.0, reverse=True)
+        if not cands:
+            return False
+        main_raw = None
+        mt_main = 0.0
+        if os.path.isfile(snap_path):
+            try:
+                with open(snap_path, "rb") as f:
+                    main_raw = f.read()
+                mt_main = os.path.getmtime(snap_path)
+            except OSError:
+                main_raw = None
+        main_ok = bool(main_raw) and _snapshot_json_valid(main_raw, uid)
+        for cand in cands:
+            try:
+                with open(cand, "rb") as cf:
+                    raw_c = cf.read()
+                if not _snapshot_json_valid(raw_c, uid):
+                    continue
+                if main_ok and os.path.getmtime(cand) <= mt_main + 0.01:
+                    continue
+                write_bytes_atomic(snap_path, raw_c)
+                with open(snap_path, "rb") as rf:
+                    back = rf.read()
+                if back != raw_c and not _snapshot_json_valid(back, uid):
+                    continue
+                try:
+                    os.remove(cand)
+                except OSError:
+                    pass
+                _switch_log("recovered rotated snapshot from rescue copy %s" % os.path.basename(cand))
+                return True
+            except Exception as e:  # noqa: BLE001
+                _switch_log("recover rotated snapshot candidate failed: %s" % type(e).__name__)
+        return False
+    except Exception:  # noqa: BLE001
+        return False
+
+
+def _persist_rotated_snapshot(snap_path, payload):
+    """把轮换后的新令牌写回账号快照（瞬时占用短退避重试）；失败时必须留下可恢复副本并读回校验。"""
+    err = ""
+    for attempt in range(3):
+        try:
+            write_bytes_atomic(snap_path, payload)
+            with open(snap_path, "rb") as rf:
+                back = rf.read()
+            if back == payload or _snapshot_json_valid(back):
+                _cleanup_stale_rotated_copies(snap_path, payload)
+                return True, ""
+            err = "写回后读回校验不一致"
+        except Exception as e:  # noqa: BLE001
+            err = "%s: %s" % (type(e).__name__, short(e))
+        if attempt < 2:
+            time.sleep((0.2, 0.5, 1.0)[attempt])
+    stamp = datetime.now().strftime("%Y%m%d-%H%M%S-%f") + "-" + uuid.uuid4().hex[:4]
     rescue = "%s.rotated-%s" % (snap_path, stamp)
     try:
         write_bytes_atomic(rescue, payload)
-        _switch_log("rotated snapshot write FAILED (%s); recoverable copy kept at %s" % (
-            err, os.path.basename(rescue)))
+        ok_back = False
+        try:
+            with open(rescue, "rb") as rf:
+                back_r = rf.read()
+            ok_back = (back_r == payload) or _snapshot_json_valid(back_r)
+        except OSError:
+            ok_back = False
+        _switch_log("rotated snapshot write FAILED (%s); recoverable copy kept at %s (verified=%s)" % (
+            err, os.path.basename(rescue), ok_back))
         return False, "新令牌写回快照失败（%s），已保留可恢复副本 %s" % (err, os.path.basename(rescue))
     except Exception as e2:  # noqa: BLE001
         err2 = "%s: %s" % (type(e2).__name__, short(e2))
         _switch_log("rotated snapshot write FAILED (%s) and rescue copy failed (%s)" % (err, err2))
         return False, "新令牌写回快照失败（%s），且无法保留副本（%s）" % (err, err2)
+
+
+def _classify_refresh_response(code, body):
+    """预检 HTTP 分类：返回 (kind, reason)，kind ∈ ('rejected', 'unverified', 'ok')。
+    只有网络异常(-1)、5xx、429 限流与 HTTP 200 缺字段不完整响应归 unverified（可由 allow_unverified 放行）；
+    其余 4xx、12153/session revoked/invalid_grant 等明确拒绝归 rejected（绝不放行）。"""
+    biz = body.get("code") if isinstance(body, dict) else None
+    msg_txt = str((body.get("msg") or body.get("message") or "") if isinstance(body, dict) else "").lower()
+    reject_keywords = ("session revoked", "invalid_grant", "token revoked", "refresh token is invalid", "invalid refresh")
+    if biz in (12153, "12153") or any(k in msg_txt for k in reject_keywords):
+        return "rejected", "refresh token 已撤销/失效，请重新登录该账号"
+    if code in (401, 403):
+        return "rejected", "服务端拒绝刷新（HTTP %s），refresh token 已失效，请重新登录该账号" % code
+    if code == 429 or code == -1 or (isinstance(code, int) and code >= 500):
+        return "unverified", "服务端不可达或限流（HTTP %s）" % code
+    if not (isinstance(code, int) and 200 <= code < 300):
+        return "rejected", "服务端拒绝刷新（HTTP %s）" % code
+    data = unwrap_data(body) if isinstance(body, dict) else {}
+    new_at = data.get("accessToken") if isinstance(data, dict) else None
+    new_rt = data.get("refreshToken") if isinstance(data, dict) else None
+    if new_at and new_rt:
+        return "ok", ""
+    if biz not in (None, 0, "0") and not any(k in msg_txt for k in ("too many", "rate limit", "频繁", "稍后重试")):
+        # HTTP 200 但业务明确报错且无令牌：非限流类业务错误码按拒绝处理（如 session 失效等）
+        if isinstance(biz, (int, str)) and str(biz) in ("12153", "12001", "401", "403", "40301"):
+            return "rejected", "服务端拒绝刷新（业务码 %s）：%s" % (biz, short(msg_txt, 80))
+        return "unverified", "刷新响应缺少令牌（业务码 %s）" % biz
+    return "unverified", "刷新响应缺少令牌"
 
 
 def _encrypt_pair(at, rt):
@@ -6531,6 +6950,8 @@ def _probe_snapshot_refresh(raw_snapshot_bytes, name=None, uid=None, snap_path=N
     with lock:
         if os.name == "nt" and not lock.acquired:
             return _unverified("拿不到该账号的刷新锁（另有刷新正在进行）")
+        if snap_path:
+            _recover_rotated_snapshot_if_needed(snap_path, eff_uid)
         # 拿到锁后重读磁盘：等待期间别的写者可能已经轮换过令牌，必须用最新的字节。
         if snap_path and os.path.isfile(snap_path):
             try:
@@ -6574,12 +6995,12 @@ def _probe_snapshot_refresh(raw_snapshot_bytes, name=None, uid=None, snap_path=N
             "X-Domain": req_domain,
         }
         code, body = http_json(url, headers, {}, method="POST", timeout=20)
-        if code in (401, 403):
-            _switch_log("precheck REJECTED for %s: refresh token revoked by server (HTTP %s)" % (
-                name or "target", code))
-            return {"status": "EXPIRED", "payload": None, "reason": "服务端拒绝刷新（HTTP %s）" % code}
-        if code == -1 or code >= 500:
-            return _unverified("服务端不可达（HTTP %s）" % code)
+        kind, cls_reason = _classify_refresh_response(code, body)
+        if kind == "rejected":
+            _switch_log("precheck REJECTED for %s: %s (HTTP %s)" % (name or "target", cls_reason, code))
+            return {"status": "EXPIRED", "payload": None, "reason": cls_reason}
+        if kind == "unverified":
+            return _unverified(cls_reason)
         data = unwrap_data(body) if isinstance(body, dict) else {}
         new_at = data.get("accessToken")
         new_rt = data.get("refreshToken")
@@ -6736,23 +7157,43 @@ def _apply_switch(raw_snapshot_bytes, target_uid, name=None, allow_unverified=Fa
     except OSError as e:
         _switch_log("switch write failed: %s" % short(e))
         return False, "SWITCH_WRITE_FAILED", "写入登录态失败：%s" % short(e)
+    mirror_failed = []
     for path in mirrors:
-        try:
-            write_bytes_atomic(path, payload)
-        except Exception as e:  # noqa: BLE001
-            _switch_log("mirror write skipped: %s: %s" % (type(e).__name__, short(e)))
+        m_ok = False
+        m_err = ""
+        for m_attempt in range(3):
+            try:
+                write_bytes_atomic(path, payload)
+                m_ok = True
+                break
+            except Exception as e:  # noqa: BLE001
+                m_err = "%s: %s" % (type(e).__name__, short(e))
+                if m_attempt < 2:
+                    time.sleep(0.2 * (m_attempt + 1))
+        if not m_ok:
+            mirror_failed.append(path)
+            _switch_log("mirror write failed after retries: %s (%s)" % (path, m_err))
     ok, why = _verify_switch_payload(primary, target_uid)
     if not ok:
-        _switch_log("switch verify failed for %s: %s" % (name or target_uid, why))
-        return False, "SWITCH_VERIFY_FAILED", "写后校验失败：%s" % why
+        for v_attempt in range(2):
+            time.sleep(0.3 if v_attempt == 0 else 0.6)
+            ok, why = _verify_switch_payload(primary, target_uid)
+            if ok:
+                break
+    if not ok:
+        _switch_log("switch partial applied (verify failed) for %s: %s" % (name or target_uid, why))
+        return False, "SWITCH_PARTIAL_APPLIED", "目标凭据已写入本地文件，但写入后校验未通过（%s），请勿重复切换或反复重登" % short(why, 160)
     # 写后再确认一次：客户端在切换期间可能重新写出登出标记（例如它判定旧 token 失效）。
     removed, failed = _clear_auth_sidecars(primary, stamp=stamp)
     if removed:
         _switch_log("sidecars re-cleared after write: %s" % ",".join(os.path.basename(p) for p in removed))
     if failed:
-        _switch_log("sidecar re-clear failed: %s" % ",".join(os.path.basename(p) for p, _ in failed))
-        return False, "SIDECAR_CLEAR_FAILED", "写入后仍无法清除登出标记：%s" % short(failed[0][1])
+        _switch_log("switch partial applied (sidecar re-clear failed): %s" % ",".join(os.path.basename(p) for p, _ in failed))
+        return False, "SWITCH_PARTIAL_APPLIED", "目标凭据已写入本地文件，但写入后登出标记清理未完全完成（%s），请勿重复切换或反复重登" % short(failed[0][1], 120)
     _set_token_backoff(target_uid, 600.0)
+    if mirror_failed:
+        _switch_log("switch warnings: mirror paths not synced: %s" % ", ".join(mirror_failed))
+        return True, None, "部分旧路径镜像凭据未同步（%s），若客户端从旧目录读取登录态请重启客户端确认" % len(mirror_failed)
     return True, None, ""
 
 
@@ -6882,8 +7323,33 @@ def _share_auto_fill_enabled_for(kind):
     return False
 
 
+@contextlib.contextmanager
+def _share_fill_queue_guard(timeout_ms=6000):
+    """跨进程 NamedMutex + 进程内线程锁保护补缺队列文件读写段（网络/复制执行放在锁外）。"""
+    with _SHARE_AUTO_FILL_QUEUE_LOCK:
+        with _NamedMutex("Local\\WorkBuddyToolbox_ShareFillQueue", timeout_ms=timeout_ms) as qm:
+            if os.name == "nt" and not qm.acquired:
+                raise ToolError("QUEUE_BUSY", "共享补缺队列正被其他进程修改")
+            yield
+
+
+def _share_fill_item_ts(it):
+    ts = it.get("processing_ts")
+    try:
+        f = float(ts)
+        if f > 0:
+            return f
+    except (TypeError, ValueError):
+        pass
+    for k in ("updated_at", "created_at"):
+        t = _state_ts_seconds(it.get(k))
+        if t > 0:
+            return t
+    return 0.0
+
+
 def _share_auto_fill_enqueue(target_uid, op_id, kind, delay_seconds=20.0):
-    """切号/接力完成后把延迟共享补缺任务写入队列文件（幂等合并同 uid 待办）。"""
+    """切号/接力完成后把延迟共享补缺任务写入队列文件（跨进程锁内幂等合并同 uid 非执行中待办）。"""
     uid_s = str(target_uid or "").strip()
     try:
         if not uid_s or kind not in ("switch", "relay"):
@@ -6891,13 +7357,16 @@ def _share_auto_fill_enqueue(target_uid, op_id, kind, delay_seconds=20.0):
         if not _share_auto_fill_enabled_for(kind):
             return False
         now = time.time()
-        with _SHARE_AUTO_FILL_QUEUE_LOCK:
+        with _share_fill_queue_guard():
             q = read_json(_share_auto_fill_queue_path(), None)
             items = q.get("items") if isinstance(q, dict) and isinstance(q.get("items"), list) else []
             items = [it for it in items if isinstance(it, dict)]
+            for it in items:
+                if not it.get("qid"):
+                    it["qid"] = uuid.uuid4().hex[:12]
             merged = False
             for it in items:
-                if not it.get("done") and str(it.get("uid") or "") == uid_s:
+                if not it.get("done") and not it.get("processing") and str(it.get("uid") or "") == uid_s:
                     try:
                         old_nb = float(it.get("not_before") or now)
                     except (TypeError, ValueError):
@@ -6913,6 +7382,7 @@ def _share_auto_fill_enqueue(target_uid, op_id, kind, delay_seconds=20.0):
                     break
             if not merged:
                 items.append({
+                    "qid": uuid.uuid4().hex[:12],
                     "op_id": str(op_id or ""),
                     "uid": uid_s,
                     "kind": kind,
@@ -6967,43 +7437,62 @@ def _share_auto_fill_queue_tick():
         if age is not None and age < 1800.0:
             return False
         selected = []
-        with _SHARE_AUTO_FILL_QUEUE_LOCK:
-            q = read_json(_share_auto_fill_queue_path(), None)
-            items = q.get("items") if isinstance(q, dict) and isinstance(q.get("items"), list) else []
-            now = time.time()
-            seen_uids = set()
-            dirty = False
-            for it in items:
-                if not isinstance(it, dict):
-                    continue
-                if it.get("done") or it.get("processing"):
-                    continue
-                try:
-                    nb = float(it.get("not_before") or 0)
-                except (TypeError, ValueError):
-                    nb = 0.0
-                if nb > now:
-                    continue
-                uid_s = str(it.get("uid") or "")
-                if not uid_s or uid_s in seen_uids:
-                    continue
-                seen_uids.add(uid_s)
-                it["processing"] = True
-                try:
-                    it["attempts"] = int(it.get("attempts") or 0) + 1
-                except (TypeError, ValueError):
-                    it["attempts"] = 1
-                selected.append(dict(it))
-                dirty = True
-                if len(selected) >= 2:
-                    break
-            if dirty:
-                write_json_atomic(_share_auto_fill_queue_path(), {"items": items})
+        try:
+            with _share_fill_queue_guard():
+                q = read_json(_share_auto_fill_queue_path(), None)
+                items = q.get("items") if isinstance(q, dict) and isinstance(q.get("items"), list) else []
+                now = time.time()
+                seen_uids = set()
+                dirty = False
+                for it in items:
+                    if not isinstance(it, dict):
+                        continue
+                    if not it.get("qid"):
+                        it["qid"] = uuid.uuid4().hex[:12]
+                        dirty = True
+                    if it.get("processing"):
+                        # 僵死 processing 恢复：超过 10 分钟未完成重置为可重试（超 3 次直接放弃）
+                        if now - _share_fill_item_ts(it) > 600.0:
+                            it["processing"] = False
+                            it.pop("processing_ts", None)
+                            dirty = True
+                            if int(it.get("attempts") or 0) >= 3:
+                                it["done"] = True
+                                it["result"] = "failed: processing 超时未完成，已放弃"
+                                it["finished_at"] = now_iso()
+                    if it.get("done") or it.get("processing"):
+                        continue
+                    try:
+                        nb = float(it.get("not_before") or 0)
+                    except (TypeError, ValueError):
+                        nb = 0.0
+                    if nb > now:
+                        continue
+                    uid_s = str(it.get("uid") or "")
+                    if not uid_s or uid_s in seen_uids:
+                        continue
+                    seen_uids.add(uid_s)
+                    it["processing"] = True
+                    it["processing_ts"] = now
+                    try:
+                        it["attempts"] = int(it.get("attempts") or 0) + 1
+                    except (TypeError, ValueError):
+                        it["attempts"] = 1
+                    selected.append(dict(it))
+                    dirty = True
+                    if len(selected) >= 2:
+                        break
+                if dirty:
+                    write_json_atomic(_share_auto_fill_queue_path(), {"items": items})
+        except ToolError:
+            return False
 
+        # 耗时网络/复制执行放在跨进程互斥锁之外，避免其他进程入队超时
         for sel in selected:
             uid_s = str(sel.get("uid") or "")
             attempts = int(sel.get("attempts") or 1)
             created_at = sel.get("created_at")
+            qid_s = sel.get("qid")
             ok_full = False
             report_txt = ""
             err_txt = ""
@@ -7023,34 +7512,44 @@ def _share_auto_fill_queue_tick():
             except Exception as e:  # noqa: BLE001
                 err_txt = "%s: %s" % (type(e).__name__, short(e))
 
-            with _SHARE_AUTO_FILL_QUEUE_LOCK:
-                q = read_json(_share_auto_fill_queue_path(), None)
-                items = q.get("items") if isinstance(q, dict) and isinstance(q.get("items"), list) else []
-                target = None
-                for it in items:
-                    if isinstance(it, dict) and str(it.get("uid") or "") == uid_s and it.get("created_at") == created_at:
-                        target = it
-                        break
-                if target is None:
-                    for it in items:
-                        if isinstance(it, dict) and str(it.get("uid") or "") == uid_s and it.get("processing"):
-                            target = it
-                            break
-                if target is not None:
-                    target["processing"] = False
-                    if ok_full:
-                        target["done"] = True
-                        target["result"] = "ok: " + (report_txt or "ok")
-                        target["finished_at"] = now_iso()
-                    elif attempts >= 3:
-                        target["done"] = True
-                        target["result"] = "failed: " + (err_txt or "failed")
-                        target["finished_at"] = now_iso()
-                    else:
-                        target["done"] = False
-                        target["not_before"] = time.time() + 40.0
-                        target["result"] = "retry: " + (err_txt or "failed")
-                    write_json_atomic(_share_auto_fill_queue_path(), {"items": items})
+            try:
+                with _share_fill_queue_guard():
+                    q = read_json(_share_auto_fill_queue_path(), None)
+                    items = q.get("items") if isinstance(q, dict) and isinstance(q.get("items"), list) else []
+                    target = None
+                    if qid_s:
+                        for it in items:
+                            if isinstance(it, dict) and it.get("qid") == qid_s:
+                                target = it
+                                break
+                    if target is None:
+                        for it in items:
+                            if isinstance(it, dict) and str(it.get("uid") or "") == uid_s and it.get("created_at") == created_at:
+                                target = it
+                                break
+                    if target is None:
+                        for it in items:
+                            if isinstance(it, dict) and str(it.get("uid") or "") == uid_s and it.get("processing"):
+                                target = it
+                                break
+                    if target is not None:
+                        target["processing"] = False
+                        target.pop("processing_ts", None)
+                        if ok_full:
+                            target["done"] = True
+                            target["result"] = "ok: " + (report_txt or "ok")
+                            target["finished_at"] = now_iso()
+                        elif attempts >= 3:
+                            target["done"] = True
+                            target["result"] = "failed: " + (err_txt or "failed")
+                            target["finished_at"] = now_iso()
+                        else:
+                            target["done"] = False
+                            target["not_before"] = time.time() + 40.0
+                            target["result"] = "retry: " + (err_txt or "failed")
+                        write_json_atomic(_share_auto_fill_queue_path(), {"items": items})
+            except Exception as e:  # noqa: BLE001
+                _ui_log("share auto fill queue update failed: %s" % short(e))
 
             try:
                 if ok_full:
@@ -7150,7 +7649,7 @@ def _apply_lane_plan_in_worker(lane_plan, target_uid, op_id=None):
     return note
 
 
-def _switch_worker(name, delay, launch=True, op_id=None, allow_unverified=False, follow_groups=False, follow_group_ids=None, lane_plan=None, precheck_sha=None):
+def _switch_worker(name, delay, launch=True, op_id=None, allow_unverified=False, follow_groups=False, follow_group_ids=None, lane_plan=None, precheck_sha=None, confirm_oauth_switch=False):
     """独立进程执行切换：全程持跨进程切号互斥锁，被更新操作取代时自废退出；失败兜底恢复原客户端窗口。"""
     def _lock_fail():
         msg = "已有另一个切换操作正在执行且长时间未结束，本次切换未执行（未关闭客户端、未改动登录态）"
@@ -7165,11 +7664,11 @@ def _switch_worker(name, delay, launch=True, op_id=None, allow_unverified=False,
         return _switch_worker_locked(
             name, delay, launch=launch, op_id=op_id, allow_unverified=allow_unverified,
             follow_groups=follow_groups, follow_group_ids=follow_group_ids,
-            lane_plan=lane_plan, precheck_sha=precheck_sha,
+            lane_plan=lane_plan, precheck_sha=precheck_sha, confirm_oauth_switch=confirm_oauth_switch,
         )
 
 
-def _switch_worker_locked(name, delay, launch=True, op_id=None, allow_unverified=False, follow_groups=False, follow_group_ids=None, lane_plan=None, precheck_sha=None):
+def _switch_worker_locked(name, delay, launch=True, op_id=None, allow_unverified=False, follow_groups=False, follow_group_ids=None, lane_plan=None, precheck_sha=None, confirm_oauth_switch=False):
     """独立进程执行切换：关闭客户端 →（可选）分组会话原子随迁 → 写入目标账号登录态 → 重新拉起客户端。
 
     C4 原子闸门：分组随迁严格放在「在线令牌预检通过、确认客户端退出、拿到迁移写锁之后」，
@@ -7231,7 +7730,10 @@ def _switch_worker_locked(name, delay, launch=True, op_id=None, allow_unverified
             return
         log("switch failed: %s (%s)" % (code, message))
         relaunched = relaunch_client_after_failure()
-        msg_out = message or ""
+        if code == "SWITCH_PARTIAL_APPLIED":
+            msg_out = "凭据可能已部分写入本地磁盘（%s）。客户端将按当前磁盘状态启动，请打开后确认实际登录账号，请勿重复切换或反复重登" % short(message or "校验未完全通过", 140)
+        else:
+            msg_out = message or ""
         if relaunched:
             msg_out = (msg_out.rstrip("。； ") + "；已自动重新打开 WorkBuddy 客户端") if msg_out else "已自动重新打开 WorkBuddy 客户端"
         if op_id:
@@ -7286,7 +7788,12 @@ def _switch_worker_locked(name, delay, launch=True, op_id=None, allow_unverified
         if not entry:
             fail("ACCOUNT_NOT_FOUND", "未找到账号「%s」" % name)
             return 1
+        if entry.get("auth_source") == "external_oauth" and not confirm_oauth_switch:
+            fail("OAUTH_SWITCH_CONFIRM_REQUIRED",
+                 "账号「%s」的登录凭据来自工具箱网页 OAuth 授权，切入客户端后首刷令牌可能被服务端拒绝（401/12153）；需显式确认风险后才可切换" % name)
+            return 1
         snap = snapshot_path(entry["uid"])
+        _recover_rotated_snapshot_if_needed(snap, entry["uid"])
         if not os.path.isfile(snap):
             fail("SNAPSHOT_MISSING", "账号「%s」的登录态快照缺失" % name)
             return 1
@@ -7297,9 +7804,9 @@ def _switch_worker_locked(name, delay, launch=True, op_id=None, allow_unverified
             return 1
         log("switch start -> %s (%s)" % (name, entry["uid"]))
         if not launch:
-            if follow_groups and _client_running():
-                fail("GROUP_FOLLOW_CLIENT_RUNNING",
-                     "已开启分组随迁，但 WorkBuddy 当前仍在运行；为避免运行中改库已中止（登录态与数据均未改动），请关闭客户端后重试或取消分组随迁")
+            if _client_running():
+                fail("CLIENT_RUNNING",
+                     "指定了不启动客户端(--no-launch)，但 WorkBuddy 仍在运行，拒绝热写凭据；请先关闭客户端或去掉 --no-launch")
                 return 1
             if not ensure_current() or not do_follow_stage():
                 return 1
@@ -7376,12 +7883,12 @@ def _switch_worker_locked(name, delay, launch=True, op_id=None, allow_unverified
         if op_id:
             switch_state_set(op_id, "launching")
         if not _launch_client():
-            log("switch done -> %s; WARNING: runtime not found, relaunch client manually" % name)
+            log("switch failed -> %s; credentials written but launcher not found" % name)
             if op_id:
-                switch_state_set(op_id, "done", ok=True, code="RUNTIME_NOT_FOUND",
-                                 message="已写入登录态，但没找到 WorkBuddy 启动器，请手动打开客户端",
+                switch_state_set(op_id, "failed", ok=False, code="CLIENT_LAUNCH_FAILED",
+                                 message="凭据已写入磁盘，但未找到 WorkBuddy 启动器自动启动客户端，请手动打开 WorkBuddy",
                                  **({"lane_note": lane_note} if lane_note else {}))
-            return 0
+            return 1
         log("step: client launched; verifying login state")
         if op_id:
             switch_state_set(op_id, "verifying")
@@ -7528,6 +8035,9 @@ def _switch_error(code, detail, entry_name):
         return "账号快照格式无效，无法切换" + ("（%s）" % detail if detail else "")
     if code == "SWITCH_WRITE_FAILED":
         return "写入登录态失败，已放弃切换" + ("（%s）" % detail if detail else "")
+    if code == "SWITCH_PARTIAL_APPLIED":
+        return "凭据可能已部分写入本地文件，客户端将按当前磁盘状态启动，请打开后确认实际登录账号（请勿重复切换或反复重登）" + (
+            "（%s）" % detail if detail else "")
     return "切换失败（%s），已放弃写入，请查看 switch.log" % (code or detail or "UNKNOWN")
 
 
@@ -7557,7 +8067,10 @@ def cmd_accounts_switch(args):
             "OAUTH_SWITCH_CONFIRM_REQUIRED",
             "账号「%s」的登录凭据来自工具箱网页 OAuth 授权，切入客户端后首刷令牌可能被服务端拒绝（401/12153）。"
             "如已知悉风险仍要继续，请加 --confirm-oauth-switch（或在界面二次确认后）重试。" % entry.get("name") or args.name)
+    if not getattr(args, "from_worker", False):
+        _check_switch_not_busy()
     snap = snapshot_path(entry["uid"])
+    _recover_rotated_snapshot_if_needed(snap, entry["uid"])
     if not os.path.isfile(snap):
         raise ToolError("SNAPSHOT_MISSING", "账号「%s」的登录态快照缺失，请重新登录并绑定" % entry["name"])
     cur_uid = current_uid()
@@ -7665,17 +8178,24 @@ def cmd_accounts_switch(args):
 
     fg_summary = None
     if not launch and not _client_running():
-        if follow_groups:
-            try:
-                fg_summary = _run_group_follow_stage(entry["uid"], entry["name"], follow_group_ids)
-            except ToolError as e:
-                raise ToolError(e.code or "GROUP_FOLLOW_FAILED", "分组会话随迁未完成，已中止切换（登录态未改动）：%s" % e.message)
-        with open(snap, "rb") as f:
-            raw = f.read()
-        ok, code, detail = _apply_switch(raw, entry["uid"], name=entry["name"], allow_unverified=allow_unverified,
-                                         skip_precheck=bool(precheck_sha and hashlib.sha256(raw).hexdigest() == precheck_sha))
-        if not ok:
-            raise ToolError(code or "SWITCH_FAILED", _switch_error(code, detail, entry["name"]))
+        with _NamedMutex("Local\\WorkBuddyToolbox_Switch_Worker", timeout_ms=120000) as _sw_sync_mtx:
+            if not _sw_sync_mtx.acquired:
+                raise ToolError("SWITCH_BUSY", "已有另一个切换任务正在执行，请等待完成后再操作")
+            if _client_running():
+                raise ToolError("CLIENT_RUNNING", "检测到 WorkBuddy 正在运行，拒绝 --no-launch 热写凭据；请先关闭客户端或去掉 --no-launch")
+            if follow_groups:
+                try:
+                    fg_summary = _run_group_follow_stage(entry["uid"], entry["name"], follow_group_ids)
+                except ToolError as e:
+                    raise ToolError(e.code or "GROUP_FOLLOW_FAILED", "分组会话随迁未完成，已中止切换（登录态未改动）：%s" % e.message)
+            _recover_rotated_snapshot_if_needed(snap, entry["uid"])
+            with open(snap, "rb") as f:
+                raw = f.read()
+            ok, code, detail = _apply_switch(raw, entry["uid"], name=entry["name"], allow_unverified=allow_unverified,
+                                             skip_precheck=bool(precheck_sha and hashlib.sha256(raw).hexdigest() == precheck_sha))
+            if not ok:
+                raise ToolError(code or "SWITCH_FAILED", _switch_error(code, detail, entry["name"]))
+    if not launch and fg_summary is not None:
         try:
             _share_auto_fill_enqueue(entry["uid"], "sw_sync_" + _uuid.uuid4().hex[:10], "switch", delay_seconds=20.0)
         except Exception:  # noqa: BLE001
@@ -7684,12 +8204,15 @@ def cmd_accounts_switch(args):
         report = "已切换到「%s」：WorkBuddy 当前未运行，登录态已就绪，下次打开即以此账号登录" % entry["name"]
         if fg_summary:
             report += "；分组随迁：%s" % fg_summary["report"]
+        if detail:
+            report += "（提示：%s）" % detail
         return emit({
             "ok": True,
             "result": "SWITCHED",
             "report": report,
             "group_follow": fg_summary,
             "lane_note": lane_note,
+            "warnings": ([detail] if detail else []),
             "account": {"name": entry["name"], "uid": entry["uid"], "nickname": entry.get("nickname")},
             "allow_unverified": allow_unverified,
         })
@@ -7704,7 +8227,8 @@ def cmd_accounts_switch(args):
         _spawn_switch_worker(entry["name"], delay, launch=launch, op_id=op_id,
                              allow_unverified=allow_unverified,
                              follow_groups=follow_groups, follow_group_ids=follow_group_ids,
-                             lane_plan=lane_plan, precheck_sha=precheck_sha)
+                             lane_plan=lane_plan, precheck_sha=precheck_sha,
+                             confirm_oauth_switch=bool(getattr(args, "confirm_oauth_switch", False)))
     except Exception as e:  # noqa: BLE001
         _switch_log("switch failed: worker spawn failed: %s: %s" % (type(e).__name__, short(e)))
         switch_state_set(op_id, "failed", ok=False, code="SWITCH_SPAWN_FAILED",
@@ -7741,6 +8265,13 @@ def cmd_accounts_remove(args):
                 os.remove(p)
         except OSError:
             pass
+    try:
+        st_t = load_travel_auto_state()
+        if str(entry["uid"]) in st_t.get("accounts", {}):
+            st_t["accounts"].pop(str(entry["uid"]), None)
+            save_travel_auto_state(st_t)
+    except Exception as e:  # noqa: BLE001
+        _switch_log("travel auto cleanup on remove failed: %s" % short(e))
     return emit({"ok": True, "result": "REMOVED", "report": "已移除账号「%s」的绑定（不影响该账号本身）" % entry["name"]})
 
 
@@ -7756,7 +8287,7 @@ def _open_db_readonly():
     if not os.path.isfile(db):
         raise ToolError("NO_DB", "未找到本机数据库：%s" % db)
     try:
-        con = sqlite3.connect("file:%s?mode=ro" % db.replace("?", "%3F"), uri=True)
+        con = sqlite3.connect(_sqlite_ro_uri(db), uri=True)
         return con
     except sqlite3.Error as e:
         raise ToolError("DB_ERROR", "无法打开数据库：%s" % e)
@@ -7782,15 +8313,26 @@ def _transcript_brief(path, max_chars=160):
     user_msgs = 0
     assistant_msgs = 0
     first_user = ""
+    hit = None
     with _BRIEF_CACHE_LOCK:
         hit = _BRIEF_CACHE.get(path)
         if hit is not None and hit[0] == sig:
             return dict(hit[2])
-        if (hit is not None and len(hit) > 4 and hit[3] == ino and hit[4] == max_chars
-                and 0 < hit[1] <= size):
-            offset, user_msgs, assistant_msgs, first_user = hit[1], hit[2]["user_messages"], hit[2]["assistant_messages"], hit[2]["preview"]
     try:
         with open(path, "rb") as f:
+            head_sig = None
+            if hit is not None and len(hit) > 5 and hit[3] == ino and hit[4] == max_chars and 0 < hit[1] < size:
+                # 严格增长（size > 上次完整解析偏移）才允许增量，并比对文件头 4KB 哈希防同 inode 截断重写
+                f.seek(0)
+                head_sig = hashlib.sha1(f.read(4096)).hexdigest()
+                if head_sig == hit[5]:
+                    offset = hit[1]
+                    user_msgs = hit[2]["user_messages"]
+                    assistant_msgs = hit[2]["assistant_messages"]
+                    first_user = hit[2]["preview"]
+            if offset == 0:
+                f.seek(0)
+                head_sig = hashlib.sha1(f.read(4096)).hexdigest()
             f.seek(offset)
             for raw_line in f:
                 if not raw_line.endswith(b"\n"):
@@ -7816,7 +8358,13 @@ def _transcript_brief(path, max_chars=160):
                     if text and not _looks_like_noise(text):
                         first_user = text[:max_chars]
     except OSError:
-        pass
+        # 读取中途出错不写入缓存，避免把半截统计当成完整结果持久缓存
+        return {
+            "messages": user_msgs + assistant_msgs,
+            "user_messages": user_msgs,
+            "assistant_messages": assistant_msgs,
+            "preview": first_user,
+        }
     brief = {
         "messages": user_msgs + assistant_msgs,
         "user_messages": user_msgs,
@@ -7826,7 +8374,7 @@ def _transcript_brief(path, max_chars=160):
     with _BRIEF_CACHE_LOCK:
         if len(_BRIEF_CACHE) > 4000:
             _BRIEF_CACHE.clear()
-        _BRIEF_CACHE[path] = (sig, offset, dict(brief), ino, max_chars)
+        _BRIEF_CACHE[path] = (sig, offset, dict(brief), ino, max_chars, head_sig)
     return brief
 
 
@@ -8050,7 +8598,7 @@ def cmd_sessions_list(args):
 def _backup_db(dst_path):
     db = db_file()
     ensure_dir(os.path.dirname(dst_path))
-    src = sqlite3.connect("file:%s?mode=ro" % db.replace("?", "%3F"), uri=True)
+    src = sqlite3.connect(_sqlite_ro_uri(db), uri=True)
     dst = sqlite3.connect(dst_path)
     try:
         with dst:
@@ -8261,13 +8809,26 @@ def _merge_connectors(source_uid, target_uid, stamp):
     return rec
 
 
+def _sql_id_chunks(seq, size=400):
+    """对 id 列表去重保序并按 <=size 分片（兼容老 SQLite 999 变量上限，防 too many SQL variables）。"""
+    uniq = list(dict.fromkeys(x for x in (seq or []) if x is not None))
+    return [uniq[i:i + size] for i in range(0, len(uniq), size)]
+
+
+def _sqlite_ro_uri(path):
+    """生成 RFC 3986 安全的 SQLite 只读 URI（完整转义 %/?/# 与非 ASCII 路径字符）。"""
+    from urllib.parse import quote
+    p = os.path.abspath(str(path)).replace("\\", "/")
+    return "file:" + quote(p, safe="/:") + "?mode=ro"
+
+
 def _reset_cloud_mapping(selected, source_uid, stamp):
     """删除所选会话在 edge-sync 映射表中的旧账号通道记录，让云端按新账号重传。"""
     results = {"dbs": [], "deleted_mapping": 0, "deleted_image": 0, "backup_dir": None, "warnings": []}
     files = sorted(glob.glob(os.path.join(workbuddy_root(), "edge-sync-mapping*.db")))
-    if not files or not selected:
+    sel_chunks = _sql_id_chunks(selected, 400)
+    if not files or not sel_chunks:
         return results
-    ph = ",".join("?" * len(selected))
     channel = "convmsg:%s" % source_uid
     for dbp in files:
         if not os.path.isfile(dbp):
@@ -8275,45 +8836,61 @@ def _reset_cloud_mapping(selected, source_uid, stamp):
         name = os.path.basename(dbp)
         con = None
         try:
-            con = sqlite3.connect(dbp, timeout=8, isolation_level=None)
-            con.execute("PRAGMA busy_timeout=8000")
-            tabs = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-            if "edge_sync_mapping" not in tabs:
-                continue
-            has_image = "edge_sync_image_mapping" in tabs
-            con.execute("BEGIN IMMEDIATE")
-            map_rows = [list(r) for r in con.execute(
-                "SELECT session_id, conversation_id, msg_channel, created_at FROM edge_sync_mapping "
-                "WHERE session_id IN (%s) AND msg_channel = ?" % ph, list(selected) + [channel]).fetchall()]
-            img_rows = []
-            if has_image:
-                img_rows = [list(r) for r in con.execute(
-                    "SELECT blob_id, cos_uri, session_id, created_at FROM edge_sync_image_mapping "
-                    "WHERE session_id IN (%s)" % ph, list(selected)).fetchall()]
-            if not map_rows and not img_rows:
-                con.execute("ROLLBACK")
-                continue
-            if map_rows:
-                cur = con.execute(
-                    "DELETE FROM edge_sync_mapping WHERE session_id IN (%s) AND msg_channel = ?" % ph,
-                    list(selected) + [channel])
-                results["deleted_mapping"] += cur.rowcount
-            if img_rows:
-                cur = con.execute(
-                    "DELETE FROM edge_sync_image_mapping WHERE session_id IN (%s)" % ph, list(selected))
-                results["deleted_image"] += cur.rowcount
-            con.execute("COMMIT")
-            if results["backup_dir"] is None:
-                results["backup_dir"] = os.path.join(backups_dir(), "edge-sync-%s" % stamp)
-            ensure_dir(results["backup_dir"])
+            # 先查映射行：无命中则跳过；有命中则先做「删前」只读源整库备份（fail-closed：备份失败绝不删映射）
+            src_ro = sqlite3.connect(_sqlite_ro_uri(dbp), uri=True, timeout=8)
             try:
-                dst_con = sqlite3.connect(os.path.join(results["backup_dir"], name))
+                src_ro.execute("PRAGMA busy_timeout=8000")
+                src_ro.execute("PRAGMA query_only=ON")
+                tabs = {r[0] for r in src_ro.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
+                if "edge_sync_mapping" not in tabs:
+                    continue
+                has_image = "edge_sync_image_mapping" in tabs
+                map_rows = []
+                img_rows = []
+                for ck in sel_chunks:
+                    ph = ",".join("?" * len(ck))
+                    map_rows.extend([list(r) for r in src_ro.execute(
+                        "SELECT session_id, conversation_id, msg_channel, created_at FROM edge_sync_mapping "
+                        "WHERE session_id IN (%s) AND msg_channel = ?" % ph, ck + [channel]).fetchall()])
+                    if has_image:
+                        img_rows.extend([list(r) for r in src_ro.execute(
+                            "SELECT blob_id, cos_uri, session_id, created_at FROM edge_sync_image_mapping "
+                            "WHERE session_id IN (%s)" % ph, ck).fetchall()])
+                if not map_rows and not img_rows:
+                    continue
+                if results["backup_dir"] is None:
+                    results["backup_dir"] = os.path.join(backups_dir(), "edge-sync-%s" % stamp)
+                ensure_dir(results["backup_dir"])
+                dst_bk = os.path.join(results["backup_dir"], name)
+                dst_con = sqlite3.connect(dst_bk)
                 try:
-                    con.backup(dst_con)
+                    src_ro.backup(dst_con)
                 finally:
                     dst_con.close()
-            except sqlite3.Error as e:
-                results["warnings"].append("%s 在线备份失败（行数据已记录在清单中）：%s" % (name, short(e)))
+            except Exception as e:  # noqa: BLE001
+                results["warnings"].append("%s 删前在线备份失败，已中止该库映射删除：%s" % (name, short(e)))
+                continue
+            finally:
+                try:
+                    src_ro.close()
+                except Exception:  # noqa: BLE001
+                    pass
+
+            con = sqlite3.connect(dbp, timeout=8, isolation_level=None)
+            con.execute("PRAGMA busy_timeout=8000")
+            con.execute("BEGIN IMMEDIATE")
+            for ck in sel_chunks:
+                ph = ",".join("?" * len(ck))
+                if map_rows:
+                    cur = con.execute(
+                        "DELETE FROM edge_sync_mapping WHERE session_id IN (%s) AND msg_channel = ?" % ph,
+                        ck + [channel])
+                    results["deleted_mapping"] += cur.rowcount
+                if img_rows:
+                    cur = con.execute(
+                        "DELETE FROM edge_sync_image_mapping WHERE session_id IN (%s)" % ph, ck)
+                    results["deleted_image"] += cur.rowcount
+            con.execute("COMMIT")
             try:
                 con.execute("PRAGMA wal_checkpoint(TRUNCATE)")
             except sqlite3.Error:
@@ -8425,7 +9002,7 @@ def perform_migration(source_uid, source_name, target_uid, target_name, selected
             "automations": bool(opts.get("automations")),
             "cloud_mapping": bool(opts.get("cloud_mapping")),
         },
-        "confirm_mapping_move": bool(opts.get("confirm_mapping_move", True)),
+        "confirm_mapping_move": bool(opts.get("confirm_mapping_move", False)),
         "strict": True,
     }
     if opts.get("automations"):
@@ -8512,47 +9089,59 @@ def _rollback_manifest_v2_locked(m, manifest_path):
     try:
         con.execute("PRAGMA busy_timeout=15000")
         tables = {r[0] for r in con.execute("SELECT name FROM sqlite_master WHERE type='table'").fetchall()}
-        ph = ",".join("?" * len(ids))
         con.execute("BEGIN IMMEDIATE")
-        to_revert_ids = [r[0] for r in con.execute(
-            "SELECT id FROM sessions WHERE id IN (%s) AND user_id = ? AND transport = 'local' AND " % ph + LIVE_SQL,
-            list(ids) + [to_uid]).fetchall()]
+        to_revert_ids = []
+        for ck in _sql_id_chunks(ids, 400):
+            ph = ",".join("?" * len(ck))
+            to_revert_ids.extend(r[0] for r in con.execute(
+                "SELECT id FROM sessions WHERE id IN (%s) AND user_id = ? AND transport = 'local' AND " % ph + LIVE_SQL,
+                ck + [to_uid]).fetchall())
+        to_revert_ids = list(dict.fromkeys(to_revert_ids))
         if not to_revert_ids:
             con.execute("ROLLBACK")
             raise ToolError(
                 "ROLLBACK_NO_MATCH",
                 "这批会话当前已不在目标账号（可能已被后续迁移移往别处），未回退任何空间/记忆/连接器，也未标记为已回滚",
             )
-        rph = ",".join("?" * len(to_revert_ids))
-        cur = con.execute(
-            "UPDATE sessions SET user_id = ? WHERE id IN (%s) AND user_id = ?" % rph,
-            [from_uid] + to_revert_ids + [to_uid])
-        reverted = cur.rowcount
-        ev_ids = m.get("switch_event_ids") or []
+        to_revert_set = set(to_revert_ids)
+        for ck in _sql_id_chunks(to_revert_ids, 400):
+            rph = ",".join("?" * len(ck))
+            cur = con.execute(
+                "UPDATE sessions SET user_id = ? WHERE id IN (%s) AND user_id = ?" % rph,
+                [from_uid] + ck + [to_uid])
+            reverted += cur.rowcount
+        ev_ids = list(dict.fromkeys(m.get("switch_event_ids") or []))
         if ev_ids and "session_model_switch_events" in tables and to_revert_ids:
-            con.execute(
-                "UPDATE session_model_switch_events SET user_id = ? WHERE id IN (%s) AND user_id = ? AND session_id IN (%s)" % (
-                    ",".join("?" * len(ev_ids)), rph),
-                [from_uid] + ev_ids + [to_uid] + to_revert_ids)
+            for ev_ck in _sql_id_chunks(ev_ids, 400):
+                eph = ",".join("?" * len(ev_ck))
+                for s_ck in _sql_id_chunks(to_revert_ids, 400):
+                    rph = ",".join("?" * len(s_ck))
+                    con.execute(
+                        "UPDATE session_model_switch_events SET user_id = ? WHERE id IN (%s) AND user_id = ? AND session_id IN (%s)" % (
+                            eph, rph),
+                        [from_uid] + ev_ck + [to_uid] + s_ck)
         auto_ids = m.get("automation_ids") or []
         if auto_ids and "automations" in tables:
-            con.execute("UPDATE automations SET owner_user_id = ? WHERE id IN (%s) AND owner_user_id = ?" % ",".join("?" * len(auto_ids)),
-                        [from_uid] + auto_ids + [to_uid])
+            for a_ck in _sql_id_chunks(auto_ids, 400):
+                con.execute("UPDATE automations SET owner_user_id = ? WHERE id IN (%s) AND owner_user_id = ?" % ",".join("?" * len(a_ck)),
+                            [from_uid] + a_ck + [to_uid])
         for sid in m.get("moved_spaces") or []:
-            others = con.execute(
-                "SELECT COUNT(*) FROM sessions WHERE space_id = ? AND user_id = ? AND id NOT IN (%s) AND " % rph + LIVE_SQL,
-                [sid, to_uid] + to_revert_ids).fetchone()[0]
-            if not others:
+            # 避免 NOT IN 分片逻辑错误：直接取该空间当前存活 id 集合，在 Python 侧判断是否还有未回退成员
+            live_space_ids = [r[0] for r in con.execute(
+                "SELECT id FROM sessions WHERE space_id = ? AND user_id = ? AND " + LIVE_SQL,
+                (sid, to_uid)).fetchall()]
+            if not any(x not in to_revert_set for x in live_space_ids):
                 sc = con.execute("UPDATE spaces SET user_id = ? WHERE id = ? AND user_id = ?", (from_uid, sid, to_uid))
                 spaces_reverted += sc.rowcount
         for item in m.get("merged_spaces") or []:
             src_sp = item.get("source_space")
             dst_sp = item.get("target_space")
-            item_sids = [x for x in (item.get("session_ids") or []) if x in set(to_revert_ids)]
+            item_sids = list(dict.fromkeys(x for x in (item.get("session_ids") or []) if x in to_revert_set))
             if item_sids and src_sp and dst_sp:
-                ph2 = ",".join("?" * len(item_sids))
-                con.execute("UPDATE sessions SET space_id = ? WHERE space_id = ? AND user_id = ? AND id IN (%s)" % ph2,
-                            [src_sp, dst_sp, from_uid] + item_sids)
+                for s_ck in _sql_id_chunks(item_sids, 400):
+                    ph2 = ",".join("?" * len(s_ck))
+                    con.execute("UPDATE sessions SET space_id = ? WHERE space_id = ? AND user_id = ? AND id IN (%s)" % ph2,
+                                [src_sp, dst_sp, from_uid] + s_ck)
             if src_sp:
                 con.execute("UPDATE spaces SET deleted_at = ?, updated_at = ? WHERE id = ? AND user_id = ?",
                             (item.get("deleted_at_before"), int(time.time() * 1000), src_sp, from_uid))
@@ -8707,6 +9296,13 @@ def _resolve_source(args):
 
 
 def cmd_sessions_migrate(args):
+    if bool(getattr(args, "all", False)) and getattr(args, "ids", None) is not None:
+        raise ToolError("BAD_REQUEST", "--all 与 --ids 不能同时使用，请二选一")
+    if getattr(args, "ids", None) is not None:
+        _raw_pre = [x.strip() for chunk in args.ids for x in str(chunk).split(",") if x.strip()] if isinstance(args.ids, list) else [
+            x.strip() for x in str(args.ids).split(",") if x.strip()]
+        if not _raw_pre:
+            raise ToolError("NO_SELECTION", "未指定有效的会话 ID（--ids 解析为空），未执行任何写入")
     to_entry = _target_uid_for_account(args.to)
     target_uid = to_entry["uid"]
     from_ctx = _resolve_source(args)
@@ -8726,6 +9322,7 @@ def cmd_sessions_migrate(args):
         "connectors": bool(args.with_connectors or full),
         "automations": bool(args.with_automations or full),
         "cloud_mapping": bool(args.reset_cloud_mapping or full),
+        "confirm_mapping_move": bool(args.reset_cloud_mapping or full),
     }
 
     con = sqlite3.connect(db_file(), timeout=10, isolation_level=None)
@@ -8742,8 +9339,8 @@ def cmd_sessions_migrate(args):
     updated_map = {r[0]: r[3] for r in title_rows}
     if args.all:
         selected = list(eligible)
-    elif args.ids:
-        raw_ids = [x.strip() for chunk in args.ids for x in chunk.split(",") if x.strip()]
+    elif args.ids is not None:
+        raw_ids = [x.strip() for chunk in args.ids for x in str(chunk).split(",") if x.strip()]
         resolved = []
         for val in raw_ids:
             if val.isdigit() and int(val) <= len(eligible) and val not in eligible:
@@ -8760,16 +9357,17 @@ def cmd_sessions_migrate(args):
     else:
         raise ToolError("NO_SELECTION", "请指定 --all（全部迁移）或 --ids <会话id/序号,...>（选择迁移）；未指定任何会话时不会迁移任何内容")
     if not selected:
-        raise ToolError("NO_SESSION", "来源账号没有可迁移的本地对话")
+        raise ToolError("NO_SELECTION", "空选择：来源账号当前无可迁移本地对话（或 --ids 解析为空），未执行任何写入")
 
     preview = [{"id": sid, "title": title_map.get(sid, ""), "updated": fmt_ms(updated_map.get(sid, 0))} for sid in selected]
-    extras = [k for k, v in opts.items() if isinstance(v, bool) and v]
+    extras = [k for k in ("spaces", "memory", "connectors", "automations", "cloud_mapping") if opts.get(k)]
     if args.dry_run:
         pc = None
         try:
             pc = _lineage().precheck({
                 "to_uid": target_uid, "to_name": to_entry["name"], "to": to_entry["name"],
                 "from_uid": source_uid, "ids": selected, "all": False, "mode": mode, "extras": opts,
+                "confirm_mapping_move": bool(opts.get("confirm_mapping_move")),
             })
         except Exception as e:  # noqa: BLE001
             pc = {"ok": False, "error": str(short(e, 200))}
@@ -8836,14 +9434,12 @@ def cmd_sessions_rollback(args):
     op_id = str(getattr(args, "op_id", "") or "").strip()
     dry = bool(getattr(args, "dry_run", False))
     if op_id:
-        res = _lineage().rollback({"op_id": op_id}, dry_run=dry)
-        return emit(res, 0 if res.get("ok") else 1)
+        res = _safe_lineage_call(_lineage().rollback, {"op_id": op_id}, dry_run=dry)
+        if isinstance(res, dict) and not isinstance(res.get("report"), str):
+            res["report"] = ("预演回滚完成（未写入）" if dry else "回滚完成") if res.get("ok") else (
+                (res.get("error") or {}).get("message") or "回滚未完成")
+        return emit(res, 0 if (isinstance(res, dict) and res.get("ok")) else 1)
     manifest_path = args.manifest
-    if manifest_path:
-        m0 = read_json(manifest_path, None)
-        if isinstance(m0, dict) and (int(m0.get("version") or 2) >= 3 or m0.get("op_id")):
-            res = _lineage().rollback({"manifest": manifest_path}, dry_run=dry)
-            return emit(res, 0 if res.get("ok") else 1)
     if not manifest_path:
         ensure_dir(backups_dir())
         files = sorted(
@@ -8857,46 +9453,22 @@ def cmd_sessions_rollback(args):
                 break
         if not manifest_path:
             raise ToolError("NO_MANIFEST", "没有可回滚的迁移记录")
-        m0 = read_json(manifest_path, None)
-        if isinstance(m0, dict) and (int(m0.get("version") or 2) >= 3 or m0.get("op_id")):
-            res = _lineage().rollback({"manifest": manifest_path}, dry_run=dry)
-            return emit(res, 0 if res.get("ok") else 1)
-    m = read_json(manifest_path, None)
-    if not isinstance(m, dict) or not m.get("session_ids") or not m.get("from") or not m.get("to"):
-        raise ToolError("BAD_MANIFEST", "迁移记录无效：%s" % manifest_path)
-    if m.get("rolled_back_at"):
-        raise ToolError("ALREADY_ROLLED_BACK", "该迁移记录已于 %s 回滚过：%s" % (m.get("rolled_back_at"), manifest_path))
-    if dry:
-        ids = m.get("session_ids") or []
-        to_uid = (m.get("to") or {}).get("uid")
-        con = _open_db_readonly()
-        try:
-            ph = ",".join("?" * len(ids))
-            still = [r[0] for r in con.execute("SELECT id FROM sessions WHERE id IN (%s) AND user_id = ?" % ph, list(ids) + [to_uid]).fetchall()]
-        finally:
-            con.close()
-        return emit({
-            "ok": True, "dry_run": True, "reverted": len(still), "count": len(ids),
-            "can_rollback": bool(still),
-            "report": "预演：可撤回 %d / %d 个对话（未执行）" % (len(still), len(ids)),
-            "manifest": manifest_path,
-        })
-    res = _rollback_manifest(m, manifest_path)
-    report = "已回滚 %d 个对话到原账号「%s」" % (res["reverted"], (m.get("from") or {}).get("name"))
-    if res.get("merged_spaces_reverted"):
-        report += "，并还原 %d 个同名空间合并" % res["merged_spaces_reverted"]
-    if res.get("warnings"):
-        report += "；注意：" + "；".join(res["warnings"])
-    return emit({
-        "ok": True,
-        "result": "ROLLED_BACK",
-        "report": report,
-        "reverted": res["reverted"],
-        "spaces_reverted": res["spaces_reverted"],
-        "merged_spaces_reverted": res.get("merged_spaces_reverted", 0),
-        "warnings": res.get("warnings") or [],
-        "manifest": manifest_path,
-    })
+    res = _safe_lineage_call(_lineage().rollback, {"manifest": manifest_path}, dry_run=dry)
+    if not isinstance(res, dict):
+        res = {"ok": False, "error": {"code": "LINEAGE_ERROR", "message": "回滚引擎返回异常"}}
+    if not res.get("ok"):
+        err_msg = (res.get("error") or {}).get("message") or "回滚被拒绝或失败"
+        if args.manifest and ("路径" in err_msg or "backups" in err_msg or "目录" in err_msg or "名称" in err_msg):
+            err_msg += "（--manifest 清单需位于 %s 根目录且文件名为 migrate-*.json，或改用 --op-id 按批次回滚）" % backups_dir()
+            res.setdefault("error", {})["message"] = err_msg
+    if not isinstance(res.get("report"), str) or not res.get("report"):
+        if res.get("ok"):
+            cnt = res.get("reverted") if res.get("reverted") is not None else res.get("rolled_back_count")
+            res["report"] = (("预演：" if dry else "") + "回滚完成" + ("，撤回 %s 个对话" % cnt if cnt is not None else ""))
+        else:
+            res["report"] = (res.get("error") or {}).get("message") or "回滚未完成"
+    res.setdefault("manifest", manifest_path)
+    return emit(res, 0 if res.get("ok") else 1)
 
 
 # ---------------------------------------------------------------------------
@@ -8950,16 +9522,41 @@ def norm_hhmm(value, default="08:00"):
 
 
 def load_config():
+    global _LAST_GOOD_CONFIG
     cfg = dict(DEFAULT_CONFIG)
     cfg["mg_extras"] = dict(DEFAULT_MG_EXTRAS)
-    raw = read_json(config_path(), None)
+    raw = None
+    try:
+        with open(config_path(), "r", encoding="utf-8") as f:
+            raw = json.load(f)
+        if not isinstance(raw, dict):
+            raw = None
+            raise ValueError("config root not object")
+    except FileNotFoundError:
+        raw = None
+    except Exception as e:  # noqa: BLE001 (JSONDecodeError / OSError / UnicodeDecodeError)
+        raw = None
+        with _LAST_GOOD_CONFIG_LOCK:
+            snap = copy.deepcopy(_LAST_GOOD_CONFIG) if isinstance(_LAST_GOOD_CONFIG, dict) else None
+        if snap is not None:
+            raw = snap
+        else:
+            bak = read_json(config_path() + ".bak", None)
+            if isinstance(bak, dict):
+                raw = bak
+        try:
+            _switch_log("config.json read failed (%s); using %s to avoid resetting user switches to defaults" % (
+                type(e).__name__, "last-good memory snapshot" if snap is not None else ("config.json.bak" if isinstance(raw, dict) else "DEFAULT_CONFIG")))
+        except Exception:  # noqa: BLE001
+            pass
     if isinstance(raw, dict):
         if isinstance(raw.get("relay_auto"), bool):
             cfg["relay_auto"] = raw["relay_auto"]
         for k in ("relay_threshold", "relay_every_min"):
             v = raw.get(k)
-            if isinstance(v, (int, float)) and not isinstance(v, bool):
-                cfg[k] = float(v)
+            if isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v):
+                lo, hi = (0.0, 1e7) if k == "relay_threshold" else (1.0, 1440.0)
+                cfg[k] = max(lo, min(hi, float(v)))
         if raw.get("travel_time"):
             cfg["travel_time"] = norm_hhmm(raw.get("travel_time"), DEFAULT_CONFIG["travel_time"])
         for k in ("auto_checkin", "travel_auto_enabled", "mg_filter_local", "mg_show_tech",
@@ -8990,69 +9587,115 @@ def load_config():
             cfg["share_circle_config"] = _share().normalize_circle_config(raw.get("share_circle_config"))
         except Exception:  # noqa: BLE001
             cfg["share_circle_config"] = None
+    with _LAST_GOOD_CONFIG_LOCK:
+        _LAST_GOOD_CONFIG = copy.deepcopy(cfg)
     return cfg
 
 
 def save_config(cfg):
-    write_json_atomic(config_path(), cfg)
+    p = config_path()
+    try:
+        if os.path.isfile(p):
+            try:
+                shutil.copy2(p, p + ".bak")
+            except OSError as e:
+                try:
+                    _switch_log("config.json .bak copy failed: %s" % short(e, 120))
+                except Exception:  # noqa: BLE001
+                    pass
+        write_json_atomic(p, cfg, allow_nan=False)
+    except ValueError as e:
+        raise ToolError("BAD_REQUEST", "配置包含非有限浮点数值（Infinity/NaN），已拒绝写入：%s" % short(e, 120))
+    global _LAST_GOOD_CONFIG
+    with _LAST_GOOD_CONFIG_LOCK:
+        _LAST_GOOD_CONFIG = copy.deepcopy(cfg)
+
+
+def _config_update(mutator):
+    """跨线程 + 跨进程互斥下对磁盘原始 config dict 做读-改-写合并（不回灌默认键覆盖未变更键）。"""
+    global _LAST_GOOD_CONFIG
+    with _CONFIG_RMW_LOCK:
+        with _NamedMutex("Local\\WorkBuddyToolbox_Config_RMW", timeout_ms=10000) as nm:
+            if os.name == "nt" and not nm.acquired:
+                raise ToolError("CONFIG_BUSY", "配置正被其他进程修改，请稍后重试")
+            raw = read_json(config_path(), None)
+            if not isinstance(raw, dict):
+                with _LAST_GOOD_CONFIG_LOCK:
+                    snap = copy.deepcopy(_LAST_GOOD_CONFIG) if isinstance(_LAST_GOOD_CONFIG, dict) else None
+                raw = snap if snap is not None else (read_json(config_path() + ".bak", None) or {})
+                if not isinstance(raw, dict):
+                    raw = {}
+            mutator(raw)
+            save_config(raw)
+            return raw
 
 
 def save_settings_payload(payload):
-    """白名单校验并保存面板设置；写 config.json 后守护进程 20 秒内自动按新配置运行。"""
+    """白名单校验并保存面板设置（仅合并变更键，保留 share_circle_config 等其他已有键）。"""
     payload = payload or {}
     src = payload.get("settings") if isinstance(payload.get("settings"), dict) else payload
-    cfg = load_config()
+    patch = {}
     try:
         for k in ("auto_checkin", "travel_auto_enabled", "mg_filter_local", "mg_show_tech",
                   "mg_follow_switch", "mg_follow_relay", "ui_hide_client_card", "ui_show_nav_counts"):
             if k in src:
                 if not isinstance(src[k], bool):
                     raise ToolError("BAD_REQUEST", "设置项 %s 需要布尔值（开/关）" % k)
-                cfg[k] = src[k]
+                patch[k] = src[k]
         if "travel_time" in src:
             raw_t = str(src.get("travel_time") or "").strip()
             t = norm_hhmm(raw_t, "")
             if not t:
                 raise ToolError("BAD_TIME", "默认时间格式不正确，请使用 HH:MM 格式（例如 08:00）")
-            cfg["travel_time"] = t
+            patch["travel_time"] = t
         if "mg_default_mode" in src:
             if src["mg_default_mode"] not in ("copy", "move"):
                 raise ToolError("BAD_REQUEST", "默认交接方式只能是 copy（复制副本）或 move（移动归属）")
-            cfg["mg_default_mode"] = src["mg_default_mode"]
+            patch["mg_default_mode"] = src["mg_default_mode"]
         ex = src.get("mg_extras")
         if ex is not None:
             if not isinstance(ex, dict):
                 raise ToolError("BAD_REQUEST", "随附内容设置格式不正确")
-            cur_ex = dict(cfg.get("mg_extras") or DEFAULT_MG_EXTRAS)
+            ex_patch = {}
             for ek in DEFAULT_MG_EXTRAS:
                 if ek in ex:
                     if not isinstance(ex[ek], bool):
                         raise ToolError("BAD_REQUEST", "随附项 %s 需要开/关值" % ek)
-                    cur_ex[ek] = ex[ek]
-            cfg["mg_extras"] = cur_ex
+                    ex_patch[ek] = ex[ek]
+            patch["__mg_extras_patch"] = ex_patch
         if "share_new_account_policy" in src:
             if src["share_new_account_policy"] not in ("ask", "auto", "none"):
                 raise ToolError("BAD_REQUEST", "新绑定账号共享策略只能是 ask（提醒我）、auto（自动加入）或 none（保持独立）")
-            cfg["share_new_account_policy"] = src["share_new_account_policy"]
+            patch["share_new_account_policy"] = src["share_new_account_policy"]
         if "lane_protect_minutes" in src:
             lpm = src["lane_protect_minutes"]
-            if not (isinstance(lpm, (int, float)) and not isinstance(lpm, bool) and 5 <= lpm <= 240):
+            if not (isinstance(lpm, (int, float)) and not isinstance(lpm, bool) and math.isfinite(lpm) and 5 <= lpm <= 240):
                 raise ToolError("BAD_REQUEST", "临时保护时长需为 5~240 之间的数字（分钟）")
-            cfg["lane_protect_minutes"] = lpm
+            patch["lane_protect_minutes"] = lpm
         if "default_stats_days" in src:
             dsd = src["default_stats_days"]
             if isinstance(dsd, bool) or str(dsd) not in ("7", "14", "30"):
                 raise ToolError("BAD_REQUEST", "默认统计时间只能是 7、14 或 30 天")
-            cfg["default_stats_days"] = int(dsd)
+            patch["default_stats_days"] = int(dsd)
         for k in ("guide_done_version", "guide_snoozed_version"):
             if k in src and isinstance(src[k], str) and src[k]:
-                cfg[k] = src[k][:32]
+                patch[k] = src[k][:32]
         # 显式标记优先级最高，防止 settings 里携带的旧空字符串把刚写入的标记冲掉
         if payload.get("mark_guide_done") is True:
-            cfg["guide_done_version"] = GUIDE_VERSION
+            patch["guide_done_version"] = GUIDE_VERSION
         if payload.get("snooze_guide") is True:
-            cfg["guide_snoozed_version"] = GUIDE_VERSION
-        save_config(cfg)
+            patch["guide_snoozed_version"] = GUIDE_VERSION
+
+        def _apply_patch(raw):
+            ex_p = patch.get("__mg_extras_patch")
+            for k, v in patch.items():
+                if k != "__mg_extras_patch":
+                    raw[k] = v
+            if ex_p is not None:
+                cur_ex = dict(raw.get("mg_extras")) if isinstance(raw.get("mg_extras"), dict) else dict(DEFAULT_MG_EXTRAS)
+                cur_ex.update(ex_p)
+                raw["mg_extras"] = cur_ex
+        _config_update(_apply_patch)
     except ToolError as e:
         return e.to_dict()
     except OSError as e:
@@ -9138,10 +9781,35 @@ _AUTOSTART_CACHE_TTL = 120.0
 
 
 def _ver_key(v):
-    nums = [int(x) for x in re.findall(r"\d+", str(v or ""))[:4]]
-    while len(nums) < 4:
+    """严格 SemVer 可排序元组 (major, minor, patch, pre_rank, pre_tuple)：
+    正式版 pre_rank=1 高于预发布 pre_rank=0；忽略 +build 元数据，剥单个 v/V 前缀。"""
+    s = str(v or "").strip()
+    s = re.sub(r"^[vV](?=\d)", "", s)
+    s = s.split("+", 1)[0]
+    if "-" in s:
+        core_s, pre_s = s.split("-", 1)
+        has_pre = True
+    else:
+        core_s, pre_s = s, ""
+        has_pre = False
+    nums = []
+    for part in core_s.split(".")[:3]:
+        m = re.match(r"^\d+", part)
+        nums.append(int(m.group(0)) if m else 0)
+    while len(nums) < 3:
         nums.append(0)
-    return tuple(nums)
+    pre_tuple = ()
+    if has_pre and pre_s:
+        pre_items = []
+        for seg in pre_s.split("."):
+            if seg.isdigit():
+                pre_items.append((0, int(seg)))
+            else:
+                pre_items.append((1, seg))
+        pre_tuple = tuple(pre_items)
+    if pre_tuple:
+        return (nums[0], nums[1], nums[2], 0, pre_tuple)
+    return (nums[0], nums[1], nums[2], 1, ())
 
 
 def _gh_exe():
@@ -9289,7 +9957,7 @@ def check_update_payload(payload=None):
         return {"ok": False, "error": {"code": "UPDATE_BUSY", "message": "正在检查更新，请稍等片刻再点"}}
     try:
         info = _fetch_remote_update_info()
-        latest = str(info.get("version") or "").strip()
+        latest = re.sub(r"^[vV](?=\d)", "", str(info.get("version") or "").strip())
         if not latest:
             return {"ok": False, "error": {"code": "UPDATE_BAD_REMOTE", "message": "检查更新失败：远端版本号为空，请稍后再试"}}
         cur = VERSION
@@ -9400,6 +10068,8 @@ def _pool_entry(ctx, name, active, bound):
             entry["state"] = ACCOUNT_STATE_FAILED
         return entry
     try:
+        if not _travel_supported(ctx):
+            return entry
         code, body = _checkin_status(build_headers(ctx), ctx["endpoint"])
         if api_ok(code, body):
             d = unwrap_data(body)
@@ -9411,8 +10081,8 @@ def _pool_entry(ctx, name, active, bound):
 
 
 def _pool_rank_key(e):
-    exp = e.get("earliest_expiry") or ""
-    return (0 if exp else 1, exp, -(float(e.get("total") or 0)))
+    exp_ms = _expire_epoch_ms(e.get("earliest_expiry"))
+    return (0 if exp_ms is not None else 1, exp_ms if exp_ms is not None else 0.0, -(float(e.get("total") or 0)))
 
 
 def _compute_pool(threshold=None):
@@ -9522,9 +10192,13 @@ def _account_full(ctx, name, active, bound):
         item["checked_at"] = now_iso()
         return item
     try:
+        if not _travel_supported(ctx):
+            raise ToolError("CHECKIN_UNSUPPORTED", "国际版账号不支持成长中心签到，已跳过")
         code, body = call_with_token_retry(ctx, lambda h: _checkin_status(h, ctx["endpoint"]))
-        if code in (401, 403):
-            raise ToolError("AUTH_REJECTED", "登录已失效（HTTP %s），请在 WorkBuddy 客户端重新登录" % code)
+        if code == 401:
+            raise ToolError("AUTH_REJECTED", "登录已失效（HTTP 401），请在 WorkBuddy 客户端重新登录")
+        if code == 403:
+            raise ToolError("FORBIDDEN", "查询签到状态被拒绝（HTTP 403），权限或活动条件不满足")
         d = unwrap_data(body) if api_ok(code, body) else {}
         item["checkin"] = {
             "active": d.get("active"),
@@ -9537,7 +10211,11 @@ def _account_full(ctx, name, active, bound):
             "end_time": d.get("end_time"),
         }
     except ToolError as e:
-        item["checkin_error"] = e.message
+        if e.code == "CHECKIN_UNSUPPORTED":
+            item["checkin"] = None
+            item.pop("checkin_error", None)
+        else:
+            item["checkin_error"] = e.message
     try:
         item["credits"] = fetch_credits_snapshot(ctx)
         item["ok"] = True
@@ -9550,7 +10228,7 @@ def _account_full(ctx, name, active, bound):
         # 4.1-B：当前客户端登录账号积分查询 401 时，先用客户端已落盘的新凭据修复快照再重试一次。
         if e.code == "AUTH_REJECTED":
             try:
-                cur_u = current_uid()
+                cur_u = _current_desktop_logged_in_uid() or current_uid()
             except Exception:  # noqa: BLE001
                 cur_u = None
             if cur_u and str(cur_u) == str(ctx.get("uid")):
@@ -9565,6 +10243,20 @@ def _account_full(ctx, name, active, bound):
                         item["state"] = ACCOUNT_STATE_OK
                         item["needs_relogin"] = False
                         item["checked_at"] = now_iso()
+                        item.pop("checkin_error", None)
+                        try:
+                            if _travel_supported(ctx):
+                                c_code, c_body = call_with_token_retry(ctx, lambda h: _checkin_status(h, ctx["endpoint"]))
+                                if api_ok(c_code, c_body):
+                                    d = unwrap_data(c_body)
+                                    item["checkin"] = {
+                                        "active": d.get("active"), "today_checked_in": d.get("today_checked_in"),
+                                        "daily_credit": d.get("daily_credit"), "today_credit": d.get("today_credit"),
+                                        "streak_days": d.get("streak_days"), "total_credits": d.get("total_credits"),
+                                        "season": d.get("season"), "end_time": d.get("end_time"),
+                                    }
+                        except Exception:  # noqa: BLE001
+                            pass
                         return item
                     except ToolError as e2:
                         e = e2
@@ -9583,6 +10275,11 @@ def _account_full(ctx, name, active, bound):
             else:
                 item["state"] = ACCOUNT_STATE_UNAUTHORIZED
                 item["needs_relogin"] = True
+        elif e.code == "FORBIDDEN":
+            item["state"] = ACCOUNT_STATE_FAILED
+            item["needs_relogin"] = False
+            item["forbidden"] = True
+            item["credits_error"] = e.message
         else:
             item["state"] = ACCOUNT_STATE_FAILED
     return item
@@ -10125,15 +10822,22 @@ def _relay_auto_tick_decision(prev_on, next_check, cfg, now):
 
 
 def _relay_handoff_core(args, auto=False):
-    """手动「立即接力」与后台「自动接力」共用的交接与切换核心（v1.5.2 起共用一套规则）。
+    """跨进程互斥包装：两路并发 relay now 串行进入，第二路在拿锁后看到第一路刚写的非终态 switch-state 立即 SWITCH_BUSY 退出。"""
+    with _NamedMutex("Local\\WorkBuddyToolbox_Relay_Handoff", timeout_ms=15000) as hm:
+        if os.name == "nt" and not hm.acquired:
+            raise ToolError("SWITCH_BUSY", "已有接力任务正在执行，请等待完成后再试")
+        if not getattr(args, "from_worker", False):
+            _check_switch_not_busy()
+        return _relay_handoff_core_inner(args, auto=auto)
 
-    共用规则：
-      - 目标选择：显式指定 --to 用指定目标（手动时不拿自动阈值卡目标余额）；未指定时用积分池临期优先下一站（要求余额 > 阈值）。
-      - 切号前一律在线预检目标令牌（auto=True 时强制不允许 allow_unverified 放行未验证令牌）。
-      - 分组：尊重「积分接力时带上」分组（trigger_relay、组模式与组随附包）；遇「先暂停问我」未决冲突抛 GROUP_CONFLICT_PAUSE，0 写入、不切号。
-      - 自动化：手动仍只在「--all 且 move」时移交；自动接力全局默认不移交定时自动化（组显式单独携带的按组规则）。
-    抛 ToolError 表示已在写入前安全中止（除 RELAY_PARTIAL 外数据未动）；成功返回结果 dict（不直接 emit）。
-    """
+
+def _relay_handoff_core_inner(args, auto=False):
+    """手动「立即接力」与后台「自动接力」共用的交接与切换核心（在 Relay_Handoff 互斥锁内执行）。"""
+    has_ids = bool(getattr(args, "ids", None))
+    has_all = bool(getattr(args, "all", False))
+    has_sid = bool(getattr(args, "session_id", None))
+    if int(has_ids) + int(has_all) + int(has_sid) > 1:
+        raise ToolError("BAD_REQUEST", "--ids、--all、--session-id 三选一，不能同时指定")
     cfg = load_config()
     threshold = args.threshold if getattr(args, "threshold", None) is not None else float(cfg.get("relay_threshold") or 0)
     ctx = resolve_account(None)
@@ -10211,6 +10915,19 @@ def _relay_handoff_core(args, auto=False):
         if not target_name:
             pool = _compute_pool(threshold)
             nxt = pool.get("next_entry")
+            if nxt and auto:
+                # 自动接力优先跳过网页 OAuth 快照（首刷 401 风险），顺序找下一个非 external_oauth 可用候选
+                reg_o = load_registry().get("accounts", [])
+                auth_src_by_uid = {str(e.get("uid")): e.get("auth_source") for e in reg_o}
+                if auth_src_by_uid.get(str(nxt.get("uid"))) == "external_oauth":
+                    safe_next = None
+                    for cand in pool.get("accounts") or []:
+                        if (cand.get("bound") and not cand.get("active")
+                                and float(cand.get("total") or 0) > threshold
+                                and auth_src_by_uid.get(str(cand.get("uid"))) != "external_oauth"):
+                            safe_next = cand
+                            break
+                    nxt = safe_next
             if not nxt:
                 raise ToolError(
                     "NO_TARGET",
@@ -10223,6 +10940,21 @@ def _relay_handoff_core(args, auto=False):
 
     if target_uid == source_uid:
         raise ToolError("SAME_ACCOUNT", "目标账号与当前账号是同一个登录身份，无需接力")
+
+    # 最终 target_uid 已定（覆盖显式 --to、车道 lane、积分池 next_entry 三条路径），统一 OAuth 风险确认门禁
+    reg_t = load_registry()
+    t_entry = next((e for e in reg_t.get("accounts", []) if str(e.get("uid")) == str(target_uid)), None)
+    if t_entry is None and target_name:
+        t_entry = next((e for e in reg_t.get("accounts", []) if e.get("name") == target_name), None)
+    if t_entry and t_entry.get("auth_source") == "external_oauth":
+        if auto:
+            raise ToolError("OAUTH_SWITCH_CONFIRM_REQUIRED",
+                            "自动接力候选目标为网页 OAuth 登录快照，存在首刷被拒(401)风险，已安全跳过本次自动接力")
+        if not getattr(args, "confirm_oauth_switch", False):
+            raise ToolError(
+                "OAUTH_SWITCH_CONFIRM_REQUIRED",
+                "账号「%s」的登录凭据来自工具箱网页 OAuth 授权，切入客户端后首刷令牌可能被服务端拒绝（401/12153）。"
+                "如已知悉风险仍要继续，请加 --confirm-oauth-switch 重试。" % (target_name or target_uid))
 
     relay_probe = _probe_target_before_switch(
         target_uid, target_name, allow_unverified=allow_unverified,
@@ -10288,7 +11020,7 @@ def _relay_handoff_core(args, auto=False):
 
     if not ids_all and not auto:
         raise ToolError(
-            "NO_SESSION",
+            "NO_SELECTION",
             "没有可交接的会话：未指定 --ids/--all、未识别当前对话，且开启接力跟随的分组也没有需要新增交接的会话。未执行任何迁移。",
         )
 
@@ -10366,7 +11098,8 @@ def _relay_handoff_core(args, auto=False):
                               "auto": bool(auto), "group_transfer_done": True, "relay_mode": mode})
     try:
         _spawn_switch_worker(target_name, delay, launch=True, op_id=op_id, follow_groups=False,
-                             allow_unverified=allow_unverified, precheck_sha=relay_precheck_sha)
+                             allow_unverified=allow_unverified, precheck_sha=relay_precheck_sha,
+                             confirm_oauth_switch=True)
     except Exception as e:  # noqa: BLE001
         switch_state_set(op_id, "failed", ok=False, code="SWITCH_SPAWN_FAILED",
                          message="启动切换进程失败：%s" % short(e))
@@ -10374,7 +11107,8 @@ def _relay_handoff_core(args, auto=False):
             manifest_path or "-", short(e), target_name)
         return {
             "ok": False, "result": "RELAY_PARTIAL",
-            "error": {"code": "SWITCH_SPAWN_FAILED", "message": msg},
+            "error": {"code": "RELAY_PARTIAL", "message": msg},
+            "switch_code": "SWITCH_SPAWN_FAILED",
             "op_id": op_id, "migration": migration,
             "switch": {"stage": "failed", "ok": False, "code": "SWITCH_SPAWN_FAILED", "message": short(e)},
         }
@@ -10450,19 +11184,24 @@ def cmd_relay_auto(args):
             "report": report,
         })
     if state == "off":
-        cfg["relay_auto"] = False
-        save_config(cfg)
+        _config_update(lambda raw: raw.update({"relay_auto": False}))
         _invalidate_state_cache()
         return emit({"ok": True, "relay_auto": False, "report": "已关闭自动接力（后台约 20 秒内自动生效，无需重启守护进程）"})
 
     # on
     was_on = bool(cfg.get("relay_auto"))
+    patch_auto = {"relay_auto": True}
     if getattr(args, "threshold", None) is not None:
-        cfg["relay_threshold"] = max(0.0, float(args.threshold))
+        tv = args.threshold
+        if not (isinstance(tv, (int, float)) and not isinstance(tv, bool) and math.isfinite(tv)):
+            raise ToolError("BAD_REQUEST", "relay_threshold 必须是有限数值（不能为 Infinity 或 NaN）")
+        patch_auto["relay_threshold"] = max(0.0, min(1e7, float(tv)))
     if getattr(args, "every", None) is not None:
-        cfg["relay_every_min"] = max(1.0, float(args.every))
-    cfg["relay_auto"] = True
-    save_config(cfg)
+        ev = args.every
+        if not (isinstance(ev, (int, float)) and not isinstance(ev, bool) and math.isfinite(ev)):
+            raise ToolError("BAD_REQUEST", "relay_every_min 必须是有限数值（不能为 Infinity 或 NaN）")
+        patch_auto["relay_every_min"] = max(1.0, min(1440.0, float(ev)))
+    _config_update(lambda raw: raw.update(patch_auto))
     _invalidate_state_cache()
 
     # 守护进程每 20 秒热读 config.json，正在运行就绝不重启它（避免脱离计划任务 svchost.exe 托管）
@@ -10918,7 +11657,8 @@ def cmd_autostart(args):
         _autostart_invalidate_cache()
         if not res.get("ok"):
             msg = (res.get("error") or {}).get("message") or "关闭开机自启失败"
-            return emit({"ok": False, "error": {"code": "AUTOSTART_FAILED", "message": msg}, "report": msg}, exit_code=1)
+            return emit({"ok": False, "error": {"code": (res.get("error") or {}).get("code") or "AUTOSTART_FAILED", "message": msg},
+                         "autostart": res.get("autostart"), "report": msg}, exit_code=1)
         # 关闭自启后再次清理一次旧入口，确保卸载后 status 一致为未安装/已关闭
         removed.extend(_clean_legacy_autostart_entries())
         fresh = _autostart_status_real()
@@ -11000,53 +11740,81 @@ def cmd_daemon(args):
         return 0  # 已有实例在运行
     _daemon_log("daemon started pid=%s" % os.getpid())
     _daemon_write_heartbeat(force=True)
-    delay = max(0.0, float(getattr(args, "delay", 45.0)))
-    if delay:
-        time.sleep(delay)
-    now0 = time.time()
-    next_auto_check = now0 + 60.0
-    prev_auto_on = None
-    travel_login_tick = True
-    while True:
-        try:
+    stop_hb = threading.Event()
+
+    def _hb_loop():
+        while not stop_hb.is_set():
             try:
-                _maybe_auto_sync_client_snapshot(reason="daemon_tick", min_interval=45.0)
+                _daemon_write_heartbeat(force=True)
             except Exception:  # noqa: BLE001
                 pass
-            cfg = load_config()
-            want_auto, next_auto_check, do_auto, prev_auto_on = _relay_auto_tick_decision(
-                prev_auto_on, next_auto_check, cfg, time.time())
-            if do_auto:
-                every = max(1.0, float(cfg.get("relay_every_min") or 5.0))
-                threshold = max(0.0, float(cfg.get("relay_threshold") or 0.0))
+            stop_hb.wait(15.0)
+
+    hb_thread = threading.Thread(target=_hb_loop, daemon=True, name="wbt-daemon-heartbeat")
+    hb_thread.start()
+    try:
+        delay = max(0.0, float(getattr(args, "delay", 45.0)))
+        if delay:
+            time.sleep(delay)
+        now0 = time.time()
+        next_auto_check = now0 + 60.0
+        prev_auto_on = None
+        travel_login_tick = True
+        while True:
+            try:
                 try:
-                    msg = _auto_relay_step(threshold)
-                    if msg:
-                        _daemon_log(msg)
-                        if msg.startswith("自动接力 →"):
-                            # 接力后延长冷却，等客户端重启并稳定
-                            next_auto_check = time.time() + max(1800.0, every * 120)
+                    _maybe_auto_sync_client_snapshot(reason="daemon_tick", min_interval=45.0)
+                except Exception:  # noqa: BLE001
+                    pass
+                cfg = load_config()
+                want_auto, next_auto_check, do_auto, prev_auto_on = _relay_auto_tick_decision(
+                    prev_auto_on, next_auto_check, cfg, time.time())
+                if do_auto:
+                    every = max(1.0, float(cfg.get("relay_every_min") or 5.0))
+                    threshold = max(0.0, float(cfg.get("relay_threshold") or 0.0))
+                    try:
+                        msg = _auto_relay_step(threshold)
+                        if msg:
+                            _daemon_log(msg)
+                            if msg.startswith("自动接力 →"):
+                                # 接力后延长冷却，等客户端重启并稳定
+                                next_auto_check = time.time() + max(1800.0, every * 120)
+                    except ToolError as e:
+                        _daemon_log("auto relay skipped: %s" % e.message)
+                        _save_relay_auto_state("skipped", e.message)
+                    except Exception as e:  # noqa: BLE001
+                        _daemon_log("auto relay error: %s: %s" % (type(e).__name__, e))
+                        _save_relay_auto_state("error", "%s: %s" % (type(e).__name__, e))
+                try:
+                    _travel_auto_tick(cfg, now=time.time(), startup=travel_login_tick)
                 except ToolError as e:
-                    _daemon_log("auto relay skipped: %s" % e.message)
-                    _save_relay_auto_state("skipped", e.message)
+                    _daemon_log("daily checkin/travel skipped: %s" % e.message)
                 except Exception as e:  # noqa: BLE001
-                    _daemon_log("auto relay error: %s: %s" % (type(e).__name__, e))
-                    _save_relay_auto_state("error", "%s: %s" % (type(e).__name__, e))
-            try:
-                _travel_auto_tick(cfg, now=time.time(), startup=travel_login_tick)
-            except ToolError as e:
-                _daemon_log("daily checkin/travel skipped: %s" % e.message)
+                    _daemon_log("daily checkin/travel error: %s: %s" % (type(e).__name__, e))
+                travel_login_tick = False
+                try:
+                    _share_auto_fill_queue_tick()
+                except Exception as e:  # noqa: BLE001
+                    _daemon_log("share auto fill tick error: %s: %s" % (type(e).__name__, e))
             except Exception as e:  # noqa: BLE001
-                _daemon_log("daily checkin/travel error: %s: %s" % (type(e).__name__, e))
-            travel_login_tick = False
-            try:
-                _share_auto_fill_queue_tick()
-            except Exception as e:  # noqa: BLE001
-                _daemon_log("share auto fill tick error: %s: %s" % (type(e).__name__, e))
-        except Exception as e:  # noqa: BLE001
-            _daemon_log("daemon loop error: %s: %s" % (type(e).__name__, e))
-        _daemon_write_heartbeat()
-        time.sleep(20)
+                _daemon_log("daemon loop error: %s: %s" % (type(e).__name__, e))
+            _daemon_write_heartbeat()
+            time.sleep(20)
+    finally:
+        stop_hb.set()
+        try:
+            pid_path = os.path.join(logs_dir(), "daemon.pid")
+            if os.path.isfile(pid_path):
+                with open(pid_path, "r", encoding="utf-8") as pf:
+                    txt = pf.read().strip()
+                if txt == str(os.getpid()):
+                    os.remove(pid_path)
+        except Exception:  # noqa: BLE001
+            pass
+        try:
+            lock.close()
+        except Exception:  # noqa: BLE001
+            pass
 
 
 # ---------------------------------------------------------------------------
@@ -11723,19 +12491,22 @@ def ui_state(days=7, force_refresh=False, skip_cache=False):
     if hit is not None:
         return hit
 
-    with _STATE_INFLIGHT_LOCK:
-        ev = _STATE_INFLIGHT.get(days)
-        if ev is None:
-            ev = threading.Event()
-            _STATE_INFLIGHT[days] = ev
-            leader = True
-        else:
-            leader = False
-    if not leader:
+    while True:
+        with _STATE_INFLIGHT_LOCK:
+            ev = _STATE_INFLIGHT.get(days)
+            if ev is None:
+                ev = threading.Event()
+                _STATE_INFLIGHT[days] = ev
+                leader = True
+            else:
+                leader = False
+        if leader:
+            break
         ev.wait(45.0)
         hit = _read_cache(bypass=False)
         if hit is not None:
             return hit
+        # leader 异常或超时未写缓存：回到竞选循环重新竞争成为 leader（防雪崩）
 
     try:
         data = _build_ui_state(days, force_remote=bool(force_refresh))
@@ -11755,11 +12526,10 @@ def ui_state(days=7, force_refresh=False, skip_cache=False):
                     _STATE_CACHE_BY_DAYS.pop(k, None)
         return data
     finally:
-        if leader:
-            with _STATE_INFLIGHT_LOCK:
-                if _STATE_INFLIGHT.get(days) is ev:
-                    del _STATE_INFLIGHT[days]
-            ev.set()
+        with _STATE_INFLIGHT_LOCK:
+            if _STATE_INFLIGHT.get(days) is ev:
+                _STATE_INFLIGHT.pop(days, None)
+        ev.set()
 
 
 def _overview_conv_pool(labels, recent_limit=500, top_per_uid=60):
@@ -12332,9 +13102,10 @@ def _ui_autostart_status():
 
 
 def _tr_arg_line(name, script_path, port):
+    sp = os.path.abspath(str(script_path or os.path.abspath(__file__)))
     if name == "WorkBuddyToolbox-Web":
-        return "serve --port %d --quiet" % port
-    return "daemon --silent --delay 45"
+        return '"%s" serve --port %d --quiet' % (sp, port)
+    return '"%s" daemon --silent --delay 45' % sp
 
 
 def _ui_autostart_set(payload):
@@ -12391,7 +13162,8 @@ def _ui_autostart_set(payload):
                             "message": "注册开机自启计划任务「%s」时执行异常：%s" % (name, short(e)),
                         }}
                     if rc != 0:
-                        detail = ((getattr(proc, "stderr", "") or "") or (getattr(proc, "stdout", "") or "")).strip()
+                        _raw_d = (getattr(proc, "stderr", "") or "") or (getattr(proc, "stdout", "") or "")
+                        detail = (_decode_console_bytes(_raw_d) if isinstance(_raw_d, bytes) else str(_raw_d)).strip()
                         _autostart_invalidate_cache()
                         _invalidate_state_cache()
                         return {"ok": False, "error": {
@@ -12399,10 +13171,16 @@ def _ui_autostart_set(payload):
                             "message": "注册开机自启计划任务「%s」失败：%s" % (name, short(detail, 160) or ("退出码 %s" % rc)),
                         }}
                     created_names.append(name)
-            targets = [t["name"] for t in tasks if t["exists"]]
+            targets = [t["name"] for t in tasks if t["exists"] and t["name"] in _AUTOSTART_CORE_TASKS]
             for n in created_names:
                 if n not in targets:
                     targets.append(n)
+            # 避免旧版 AutoCheckin 任务与核心 Daemon 重复触发签到：存在时 best-effort 禁用
+            if any(t.get("name") == "WorkBuddyToolbox-AutoCheckin" and t.get("exists") is True for t in tasks):
+                try:
+                    _schtasks(["/Change", "/TN", "WorkBuddyToolbox-AutoCheckin", "/DISABLE"])
+                except Exception:  # noqa: BLE001
+                    pass
         else:
             targets = [t["name"] for t in core_existing]
 
@@ -12419,7 +13197,8 @@ def _ui_autostart_set(payload):
                     "message": "%s开机自启时任务「%s」执行异常：%s" % ("开启" if enable else "关闭", name, short(e)),
                 }}
             if rc != 0:
-                detail = ((getattr(proc, "stderr", "") or "") or (getattr(proc, "stdout", "") or "")).strip()
+                _raw_d = (getattr(proc, "stderr", "") or "") or (getattr(proc, "stdout", "") or "")
+                detail = (_decode_console_bytes(_raw_d) if isinstance(_raw_d, bytes) else str(_raw_d)).strip()
                 _autostart_invalidate_cache()
                 _invalidate_state_cache()
                 return {"ok": False, "error": {
@@ -12441,6 +13220,26 @@ def _ui_autostart_set(payload):
         if (not enable) and fresh.get("enabled"):
             msg = "关闭指令已执行，但系统检测到自启任务仍处于启用状态，请稍后重试"
             return {"ok": False, "autostart": fresh, "error": {"code": "AUTOSTART_VERIFY_FAILED", "message": msg}}
+        if enable and fresh.get("enabled") is True:
+            # 深度校验：仅在明确拿到 XML 且含 Command/Arguments 标签时校验脚本路径（查询受限/被拦截时不误报）
+            for core_name in _AUTOSTART_CORE_TASKS:
+                try:
+                    px = _schtasks(["/Query", "/TN", core_name, "/XML"])
+                    if getattr(px, "returncode", 1) != 0:
+                        continue
+                    xout = getattr(px, "stdout", "") or ""
+                    if "<task" not in xout.lower():
+                        continue
+                    if "<arguments" not in xout.lower() and "<command" not in xout.lower():
+                        continue
+                    mc = re.search(r"<Command[^>]*>([\s\S]*?)</Command>", xout, re.IGNORECASE)
+                    ma = re.search(r"<Arguments[^>]*>([\s\S]*?)</Arguments>", xout, re.IGNORECASE)
+                    cmd_txt = (mc.group(1) if mc else "") + " " + (ma.group(1) if ma else "")
+                    if "wb_toolbox.py" not in cmd_txt.lower():
+                        msg = "开启后校验任务「%s」发现命令行缺少 wb_toolbox.py 脚本路径（Arguments 配置异常），请重试开启自启" % core_name
+                        return {"ok": False, "autostart": fresh, "error": {"code": "AUTOSTART_VERIFY_FAILED", "message": msg}}
+                except Exception:  # noqa: BLE001
+                    continue
         if enable and created_names:
             report = "已开启开机自启（已自动注册登录启动计划任务）"
         else:
@@ -12702,7 +13501,7 @@ def _ui_app_update_now(payload):
         return {"ok": False, "error": {"code": "UPDATE_BUSY", "message": "工具箱正在更新中，请勿重复点击，请稍候"}}
     _set_update_stage("precheck")
     try:
-        target_version = str(payload.get("target_version") or "").strip()
+        target_version = re.sub(r"^[vV](?=\d)", "", str(payload.get("target_version") or "").strip())
         if not re.match(r"^\d+\.\d+\.\d+$", target_version):
             return {"ok": False, "error": {"code": "BAD_REQUEST", "message": "目标版本号格式不正确（应为 x.y.z 格式）"}}
         if _ver_key(target_version) <= _ver_key(VERSION):
@@ -12717,7 +13516,7 @@ def _ui_app_update_now(payload):
             msg = e.message if isinstance(e, ToolError) else short(e)
             _ui_log("app_update_now remote check failed: %s" % msg)
             return {"ok": False, "error": {"code": "UPDATE_CHECK_FAILED", "message": "更新前在线核对远端版本失败：%s" % msg}}
-        remote_ver = str((info or {}).get("version") or "").strip()
+        remote_ver = re.sub(r"^[vV](?=\d)", "", str((info or {}).get("version") or "").strip())
         if not remote_ver or _ver_key(remote_ver) < _ver_key(target_version):
             return {"ok": False, "error": {
                 "code": "UPDATE_CHECK_FAILED",
@@ -12727,6 +13526,11 @@ def _ui_app_update_now(payload):
             return {"ok": False, "error": {
                 "code": "UPDATE_NOT_NEEDED",
                 "message": "远端最新版本 v%s 不高于当前版本 v%s，无需更新" % (remote_ver, VERSION),
+            }}
+        if remote_ver != target_version:
+            return {"ok": False, "error": {
+                "code": "UPDATE_VERSION_CHANGED",
+                "message": "远端最新版本已更新为 v%s，与你在弹窗确认的版本 v%s 不一致，请重新检查更新并确认新版本号" % (remote_ver, target_version),
             }}
         expected_sha = str((info or {}).get("sha") or "").strip()
         paths = _app_update_paths()
@@ -12752,7 +13556,7 @@ def _ui_app_update_now(payload):
                 pass
         res = upd.install_from_github(
             UPDATE_REPO_OWNER, UPDATE_REPO_NAME, UPDATE_BRANCH,
-            remote_ver, expected_sha,
+            target_version, expected_sha,
             paths["src_dir"], paths["plugins_root"], paths["marketplace_dir"], paths["backup_root"],
             gh_runner if has_gh else None,
             progress_cb=_set_update_stage,
@@ -12760,7 +13564,7 @@ def _ui_app_update_now(payload):
             layout=paths.get("layout") or "plugin",
             extra_dirs=paths.get("extra_dirs") or [],
         )
-        installed_ver = str(res.get("version") or remote_ver)
+        installed_ver = str(res.get("version") or target_version)
         try:
             _schedule_post_update_restart(
                 installed_ver, log_path=log_path,
@@ -12882,12 +13686,12 @@ def _ui_login_inproc(action, payload):
             except Exception:  # noqa: BLE001
                 pass
             return _login_env(rec, "LOGIN_STARTED", report)
-        login_id = str(payload.get("loginId") or "").strip()
+        login_id = str(payload.get("loginId") or payload.get("login_id") or "").strip()
         if not login_id or not re.match(r"^wb_[0-9a-f]{8,32}$", login_id):
             return {"ok": False, "error": {"code": "BAD_REQUEST", "message": "无效的登录请求编号"}}
         if action == "login_poll":
             rec = oauth_poll(login_id)
-            result = "LOGIN_DONE" if rec.get("completed") else "LOGIN_PENDING"
+            result = _oauth_result_label(rec)
             report = rec.get("report") if rec.get("report") else None
             if rec.get("completed") or rec.get("cancelled"):
                 try:
@@ -13068,6 +13872,37 @@ def ui_action(payload):
         except Exception as e:  # noqa: BLE001
             _ui_log("travel action error: %s: %s" % (type(e).__name__, e))
             return {"ok": False, "error": {"code": "TRAVEL_ERROR", "message": "旅行操作失败：%s" % short(e)}}
+        try:
+            if out.get("ok") and ctx and ctx.get("uid"):
+                st_t = load_travel_auto_state()
+                uid_t = str(ctx["uid"])
+                rec_t = st_t.setdefault("accounts", {}).setdefault(uid_t, {})
+                today_t = datetime.now().strftime("%Y-%m-%d")
+                if action == "travel_claim" and out.get("result") in ("TRAVEL_CLAIMED", "TRAVEL_IDLE"):
+                    if "pending" in rec_t:
+                        rec_t.pop("pending", None)
+                    rec_t["last_msg"] = out.get("report") or rec_t.get("last_msg") or ""
+                    rec_t["last_at"] = time.time()
+                    save_travel_auto_state(st_t)
+                elif action == "travel_depart" and out.get("result") in ("TRAVEL_DEPARTED", "TRAVEL_ALREADY", "TRAVEL_TRAVELING"):
+                    rec_t["departed_day"] = today_t
+                    rec_t["target"] = name or rec_t.get("target") or ""
+                    rec_t["last_at"] = time.time()
+                    if out.get("result") == "TRAVEL_DEPARTED":
+                        view_t = out.get("travel") if isinstance(out.get("travel"), dict) else {}
+                        if view_t.get("arrive_at") or view_t.get("depart_at"):
+                            rec_t["pending"] = {
+                                "claim_after": _travel_claim_after(view_t.get("arrive_at"), view_t.get("server_now"),
+                                                                   view_t.get("depart_at"), view_t.get("duration_hours")),
+                                "arrive_at": view_t.get("arrive_at") or 0,
+                                "name": rec_t.get("name") or name or uid_t[:8],
+                                "target": rec_t.get("target") or "",
+                                "set_at": time.time(),
+                            }
+                    rec_t["last_msg"] = out.get("report") or rec_t.get("last_msg") or ""
+                    save_travel_auto_state(st_t)
+        except Exception as e:  # noqa: BLE001
+            _switch_log("travel manual sync auto state failed: %s" % short(e))
         _invalidate_state_cache()
         return out
     if action == "bind":
@@ -13257,7 +14092,7 @@ def ui_action(payload):
         if to:
             argv += ["--to", to]
         th = payload.get("threshold")
-        if isinstance(th, (int, float)) and not isinstance(th, bool) and th >= 0:
+        if isinstance(th, (int, float)) and not isinstance(th, bool) and math.isfinite(th) and th >= 0:
             argv += ["--threshold", str(th)]
         ids = [str(x) for x in (payload.get("ids") or []) if str(x).strip()]
         want_all = payload.get("all") is True
@@ -13276,6 +14111,8 @@ def ui_action(payload):
             argv += ["--mode", mode]
         if payload.get("allow_unverified") is True:
             argv.append("--allow-unverified")
+        if payload.get("confirm_oauth_switch") is True:
+            argv.append("--confirm-oauth-switch")
         return _run_cli_json(argv)
     if action == "settings_save":
         return save_settings_payload(payload)
@@ -13297,7 +14134,10 @@ def ui_action(payload):
         if enable:
             for key, flag in (("threshold", "--threshold"), ("every", "--every")):
                 v = payload.get(key)
+                if v is not None and not (isinstance(v, (int, float)) and not isinstance(v, bool) and math.isfinite(v)):
+                    return {"ok": False, "error": {"code": "BAD_REQUEST", "message": "%s 必须是有限数值（不能为布尔、Infinity 或 NaN）" % key}}
                 if isinstance(v, (int, float)) and not isinstance(v, bool):
+                    v = max(0.0, min(1e7, float(v))) if key == "threshold" else max(1.0, min(1440.0, float(v)))
                     argv += [flag, str(v)]
         return _run_cli_json(argv)
     if action == "autostart":
@@ -13381,10 +14221,8 @@ def _ui_share_lane_action(action, payload):
             mark_ver = GUIDE_VERSION if (payload.get("mark_guide_done") is True or settings.get("mark_guide_done") is True) else None
             out = sh.apply_share_setup(
                 settings, tdir, _lineage(), load_config(), mark_guide_done_version=mark_ver)
-            cfg = load_config()
             patch = out.get("config_patch") if isinstance(out.get("config_patch"), dict) else {}
-            cfg.update(patch)
-            save_config(cfg)
+            _config_update(lambda raw: raw.update(patch))
             _invalidate_state_cache()
             cfg_now = load_config()
             return {
@@ -13422,22 +14260,28 @@ def _ui_share_lane_action(action, payload):
             out = sh.share_inherit_apply(
                 load_config(), tdir, _lineage(), target_uids,
                 contribute_own=contribute_own, fill_now=fill_now, active_uid=active_uid)
-            cfg = load_config()
-            if isinstance(out.get("config_patch"), dict):
-                cfg.update(out["config_patch"])
-            save_config(cfg)
+            patch = out.get("config_patch") if isinstance(out.get("config_patch"), dict) else {}
+            if patch:
+                _config_update(lambda raw: raw.update(patch))
             _invalidate_state_cache()
             cfg_now = load_config()
+            errs = out.get("errors") or []
             status = out.get("status") or sh.compute_share_status(cfg_now, tdir, _lineage(), active_uid=active_uid)
-            return {
-                "ok": True,
+            ret = {
+                "ok": out.get("ok") is True,
                 "report": out.get("report") or "",
                 "added_uids": out.get("added_uids") or [],
                 "copied": out.get("copied", 0),
                 "skipped": out.get("skipped", 0),
+                "errors": errs,
+                "incomplete_count": out.get("incomplete_count", len(errs)),
+                "fill_ok": out.get("ok") is True and not errs,
                 "status": status,
                 "config": cfg_now,
             }
+            if "error" in out:
+                ret["error"] = out.get("error")
+            return ret
         if action == "share_dismiss_hint":
             uids = payload.get("uids")
             if not isinstance(uids, list):
@@ -13527,6 +14371,7 @@ def _ui_handler_class():
 
     class Handler(BaseHTTPRequestHandler):
         server_version = "WBToolboxUI/" + VERSION
+        timeout = 20
 
         def log_message(self, fmt, *args):  # noqa: A003
             _ui_log("%s %s" % (self.address_string(), fmt % args))
@@ -13604,7 +14449,7 @@ def _ui_handler_class():
             self.send_header("X-Content-Type-Options", "nosniff")
             self.send_header("X-Frame-Options", "DENY")
             # 仅限制 frame-ancestors，不影响面板自身的内联脚本与样式
-            self.send_header("Content-Security-Policy", "frame-ancestors 'none'")
+            self.send_header("Content-Security-Policy", "frame-ancestors 'none'; object-src 'none'; base-uri 'self'")
             self.send_header("Referrer-Policy", "no-referrer")
             self.end_headers()
             if getattr(self, "_head_only", False):
@@ -13617,14 +14462,38 @@ def _ui_handler_class():
         def _json(self, code, obj):
             self._send(code, json.dumps(obj, ensure_ascii=False))
 
+        def _http_guard(self, fn):
+            import socket as _socket
+            try:
+                return fn()
+            except Exception as e:  # noqa: BLE001
+                try:
+                    if isinstance(e, (_socket.timeout, TimeoutError)):
+                        self._json(408, {"ok": False, "error": {"code": "REQUEST_TIMEOUT", "message": "请求读取超时"}})
+                    else:
+                        try:
+                            _ui_log("http handler error: %s: %s" % (type(e).__name__, short(e)))
+                        except Exception:  # noqa: BLE001
+                            pass
+                        self._json(500, {"ok": False, "error": {"code": "INTERNAL_ERROR", "message": "服务内部错误"}})
+                except Exception:  # noqa: BLE001
+                    pass
+            return None
+
         def do_HEAD(self):  # noqa: N802
             self._head_only = True
             try:
-                self.do_GET()
+                self._http_guard(self._do_GET_inner)
             finally:
                 self._head_only = False
 
         def do_GET(self):  # noqa: N802
+            return self._http_guard(self._do_GET_inner)
+
+        def do_POST(self):  # noqa: N802
+            return self._http_guard(self._do_POST_inner)
+
+        def _do_GET_inner(self):
             if not self._host_ok():
                 return self._json(403, {"ok": False, "error": {"code": "BAD_HOST", "message": "仅允许 127.0.0.1 访问"}})
             if (self.headers.get("Sec-Fetch-Dest") or "").lower() in ("iframe", "frame", "object", "embed"):
@@ -13739,6 +14608,10 @@ def _ui_handler_class():
                 except ValueError:
                     limit = 120
                 try:
+                    offset = max(0, int(_q("offset", "0") or 0))
+                except ValueError:
+                    offset = 0
+                try:
                     mod = _insights()
                     mod.ensure_index_async()
                     try:
@@ -13755,6 +14628,7 @@ def _ui_handler_class():
                         search=_q("search") or None,
                         sort=_q("sort", "recent") or "recent",
                         limit=limit,
+                        offset=offset,
                         account_labels=labels,
                         sid=_q("sid") or None,
                         start=_q("start") or None,
@@ -13862,7 +14736,7 @@ def _ui_handler_class():
                     return self._json(200, {"ok": False, "error": {"code": "TRAVEL_ERROR", "message": "读取旅行状态失败：%s" % short(e)}})
             return self._json(404, {"ok": False, "error": {"code": "NOT_FOUND", "message": "not found"}})
 
-        def do_POST(self):  # noqa: N802
+        def _do_POST_inner(self):
             if not self._host_ok():
                 return self._json(403, {"ok": False, "error": {"code": "BAD_HOST", "message": "仅允许 127.0.0.1 访问"}})
             if not self._origin_ok():
@@ -13952,12 +14826,39 @@ def cmd_serve(args):
     return 0
 
 
+def _pid_is_toolbox_python(pid):
+    """PID 复用防护：仅确认进程可执行文件为 python.exe / pythonw.exe（Windows），查询失败或非 Windows 保守返回 False。"""
+    try:
+        pid_i = int(pid)
+        if pid_i <= 0 or os.name != "nt":
+            return False
+        import ctypes
+        from ctypes import wintypes
+        k32 = ctypes.WinDLL("kernel32", use_last_error=True)
+        h = k32.OpenProcess(0x1000, False, pid_i)  # PROCESS_QUERY_LIMITED_INFORMATION
+        if not h:
+            return False
+        try:
+            buf = ctypes.create_unicode_buffer(1024)
+            sz = wintypes.DWORD(len(buf))
+            if not k32.QueryFullProcessImageNameW(h, 0, buf, ctypes.byref(sz)):
+                return False
+            exe = buf.value
+        finally:
+            k32.CloseHandle(h)
+        base = os.path.basename(str(exe or "")).lower()
+        return base in ("python.exe", "pythonw.exe")
+    except Exception:  # noqa: BLE001
+        return False
+
+
 def _ui_stop_running():
     info = read_json(_ui_proc_path(), None)
-    pids = []
+    bare_pids = []
+    healthy_pids = []
     if isinstance(info, dict) and info.get("pid"):
-        pids.append(info.get("pid"))
-    # 以端口上实际应答的服务为准（防止 ui.json 与监听进程不一致导致停不掉）
+        bare_pids.append(info.get("pid"))
+    # 以端口上实际应答的服务为准（健康探测背书的 PID 可信；ui.json 裸 PID 需校验 python 身份防 PID 复用误杀）
     try:
         port = int(info.get("port") or UI_DEFAULT_PORT) if isinstance(info, dict) else UI_DEFAULT_PORT
     except (TypeError, ValueError):
@@ -13967,9 +14868,14 @@ def _ui_stop_running():
             with urllib.request.urlopen(_ui_url(probe_port) + "api/health", timeout=0.8) as r:
                 obj = json.loads(r.read().decode("utf-8", "replace"))
             if isinstance(obj, dict) and obj.get("app") == "workbuddy-toolbox-ui" and obj.get("pid"):
-                pids.append(obj.get("pid"))
+                if obj.get("pid") not in healthy_pids:
+                    healthy_pids.append(obj.get("pid"))
         except Exception:  # noqa: BLE001
             pass
+    pids = list(healthy_pids)
+    for bp in bare_pids:
+        if bp not in pids and _pid_is_toolbox_python(bp):
+            pids.append(bp)
     stopped = False
     for pid in pids:
         if pid and _pid_alive(pid):
@@ -14335,6 +15241,18 @@ def _ui_batch_retry_switch(payload):
     if not entry:
         return {"ok": False, "error": {"code": "ACCOUNT_NOT_BOUND", "message": "该批次的目标账号未绑定登录态，无法自动切换"}}
     target_uid = str(entry["uid"])
+    confirm_oauth = payload.get("confirm_oauth_switch") is True
+    if entry.get("auth_source") == "external_oauth" and not confirm_oauth:
+        msg = ("「%s」的登录凭据来自工具箱网页 OAuth 授权，切入 WorkBuddy 后首次刷新令牌可能被服务端拒绝"
+               "（401 / 12153）。如已知悉风险仍要继续，请勾选确认后重新发起。" % (entry.get("name") or entry.get("uid")))
+        return {
+            "ok": False, "result": "OAUTH_SWITCH_CONFIRM_REQUIRED", "oauth_risk": True,
+            "error": {"code": "OAUTH_SWITCH_CONFIRM_REQUIRED", "message": msg}, "report": msg,
+        }
+    try:
+        _check_switch_not_busy()
+    except ToolError as e:
+        return e.to_dict()
     allow_unverified = bool(payload.get("allow_unverified"))
     try:
         retry_probe = _probe_target_before_switch(target_uid, entry["name"], allow_unverified=allow_unverified,
@@ -14352,7 +15270,8 @@ def _ui_batch_retry_switch(payload):
     })
     try:
         _spawn_switch_worker(entry["name"], 2.0, launch=True, op_id=new_op_id, follow_groups=False,
-                             allow_unverified=allow_unverified, precheck_sha=retry_precheck_sha)
+                             allow_unverified=allow_unverified, precheck_sha=retry_precheck_sha,
+                             confirm_oauth_switch=confirm_oauth)
     except Exception as e:  # noqa: BLE001
         msg = "启动切换进程失败：%s" % short(e)
         switch_state_set(new_op_id, "failed", ok=False, code="SWITCH_SPAWN_FAILED", message=msg)
@@ -14481,21 +15400,33 @@ def cmd_titles(args):
         spec = _titles_spec_from_args(args)
         edits = _titles_load_json_arg(getattr(args, "edits_json", ""), getattr(args, "edits_file", ""), None)
         if edits is not None:
+            if not isinstance(edits, list) or any(not isinstance(e, dict) or not e.get("sid") for e in edits):
+                raise ToolError("BAD_JSON", "edits 必须是 [{sid, ...}] 数组")
             spec["edits"] = edits
+        if "edits" in spec and spec["edits"] is not None:
+            sp_ed = spec["edits"]
+            if not isinstance(sp_ed, list) or any(not isinstance(e, dict) or not e.get("sid") for e in sp_ed):
+                raise ToolError("BAD_JSON", "edits 必须是 [{sid, ...}] 数组")
         out = t.create_plan(spec)
     elif act == "draft":
-        drafts = _titles_load_json_arg(getattr(args, "drafts_json", ""), getattr(args, "drafts_file", ""), [])
-        out = t.draft_plan(args.plan_id, drafts if isinstance(drafts, list) else [])
+        drafts = _titles_load_json_arg(getattr(args, "drafts_json", ""), getattr(args, "drafts_file", ""), None)
+        if not isinstance(drafts, list) or not drafts:
+            raise ToolError("BAD_JSON", "drafts 参数必须是非空 JSON 数组")
+        out = t.draft_plan(args.plan_id, drafts)
     elif act == "apply":
         edits = _titles_load_json_arg(getattr(args, "edits_json", ""), getattr(args, "edits_file", ""), None)
+        if edits is not None and (not isinstance(edits, list) or any(not isinstance(e, dict) or not e.get("sid") for e in edits)):
+            raise ToolError("BAD_JSON", "edits 必须是 [{sid, ...}] 数组")
         out = t.apply_plan(
             args.plan_id, via=args.via, edits=edits,
-            selected_sids=args.selected_sids, confirmed=bool(args.confirmed),
+            selected_sids=args.selected_sids, confirmed=bool(getattr(args, "confirmed", False)),
             allow_while_client_running=bool(args.allow_while_client_running),
         )
     elif act == "record":
-        results = _titles_load_json_arg(getattr(args, "results_json", ""), getattr(args, "results_file", ""), [])
-        out = t.record_results(args.plan_id, results if isinstance(results, list) else [], phase=args.phase)
+        results = _titles_load_json_arg(getattr(args, "results_json", ""), getattr(args, "results_file", ""), None)
+        if not isinstance(results, list) or not results:
+            raise ToolError("BAD_JSON", "results 参数必须是非空 JSON 数组")
+        out = t.record_results(args.plan_id, results, phase=args.phase)
     elif act == "status":
         out = t.get_plan(args.plan_id)
     elif act == "batches":
@@ -14504,7 +15435,7 @@ def cmd_titles(args):
         dry_run = True if (args.dry_run or not args.execute) else False
         out = t.rollback_plan(
             args.batch_id, via=args.via, dry_run=dry_run,
-            confirmed=bool(args.confirmed or (args.execute and args.via != "sqlite" and not args.dry_run)),
+            confirmed=bool(getattr(args, "confirmed", False) or (args.execute and not dry_run)),
             allow_while_client_running=bool(args.allow_while_client_running),
         )
     elif act == "sync-replicas":
@@ -14559,18 +15490,13 @@ def _cmd_titles_extra(act, args):
             current_id = ""
             if bool(getattr(args, "set_default", False)) and not as_new:
                 current_id = str(pol.get("id") or "")
-            out = _titles_ui_action("titles_policy_save", {
+            # 单次 save_policy 原子写盘完成（as_new + set_default 由模块内同一把 _STATE_LOCK 落盘），避免两次调用中途失败留孤儿策略
+            return _titles_ui_action("titles_policy_save", {
                 "policy": pol,
                 "as_new": as_new,
+                "set_default": bool(getattr(args, "set_default", False)),
                 "current_id": current_id,
             })
-            if (out.get("ok") and bool(getattr(args, "set_default", False))
-                    and isinstance(out.get("policy"), dict) and out["policy"].get("id")):
-                new_id = str(out["policy"]["id"])
-                return _titles_ui_action("titles_policy_save", {
-                    "policy": out["policy"], "as_new": False, "current_id": new_id,
-                })
-            return out
         if act == "auto":
             sub = getattr(args, "auto_action", "") or "status"
             if sub == "status":
@@ -14602,11 +15528,15 @@ def cmd_share(args):
             payload = {"action": "share_setup_preview", "settings": settings}
         elif act == "apply":
             _require_yes(args, "应用共享配置")
-            settings = _titles_load_json_arg(
-                getattr(args, "settings_json", ""), getattr(args, "settings_file", ""), {}
-            )
-            if not isinstance(settings, dict):
-                raise ToolError("BAD_SPEC", "settings 必须是 JSON 对象")
+            sj = str(getattr(args, "settings_json", "") or "").strip()
+            sf = str(getattr(args, "settings_file", "") or "").strip()
+            if (sj and sf) or (not sj and not sf):
+                raise ToolError("BAD_REQUEST", "share apply 必须二选一显式提供 --settings-json 或 --settings-file（非空 JSON 对象），不允许同时提供或缺省")
+            settings = _titles_load_json_arg(sj, sf, None)
+            if not isinstance(settings, dict) or not settings:
+                raise ToolError("BAD_REQUEST", "share apply 的 settings 必须是非空 JSON 对象")
+            if settings.get("scope_mode") not in ("all", "custom", "none"):
+                raise ToolError("BAD_REQUEST", "share apply 必须显式指定合法的 scope_mode（all/custom/none），不允许默认按全部共享处理")
             payload = {
                 "action": "share_setup_apply",
                 "settings": settings,
@@ -14647,8 +15577,13 @@ def cmd_share(args):
     return emit(out, 0 if ok else 1)
 
 
+class _WbtArgumentParser(argparse.ArgumentParser):
+    def error(self, message):
+        raise ToolError("BAD_REQUEST", "参数错误：%s" % message)
+
+
 def build_parser():
-    parser = argparse.ArgumentParser(prog="wb_toolbox", description="WorkBuddy 工具箱")
+    parser = _WbtArgumentParser(prog="wb_toolbox", description="WorkBuddy 工具箱")
     sub = parser.add_subparsers(dest="command")
 
     p = sub.add_parser("doctor", help="环境与链路自检")
@@ -14684,7 +15619,7 @@ def build_parser():
     p.add_argument("--time", dest="time", help="auto 模式下设置每天自动执行时间（HH:MM，如 08:00）")
 
     p = sub.add_parser("search", help="对话全文检索（跨全部账号，关键词检索用户/助手正文；供 AI 语义筛选汇总）")
-    p.add_argument("query", nargs="+", help="关键词；空白分隔=同时包含，--any=任一包含")
+    p.add_argument("query", nargs="*", help="关键词；空白分隔=同时包含，--any=任一包含")
     p.add_argument("--account", help="只查指定绑定账号；缺省查全部账号")
     p.add_argument("--uid", help="只查指定账号 uid；缺省查全部账号")
     p.add_argument("--days", type=int, default=0, help="近 N 天；0=全部日期（默认）")
@@ -14747,15 +15682,16 @@ def build_parser():
     mg.add_argument("--to", required=True, help="目标绑定账号名")
     mg.add_argument("--from", dest="from_account", help="来源绑定账号名；缺省为当前登录账号")
     mg.add_argument("--from-uid", dest="from_uid", help="来源账号 uid；可指向本机任意留有会话的账号（含未绑定）")
-    mg.add_argument("--all", action="store_true", help="迁移全部本地未删除对话")
-    mg.add_argument("--ids", nargs="+", help="只迁移指定对话（会话 id 或 sessions list 的序号）")
+    mg_grp = mg.add_mutually_exclusive_group()
+    mg_grp.add_argument("--all", action="store_true", help="迁移全部本地未删除对话（与 --ids 互斥）")
+    mg_grp.add_argument("--ids", nargs="+", help="只迁移指定对话（会话 id 或 sessions list 的序号；与 --all 互斥）")
     mg.add_argument("--with-spaces", action="store_true", help="独占空间随对话一起迁移（同名空间合并）")
     mg.add_argument("--with-memory", action="store_true", help="合并长期记忆（追加去重）")
     mg.add_argument("--with-connectors", action="store_true", help="合并连接器配置（深度合并，保留目标已有项）")
     mg.add_argument("--with-automations", action="store_true", help="自动化任务归属一并迁移")
-    mg.add_argument("--reset-cloud-mapping", action="store_true", help="重置所选对话的云端同步映射（换账号后可跨设备同步）")
-    mg.add_argument("--full", action="store_true", help="完整迁移：空间 + 记忆 + 连接器 + 自动化归属 + 云端映射")
-    mg.add_argument("--mode", choices=["move", "copy"], default="move", help="move=移动归属（源不再显示，默认）；copy=复制副本（源保留，生成新会话ID）")
+    mg.add_argument("--reset-cloud-mapping", action="store_true", help="重置所选对话的云端同步映射（move 模式含云端映射对话必须显式加此参数或 --full 才执行，否则被 E3 守卫拦截）")
+    mg.add_argument("--full", action="store_true", help="完整迁移：空间 + 记忆 + 连接器 + 自动化归属 + 云端映射（同时确认重置映射）")
+    mg.add_argument("--mode", choices=["move", "copy"], default="move", help="move=移动归属（源不再显示，默认；含云端映射时需加 --reset-cloud-mapping）；copy=复制副本（源保留，生成新会话ID）")
     mg.add_argument("--dry-run", action="store_true", help="仅预览，不写入")
     rb = ssub.add_parser("rollback", help="回滚最近一次（或指定）迁移")
     rb.add_argument("--manifest", help="迁移记录路径；缺省取最近一次未回滚的")
@@ -14780,6 +15716,7 @@ def build_parser():
     rn.add_argument("--follow-groups", dest="follow_groups", action="store_true", default=None, help="合并开启「积分接力跟随」的分组会话")
     rn.add_argument("--no-follow-groups", dest="follow_groups", action="store_false", help="不合并分组，仅交接显式指定的会话")
     rn.add_argument("--allow-unverified", action="store_true", help="目标令牌预检结果不明（网络不可达）时仍继续")
+    rn.add_argument("--confirm-oauth-switch", action="store_true", help="目标为网页 OAuth 快照时确认知悉首刷风险并继续")
     ra = rsub.add_parser("auto", help="自动接力：守护进程定时检查余额并自动交接")
     ra.add_argument("state", choices=["on", "off", "status"])
     ra.add_argument("--threshold", type=float, help="余额阈值（分），默认 30")
@@ -14850,7 +15787,7 @@ def build_parser():
 
     p_apply = tsub.add_parser("apply", help="执行改名（prepare=生成官方工具参数；sqlite=本地受控直写）")
     p_apply.add_argument("--plan-id", dest="plan_id", required=True)
-    p_apply.add_argument("--via", choices=["prepare", "sqlite"], default="prepare")
+    p_apply.add_argument("--via", default="prepare", help="写回方式：prepare（默认）或 sqlite；非法值由后端返回 INVALID_VIA")
     p_apply.add_argument("--edits-json", dest="edits_json", default="")
     p_apply.add_argument("--edits-file", dest="edits_file", default="")
     p_apply.add_argument("--selected-sids", dest="selected_sids", nargs="+", default=None)
@@ -14871,7 +15808,7 @@ def build_parser():
 
     p_rb = tsub.add_parser("rollback", help="回滚改名（默认只预演 dry-run，加 --execute 才真正执行）")
     p_rb.add_argument("--batch-id", dest="batch_id", required=True)
-    p_rb.add_argument("--via", choices=["prepare-mcp", "sqlite"], default="prepare-mcp")
+    p_rb.add_argument("--via", default="prepare-mcp", help="回滚方式：prepare-mcp（默认）或 sqlite；非法值由后端返回 INVALID_VIA")
     p_rb.add_argument("--dry-run", action="store_true", help="只预演（默认即为预演）")
     p_rb.add_argument("--execute", action="store_true", help="真正执行回滚（仍需配合 --confirmed 用于 sqlite）")
     p_rb.add_argument("--confirmed", action="store_true")
@@ -14907,8 +15844,9 @@ def build_parser():
     s_prev.add_argument("--settings-json", dest="settings_json", default="", help="settings JSON 对象字符串")
     s_prev.add_argument("--settings-file", dest="settings_file", default="", help="从文件读取 settings JSON")
     s_app = ssub.add_parser("apply", help="应用共享圈配置（写操作，需用户确认后加 --yes）")
-    s_app.add_argument("--settings-json", dest="settings_json", default="", help="settings JSON 对象字符串")
-    s_app.add_argument("--settings-file", dest="settings_file", default="", help="从文件读取 settings JSON")
+    s_app_grp = s_app.add_mutually_exclusive_group()
+    s_app_grp.add_argument("--settings-json", dest="settings_json", default="", help="settings JSON 对象字符串（与 --settings-file 二选一）")
+    s_app_grp.add_argument("--settings-file", dest="settings_file", default="", help="从文件读取 settings JSON（与 --settings-json 二选一）")
     s_app.add_argument("--habits-json", dest="habits_json", default="", help="可选习惯开关 habits JSON 对象")
     s_app.add_argument("--habits-file", dest="habits_file", default="", help="从文件读取 habits JSON")
     s_app.add_argument("--mark-guide-done", dest="mark_guide_done", action="store_true", help="标记新手引导已完成")
@@ -14962,6 +15900,7 @@ def build_parser():
     w.add_argument("--follow-group-ids", default="")
     w.add_argument("--lane-plan", dest="lane_plan_json", default="")
     w.add_argument("--precheck-sha", default="")
+    w.add_argument("--confirm-oauth-switch", action="store_true")
     _dw = sub.add_parser("_decrypt-worker", help=argparse.SUPPRESS)
     _dw.add_argument("out", nargs="?")
     return parser
@@ -14973,7 +15912,10 @@ def main(argv=None):
     except Exception:
         pass
     parser = build_parser()
-    args = parser.parse_args(argv)
+    try:
+        args = parser.parse_args(argv)
+    except ToolError as e:
+        return emit(e.to_dict(), 1)
     if not args.command:
         parser.print_help()
         return 2
@@ -15015,7 +15957,8 @@ def main(argv=None):
                               follow_groups=bool(getattr(args, "follow_groups", False)),
                               follow_group_ids=([x for x in (getattr(args, "follow_group_ids", "") or "").split(",") if x] or None),
                               lane_plan=lane_plan,
-                              precheck_sha=getattr(args, "precheck_sha", "") or None)
+                              precheck_sha=getattr(args, "precheck_sha", "") or None,
+                              confirm_oauth_switch=bool(getattr(args, "confirm_oauth_switch", False)))
     try:
         if args.command == "doctor":
             return cmd_doctor(args)
@@ -15048,8 +15991,7 @@ def main(argv=None):
                 return cmd_accounts_login(args)
             if args.accounts_action == "remove":
                 return cmd_accounts_remove(args)
-            parser.parse_args(["accounts", "-h"])
-            return 2
+            raise ToolError("BAD_ACTION", "accounts 需要指定子命令（如 list/status/switch/login 等，运行 accounts --help 查看）")
         if args.command == "sessions":
             if args.sessions_action == "list":
                 return cmd_sessions_list(args)
@@ -15057,8 +15999,7 @@ def main(argv=None):
                 return cmd_sessions_migrate(args)
             if args.sessions_action == "rollback":
                 return cmd_sessions_rollback(args)
-            parser.parse_args(["sessions", "-h"])
-            return 2
+            raise ToolError("BAD_ACTION", "sessions 需要指定子命令（如 list/migrate/rollback，运行 sessions --help 查看）")
         if args.command == "groups":
             return cmd_groups(args)
         if args.command == "lineage":
@@ -15079,8 +16020,7 @@ def main(argv=None):
                 return cmd_relay_now(args)
             if act == "auto":
                 return cmd_relay_auto(args)
-            parser.parse_args(["relay", "-h"])
-            return 2
+            raise ToolError("BAD_ACTION", "relay 需要指定子命令（plan/now/auto）")
         if args.command == "autostart":
             return cmd_autostart(args)
         if args.command == "daemon":
@@ -15094,7 +16034,7 @@ def main(argv=None):
     except KeyboardInterrupt:
         return 130
     except Exception as e:  # noqa: BLE001
-        return emit({"ok": False, "error": {"code": "UNEXPECTED", "message": "%s: %s" % (type(e).__name__, e)}}, 1)
+        return emit({"ok": False, "error": {"code": "UNEXPECTED", "message": short("%s: %s" % (type(e).__name__, e), 300)}}, 1)
     return 2
 
 

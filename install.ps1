@@ -82,7 +82,7 @@ $SkillFolderName = 'workbuddy-toolbox'
 $SrcSkillDir = Join-Path $RepoRoot "skills\$SkillFolderName"
 $SrcMain = Join-Path $SrcSkillDir 'scripts\wb_toolbox.py'
 
-if (-not (Test-Path -LiteralPath $SrcMain)) {
+if (-not $Uninstall -and -not (Test-Path -LiteralPath $SrcMain)) {
     throw "找不到 $SrcMain。请在克隆下来的仓库根目录运行 install.ps1。"
 }
 
@@ -186,16 +186,129 @@ function Register-LogonTask {
 function Stop-ToolboxProcesses {
     param([string]$ScriptPath)
     $count = 0
+    if ([string]::IsNullOrWhiteSpace($ScriptPath)) { return 0 }
     try {
-        $procs = Get-CimInstance Win32_Process -Filter "Name = 'pythonw.exe' OR Name = 'python.exe'" -ErrorAction SilentlyContinue
+        $procs = @(Get-CimInstance Win32_Process -Filter "Name = 'pythonw.exe' OR Name = 'python.exe'" -ErrorAction SilentlyContinue)
         foreach ($p in $procs) {
-            if ($p.CommandLine -and $p.CommandLine.IndexOf($ScriptPath, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
+            if ($null -ne $p -and $p.CommandLine -and $p.CommandLine.IndexOf($ScriptPath, [System.StringComparison]::OrdinalIgnoreCase) -ge 0) {
                 Stop-Process -Id $p.ProcessId -Force -ErrorAction SilentlyContinue
                 $count++
             }
         }
-    } catch { }
+    } catch {
+        Write-Host "查询或停止工具箱进程时跳过部分项（$($_.Exception.Message)）。" -ForegroundColor Yellow
+    }
     return $count
+}
+
+function Write-JsonNoBomAtomic {
+    param([Parameter(Mandatory = $true)][string]$Path, [Parameter(Mandatory = $true)]$Data)
+    $dir = Split-Path -Parent $Path
+    if ($dir -and -not (Test-Path -LiteralPath $dir)) {
+        New-Item -ItemType Directory -Force -Path $dir | Out-Null
+    }
+    $json = $Data | ConvertTo-Json -Depth 32
+    $tmp = "$Path.tmp-$PID"
+    try {
+        [System.IO.File]::WriteAllText($tmp, $json, (New-Object System.Text.UTF8Encoding($false)))
+        Move-Item -LiteralPath $tmp -Destination $Path -Force
+    } finally {
+        if (Test-Path -LiteralPath $tmp) {
+            Remove-Item -LiteralPath $tmp -Force -ErrorAction SilentlyContinue
+        }
+    }
+}
+
+# 纯校验函数：只判断目录是否为可安全卸载的工具箱目录，绝不执行任何删除操作。
+function Test-SafeToolboxUninstallDir {
+    param(
+        [Parameter(Mandatory = $true)][string]$Path,
+        [Parameter(Mandatory = $true)][ValidateSet('plugin', 'standalone')][string]$Kind
+    )
+    if ([string]::IsNullOrWhiteSpace($Path)) {
+        Write-Host '拒绝删除：目标路径为空。' -ForegroundColor Yellow
+        return $false
+    }
+    if (-not (Test-Path -LiteralPath $Path -PathType Container)) {
+        Write-Host "拒绝删除：目标目录不存在或不是目录：$Path" -ForegroundColor Yellow
+        return $false
+    }
+    try {
+        $full = [System.IO.Path]::GetFullPath($Path).TrimEnd('\')
+    } catch {
+        Write-Host "拒绝删除：路径无法规范化（$Path）。" -ForegroundColor Yellow
+        return $false
+    }
+
+    # a) 盘符根目录、用户配置目录与系统目录一律拒绝
+    if ($full.Length -le 3 -or $full -match '^[A-Za-z]:$') {
+        Write-Host "拒绝删除盘符根目录：$full" -ForegroundColor Yellow
+        return $false
+    }
+    $protectedPaths = @($env:USERPROFILE, $env:APPDATA, $env:LOCALAPPDATA, $env:windir, $env:ProgramData)
+    foreach ($prot in $protectedPaths) {
+        if (-not [string]::IsNullOrWhiteSpace($prot)) {
+            try {
+                $protFull = [System.IO.Path]::GetFullPath($prot).TrimEnd('\')
+                if ($full -ieq $protFull) {
+                    Write-Host "拒绝删除受保护系统/用户目录：$full" -ForegroundColor Yellow
+                    return $false
+                }
+            } catch { }
+        }
+    }
+
+    # b) 不能是 $RepoRoot / $PSScriptRoot / $PWD 本身或它们的祖先目录
+    $targetWithSep = $full + '\'
+    $basePaths = @($RepoRoot, $PSScriptRoot, $PWD.Path)
+    foreach ($b in $basePaths) {
+        if ([string]::IsNullOrWhiteSpace($b)) { continue }
+        try {
+            $bFull = [System.IO.Path]::GetFullPath($b).TrimEnd('\')
+        } catch { continue }
+        $bWithSep = $bFull + '\'
+        if ($bWithSep.StartsWith($targetWithSep, [System.StringComparison]::OrdinalIgnoreCase)) {
+            Write-Host "拒绝删除仓库/脚本/当前工作目录本身或其上级目录：$full（基准：$bFull）" -ForegroundColor Yellow
+            return $false
+        }
+    }
+
+    # c) 身份标记校验：必须确实是 workbuddy-toolbox 的安装目录
+    if ($Kind -eq 'plugin') {
+        $marker = Join-Path $full '.codebuddy-plugin\plugin.json'
+        if (-not (Test-Path -LiteralPath $marker -PathType Leaf)) {
+            Write-Host "目录内未找到 workbuddy-toolbox 插件标识文件，为避免误删已跳过删除该目录：$full" -ForegroundColor Yellow
+            return $false
+        }
+        try {
+            $pj = Get-Content -LiteralPath $marker -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
+        } catch {
+            Write-Host "目录内未找到 workbuddy-toolbox 插件标识文件（plugin.json 解析失败），为避免误删已跳过删除该目录：$full" -ForegroundColor Yellow
+            return $false
+        }
+        if ($null -eq $pj -or $pj.name -ne 'workbuddy-toolbox') {
+            Write-Host "目录内未找到 workbuddy-toolbox 插件标识文件（name 不是 workbuddy-toolbox），为避免误删已跳过删除该目录：$full" -ForegroundColor Yellow
+            return $false
+        }
+    } else {
+        $marker = Join-Path $full 'scripts\wb_toolbox.py'
+        if (-not (Test-Path -LiteralPath $marker -PathType Leaf)) {
+            Write-Host "跳过删除 ${full}：它看起来不是工具箱的安装目录（没有 scripts\wb_toolbox.py）。" -ForegroundColor Yellow
+            return $false
+        }
+        try {
+            $head = (Get-Content -LiteralPath $marker -TotalCount 200 -Encoding UTF8) -join "`n"
+            if ($head.IndexOf('WorkBuddy', [System.StringComparison]::OrdinalIgnoreCase) -lt 0 -and
+                $head.IndexOf('wb_toolbox', [System.StringComparison]::OrdinalIgnoreCase) -lt 0) {
+                Write-Host "跳过删除 ${full}：scripts\wb_toolbox.py 内容不含工具箱标识，为避免误删已跳过。" -ForegroundColor Yellow
+                return $false
+            }
+        } catch {
+            Write-Host "读取 ${marker} 失败，为避免误删已跳过：$($_.Exception.Message)" -ForegroundColor Yellow
+            return $false
+        }
+    }
+    return $true
 }
 
 # ---------------------------------------------------------------------------
@@ -203,23 +316,25 @@ function Stop-ToolboxProcesses {
 # ---------------------------------------------------------------------------
 if ($Uninstall) {
     $removed = @()
+    $skippedUnsafe = @()
 
     foreach ($suffix in @('Web', 'Daemon')) {
         $taskName = "$TaskPrefix-$suffix"
         $task = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
         if ($task) {
             Stop-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
-            Unregister-ScheduledTask -TaskName $taskName -Confirm:$false
+            Unregister-ScheduledTask -TaskName $taskName -Confirm:$false -ErrorAction SilentlyContinue
             $removed += "计划任务 $taskName"
         }
     }
 
     if ($WantStandalone -and (Test-Path -LiteralPath $TargetDir)) {
         $targetMain = Join-Path $TargetDir 'scripts\wb_toolbox.py'
-        if (-not (Test-Path -LiteralPath $targetMain)) {
-            Write-Host "跳过删除 ${TargetDir}：它看起来不是工具箱的安装目录（没有 scripts\wb_toolbox.py）。" -ForegroundColor Yellow
-        } elseif (Test-SamePath $TargetDir $RepoRoot) {
+        if (Test-SamePath $TargetDir $RepoRoot) {
             Write-Host "跳过删除 ${TargetDir}：这就是当前仓库目录。" -ForegroundColor Yellow
+            $skippedUnsafe += "${TargetDir}（仓库目录）"
+        } elseif (-not (Test-SafeToolboxUninstallDir -Path $TargetDir -Kind 'standalone')) {
+            $skippedUnsafe += "${TargetDir}（安全保护未通过）"
         } else {
             $n = Stop-ToolboxProcesses -ScriptPath $targetMain
             if ($n -gt 0) { $removed += "进程 $n 个" }
@@ -232,17 +347,20 @@ if ($Uninstall) {
         if (Test-SamePath $PluginDest $RepoRoot) {
             Write-Host "插件目录就是当前仓库目录，未删除：$PluginDest" -ForegroundColor Yellow
             Write-Host '请在 WorkBuddy 客户端里移除插件，或手动删除该目录。'
+            $skippedUnsafe += "${PluginDest}（仓库目录）"
+        } elseif (-not (Test-SafeToolboxUninstallDir -Path $PluginDest -Kind 'plugin')) {
+            $skippedUnsafe += "${PluginDest}（安全保护未通过）"
         } else {
             $pluginMainToStop = Join-Path $PluginDest 'skills\workbuddy-toolbox\scripts\wb_toolbox.py'
             $stoppedN = Stop-ToolboxProcesses -ScriptPath $pluginMainToStop
             if ($stoppedN -gt 0) { $removed += "插件服务进程 $stoppedN 个" }
 
-            # 同步清理 installed_plugins.json / marketplace.json 中指向被删插件目录的引用，避免留下悬空安装记录
+            # 同步清理 installed_plugins.json / marketplace.json 中指向被删插件目录的引用（仅清理指向该目录的记录）
             $pluginsRootDir = Split-Path -Parent (Split-Path -Parent $PluginMarketDir)
             $ipPath = Join-Path $pluginsRootDir 'installed_plugins.json'
             if (Test-Path -LiteralPath $ipPath) {
                 try {
-                    $ipObj = Get-Content -LiteralPath $ipPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                    $ipObj = Get-Content -LiteralPath $ipPath -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
                     $key = 'workbuddy-toolbox@workbuddy-plugins-local'
                     if ($ipObj.plugins -and $ipObj.plugins.PSObject.Properties[$key]) {
                         $entries = @($ipObj.plugins.$key)
@@ -252,13 +370,16 @@ if ($Uninstall) {
                             $pf = [System.IO.Path]::GetFullPath($p)
                             return ($pf -ne $PluginDest -and -not $pf.StartsWith($PluginDest + '\', [System.StringComparison]::OrdinalIgnoreCase))
                         })
-                        if ($keep.Count -eq 0) {
-                            $ipObj.plugins.PSObject.Properties.Remove($key)
-                        } else {
-                            $ipObj.plugins.$key = $keep
+                        if ($keep.Count -ne $entries.Count) {
+                            Copy-Item -LiteralPath $ipPath -Destination "$ipPath.bak-uninstall" -Force -ErrorAction SilentlyContinue
+                            if ($keep.Count -eq 0) {
+                                $ipObj.plugins.PSObject.Properties.Remove($key)
+                            } else {
+                                $ipObj.plugins.$key = $keep
+                            }
+                            Write-JsonNoBomAtomic -Path $ipPath -Data $ipObj
+                            $removed += 'installed_plugins.json 引用'
                         }
-                        $ipObj | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $ipPath -Encoding UTF8
-                        $removed += 'installed_plugins.json 引用'
                     }
                 } catch {
                     Write-Host "清理 installed_plugins.json 失败（已跳过）：$($_.Exception.Message)" -ForegroundColor Yellow
@@ -267,14 +388,17 @@ if ($Uninstall) {
             $mkPath = Join-Path $PluginMarketDir '.codebuddy-plugin\marketplace.json'
             if (Test-Path -LiteralPath $mkPath) {
                 try {
-                    $mkObj = Get-Content -LiteralPath $mkPath -Raw -Encoding UTF8 | ConvertFrom-Json
+                    $mkObj = Get-Content -LiteralPath $mkPath -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
                     if ($mkObj.plugins) {
+                        $pluginLeaf = Split-Path -Leaf $PluginDest
+                        $srcPattern = '^\./' + [regex]::Escape($pluginLeaf) + '$'
                         $mkKeep = @($mkObj.plugins | Where-Object {
-                            -not ($_.name -eq $SkillFolderName -and $_.source -match ('^\./' + [regex]::Escape($SkillFolderName) + '$'))
+                            -not ($_.name -eq $SkillFolderName -and $_.source -match $srcPattern)
                         })
                         if ($mkKeep.Count -ne @($mkObj.plugins).Count) {
+                            Copy-Item -LiteralPath $mkPath -Destination "$mkPath.bak-uninstall" -Force -ErrorAction SilentlyContinue
                             $mkObj.plugins = $mkKeep
-                            $mkObj | ConvertTo-Json -Depth 10 | Set-Content -LiteralPath $mkPath -Encoding UTF8
+                            Write-JsonNoBomAtomic -Path $mkPath -Data $mkObj
                             $removed += 'marketplace.json 引用'
                         }
                     }
@@ -292,6 +416,9 @@ if ($Uninstall) {
         Write-Host '没有找到需要卸载的内容。'
     } else {
         Write-Host ('已卸载：' + ($removed -join '；'))
+    }
+    if ($skippedUnsafe.Count -gt 0) {
+        Write-Host ('未删除目录（安全保护未通过或跳过）：' + ($skippedUnsafe -join '；')) -ForegroundColor Yellow
     }
     Write-Host '账号快照、备份与日志仍保留在 %USERPROFILE%\.workbuddy\toolbox，如不再需要请手动删除。'
     return
@@ -355,26 +482,60 @@ if ($WantPlugin) {
         Write-Note '已复制：.codebuddy-plugin / ai.workbuddy / skills / agents / README.md / LICENSE / install.ps1'
     }
 
-    # 本地插件市场清单：客户端扫描目录后会自动生成，没有时先写一份
+    # 本地插件市场清单：按实际插件目录名写 source（无 BOM 原子写入），已存在时幂等更新本插件条目
     $manifestPath = Join-Path $PluginMarketDir '.codebuddy-plugin\marketplace.json'
+    $pluginJson = Get-Content -LiteralPath (Join-Path $PluginDest '.codebuddy-plugin\plugin.json') -Raw -Encoding UTF8 | ConvertFrom-Json
+    $pluginLeaf = Split-Path -Leaf $PluginDest
+    $relSource = './' + $pluginLeaf
     if (-not (Test-Path -LiteralPath $manifestPath)) {
-        $pluginJson = Get-Content -LiteralPath (Join-Path $PluginDest '.codebuddy-plugin\plugin.json') -Raw -Encoding UTF8 | ConvertFrom-Json
         $manifest = [ordered]@{
             name        = 'workbuddy-plugins-local'
             description = 'workbuddy-plugins-local marketplace (auto-generated)'
             plugins     = @(
                 [ordered]@{
                     name        = [string]$pluginJson.name
-                    source      = './workbuddy-toolbox'
+                    source      = $relSource
                     description = [string]$pluginJson.description
                     version     = [string]$pluginJson.version
                 }
             )
         }
         New-Item -ItemType Directory -Force -Path (Split-Path -Parent $manifestPath) | Out-Null
-        $json = $manifest | ConvertTo-Json -Depth 6
-        [System.IO.File]::WriteAllText($manifestPath, $json, (New-Object System.Text.UTF8Encoding($false)))
+        Write-JsonNoBomAtomic -Path $manifestPath -Data $manifest
         Write-Note "已写入本地插件市场清单：$manifestPath"
+    } else {
+        try {
+            $mkExisting = Get-Content -LiteralPath $manifestPath -Raw -Encoding UTF8 | ConvertFrom-Json -ErrorAction Stop
+            if ($null -eq $mkExisting -or -not $mkExisting.PSObject.Properties['plugins'] -or $null -eq $mkExisting.plugins) {
+                Write-Host "跳过更新 marketplace.json：现有清单缺少 plugins 字段，不强行覆盖：$manifestPath" -ForegroundColor Yellow
+            } else {
+                $mkList = @($mkExisting.plugins)
+                $targetItem = $null
+                foreach ($it in $mkList) {
+                    if ($null -ne $it -and ($it.name -eq $pluginJson.name -or $it.name -eq $SkillFolderName)) {
+                        $targetItem = $it
+                        break
+                    }
+                }
+                if ($null -eq $targetItem) {
+                    $targetItem = [pscustomobject][ordered]@{
+                        name        = [string]$pluginJson.name
+                        source      = $relSource
+                        description = [string]$pluginJson.description
+                        version     = [string]$pluginJson.version
+                    }
+                    $mkExisting.plugins = @($mkList + $targetItem)
+                } else {
+                    $targetItem | Add-Member -MemberType NoteProperty -Name source -Value $relSource -Force
+                    $targetItem | Add-Member -MemberType NoteProperty -Name version -Value ([string]$pluginJson.version) -Force
+                    $targetItem | Add-Member -MemberType NoteProperty -Name name -Value ([string]$pluginJson.name) -Force
+                }
+                Write-JsonNoBomAtomic -Path $manifestPath -Data $mkExisting
+                Write-Note "已更新本地插件市场清单：$manifestPath（source=$relSource）"
+            }
+        } catch {
+            Write-Host "跳过更新 marketplace.json（解析或结构异常，未覆盖原文件）：$($_.Exception.Message)" -ForegroundColor Yellow
+        }
     }
     $pluginScript = Join-Path $PluginDest 'skills\workbuddy-toolbox\scripts\wb_toolbox.py'
 }
@@ -382,7 +543,11 @@ if ($WantPlugin) {
 # ---------------------------------------------------------------------------
 # 登录自启
 # ---------------------------------------------------------------------------
-if ($EnableAutostart -and -not $Uninstall) {
+$taskRegistered = $false
+$taskStarted = $false
+$taskStartFailed = $false
+$noAutostartDisabled = $false
+if ($EnableAutostart) {
     $scriptForTasks = $standaloneScript
     if (-not $scriptForTasks) { $scriptForTasks = $pluginScript }
     $pythonwExe = Join-Path (Split-Path -Parent $pythonExe) 'pythonw.exe'
@@ -398,26 +563,45 @@ if ($EnableAutostart -and -not $Uninstall) {
     Write-Note "$webTask -> $pythonwExe $webArgs"
     Register-LogonTask -Name $daemonTask -Exe $pythonwExe -ArgLine $daemonArgs -Description 'WorkBuddy 工具箱：登录后自动签到、派猫猫并定时领取，以及自动接力的定时检查'
     Write-Note "$daemonTask -> $pythonwExe $daemonArgs"
+    $taskRegistered = $true
 
     try {
         Start-ScheduledTask -TaskName $webTask -ErrorAction Stop
         Start-ScheduledTask -TaskName $daemonTask -ErrorAction Stop
+        $taskStarted = $true
         Write-Note '任务已立即启动（以后每次登录 Windows 会自动运行）。'
     } catch {
-        Write-Note "计划任务已注册，但立即启动失败（$($_.Exception.Message)）；下次登录 Windows 时会自动运行。"
+        $taskStartFailed = $true
+        Write-Note "计划任务已注册，但立即启动失败（$($_.Exception.Message)）；下次登录 Windows 时会自动运行。" -ForegroundColor Yellow
+    }
+} elseif ($NoAutostart) {
+    # -NoAutostart：本次不注册自启，同时禁用已存在的同名开机自启任务（不杀当前正在运行的进程）
+    foreach ($suffix in @('Web', 'Daemon')) {
+        $taskName = "$TaskPrefix-$suffix"
+        try {
+            $existingTask = Get-ScheduledTask -TaskName $taskName -ErrorAction SilentlyContinue
+            if ($existingTask) {
+                Disable-ScheduledTask -TaskName $taskName -ErrorAction Stop | Out-Null
+                $noAutostartDisabled = $true
+            }
+        } catch {
+            Write-Host "未能禁用已有计划任务 $taskName，请在任务计划程序手动禁用（$($_.Exception.Message)）" -ForegroundColor Yellow
+        }
     }
 }
 
 # ---------------------------------------------------------------------------
 # 启动面板
 # ---------------------------------------------------------------------------
+$failedStart = $false
+$skipUiStart = $false
 if ($StartUI) {
     $scriptForUI = $standaloneScript
     if (-not $scriptForUI) { $scriptForUI = $pluginScript }
     if (-not $scriptForUI) { throw '找不到可启动的脚本。' }
     Write-Step '启动面板'
-    if ($EnableAutostart -and $TaskPrefix -eq 'WorkBuddyToolbox') {
-        # 开机自启任务已经把面板服务在后台拉起了，先等 /api/health 就绪再打开浏览器，避免打开过早白屏或拒绝连接
+    if ($EnableAutostart -and $TaskPrefix -eq 'WorkBuddyToolbox' -and $taskStarted) {
+        # 开机自启任务已启动，先等 /api/health 就绪；只有健康检查通过才跳过下面的 ui start 兜底
         $ready = $false
         for ($i = 0; $i -lt 20; $i++) {
             try {
@@ -428,34 +612,63 @@ if ($StartUI) {
                 Start-Sleep -Milliseconds 750
             }
         }
-        if (-not $ready) {
-            Write-Note "面板服务尚未在限定时间内就绪，仍将尝试打开浏览器（如未加载请稍后刷新）。" -ForegroundColor Yellow
-        }
-        try {
-            Start-Process "http://127.0.0.1:$Port/" -ErrorAction Stop
-            Write-Note "已在默认浏览器打开面板：http://127.0.0.1:$Port/（服务由计划任务托管运行）"
-            $StartUI = $false
-        } catch {
-            Write-Note "自动打开浏览器失败（$($_.Exception.Message)），请手动访问 http://127.0.0.1:$Port/"
-            $StartUI = $false
+        if ($ready) {
+            try {
+                Start-Process "http://127.0.0.1:$Port/" -ErrorAction Stop
+                Write-Note "已在默认浏览器打开面板：http://127.0.0.1:$Port/（服务由计划任务托管运行）"
+            } catch {
+                Write-Note "自动打开浏览器失败（$($_.Exception.Message)），请手动访问 http://127.0.0.1:$Port/"
+            }
+            $skipUiStart = $true
+        } else {
+            Write-Host '计划任务面板服务未在限定时间内就绪，改用 ui start 兜底启动面板。' -ForegroundColor Yellow
         }
     }
-    $out = & $pythonExe $scriptForUI ui start --port $Port --open 2>&1 | Out-String
-    try {
-        $obj = $out | ConvertFrom-Json
-        if ($obj.ok -and $obj.url) {
-            Write-Note "面板地址：$($obj.url)"
-        } else {
-            Write-Host $out.Trim() -ForegroundColor Yellow
+    if (-not $skipUiStart) {
+        $out = ''
+        $uiExit = -1
+        $oldEap = $ErrorActionPreference
+        try {
+            # PS 5.1 在 $ErrorActionPreference='Stop' 下会把原生命令 stderr 包装成 NativeCommandError 抛出，局部降为 Continue 并检查退出码
+            $ErrorActionPreference = 'Continue'
+            $out = & $pythonExe $scriptForUI ui start --port $Port --open 2>&1 | Out-String
+            $uiExit = $LASTEXITCODE
+        } catch {
+            $out = "$out`n$($_.Exception.Message)"
+            if ($LASTEXITCODE -ne 0) { $uiExit = $LASTEXITCODE } else { $uiExit = 1 }
+        } finally {
+            $ErrorActionPreference = $oldEap
         }
-    } catch {
-        Write-Host $out.Trim() -ForegroundColor Yellow
+        $obj = $null
+        try {
+            if (-not [string]::IsNullOrWhiteSpace($out)) { $obj = $out | ConvertFrom-Json -ErrorAction Stop }
+        } catch {
+            $obj = $null
+        }
+        if ($uiExit -eq 0 -and $null -ne $obj -and $obj.ok -eq $true) {
+            if ($obj.url) {
+                Write-Note "面板地址：$($obj.url)"
+            } else {
+                Write-Note '面板服务已启动。'
+            }
+        } else {
+            $summaryOut = if ($out) { $out.Trim() } else { '' }
+            if ($summaryOut.Length -gt 500) { $summaryOut = $summaryOut.Substring(0, 500) }
+            Write-Host "面板启动失败（ui start 退出码 $uiExit）：$summaryOut" -ForegroundColor Red
+            $failedStart = $true
+        }
     }
 }
 
 # ---------------------------------------------------------------------------
 # 收尾
 # ---------------------------------------------------------------------------
+if ($failedStart -or ($taskRegistered -and $taskStartFailed -and $StartUI)) {
+    Write-Host '' -ForegroundColor Red
+    Write-Host '安装未完成：面板服务未能成功启动（请查看上方启动错误详情）。' -ForegroundColor Red
+    throw '面板启动失败，安装脚本以非零退出码结束。'
+}
+
 Write-Host ''
 Write-Host '完成。' -ForegroundColor Green
 if ($WantStandalone) {
@@ -468,9 +681,13 @@ if ($WantPlugin) {
     Write-Host '  接下来：重启 WorkBuddy -> 在插件页安装 / 启用「WorkBuddy 工具箱」-> 对话里说「打开工具箱面板」'
     Write-Host '  如果插件页里看不到：在插件页把它添加为本地插件目录（选上面那个目录的上一级 workbuddy-plugins-local）'
 }
-if ($EnableAutostart) {
+if ($EnableAutostart -and $taskStarted) {
     Write-Host '开机自启已默认开启：面板服务与后台守护已立即启动，之后每次登录 Windows 也会自动运行。'
     Write-Host '如需关闭：打开面板左下角 设置 -> 通用 -> 开机自启，或重跑 install.ps1 时加 -NoAutostart。'
+} elseif ($EnableAutostart -and $taskRegistered -and $taskStartFailed) {
+    Write-Host '开机自启计划任务已注册，但未能自动立即启动；可稍后手动运行 wb_toolbox.py ui start，或注销/重启后由计划任务拉起。' -ForegroundColor Yellow
+} elseif ($noAutostartDisabled) {
+    Write-Host '已按 -NoAutostart 禁用现有开机自启任务（本次不新建）；之后可在面板 设置 -> 通用 -> 开机自启 重新开启。'
 } else {
     Write-Host '本次按 -NoAutostart 未开启开机自启；之后可在面板 设置 -> 通用 -> 开机自启 一键开启。'
 }

@@ -70,6 +70,8 @@ _INDEX_MIN_INTERVAL = 20.0
 _QUERY_CACHE = {}
 _QUERY_CACHE_LOCK = threading.Lock()
 _QUERY_EPOCH = [0]
+_SCANNED_CACHE = {"t": 0.0, "count": 0, "db": None}
+_SCANNED_LOCK = threading.Lock()
 
 
 # ---------------------------------------------------------------------------
@@ -133,24 +135,60 @@ CREATE TABLE IF NOT EXISTS meta(k TEXT PRIMARY KEY, v TEXT);
 # v2：新增 messages 表（对话正文，供全文检索与查看会话）；旧库首次打开时清空 files 触发一次全量重建
 SCHEMA_VERSION = "2"
 _MIGRATE_LOCK = threading.Lock()
+# 每进程每库只做一次 DDL/迁移：(abspath(index_path), SCHEMA_VERSION) 就绪集合
+_SCHEMA_READY = set()
 
 
 def open_db():
     os.makedirs(data_dir(), exist_ok=True)
-    con = sqlite3.connect(index_path(), timeout=30)
-    con.execute("PRAGMA journal_mode=WAL")
-    con.execute("PRAGMA synchronous=NORMAL")
-    con.executescript(SCHEMA)
+    key = (os.path.abspath(index_path()), SCHEMA_VERSION)
     with _MIGRATE_LOCK:
-        row = con.execute("SELECT v FROM meta WHERE k = 'schema_version'").fetchone()
-        if not row or str(row[0]) != SCHEMA_VERSION:
-            con.execute("DELETE FROM requests")
-            con.execute("DELETE FROM events")
-            con.execute("DELETE FROM files")
-            con.execute("DELETE FROM messages")
-            con.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('schema_version', ?)", (SCHEMA_VERSION,))
-            con.commit()
-    return con
+        need_init = key not in _SCHEMA_READY
+    con = sqlite3.connect(index_path(), timeout=30)
+    con.execute("PRAGMA busy_timeout=30000")
+    con.execute("PRAGMA synchronous=NORMAL")
+    if not need_init:
+        return con
+    try:
+        with _MIGRATE_LOCK:
+            if key not in _SCHEMA_READY:
+                con.execute("PRAGMA journal_mode=WAL")
+                con.executescript(SCHEMA)
+                row = con.execute("SELECT v FROM meta WHERE k = 'schema_version'").fetchone()
+                if not row or str(row[0]) != SCHEMA_VERSION:
+                    con.execute("DELETE FROM requests")
+                    con.execute("DELETE FROM events")
+                    con.execute("DELETE FROM files")
+                    con.execute("DELETE FROM messages")
+                    con.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('schema_version', ?)", (SCHEMA_VERSION,))
+                con.commit()
+                _SCHEMA_READY.add(key)
+        return con
+    except Exception:
+        con.close()
+        raise
+
+
+def _schema_ready_reset():
+    """DB 文件被外部删除重建等场景：清除就绪标记，下次 open_db 重新执行初始化。"""
+    key = (os.path.abspath(index_path()), SCHEMA_VERSION)
+    with _MIGRATE_LOCK:
+        _SCHEMA_READY.discard(key)
+
+
+def _with_db_retry(fn):
+    """执行 fn(con)（con 自动关闭）；遇 'no such table' 时重建 schema 并重试一次。"""
+    for attempt in range(2):
+        con = open_db()
+        try:
+            return fn(con)
+        except sqlite3.OperationalError as e:
+            if attempt == 0 and "no such table" in str(e).lower():
+                _schema_ready_reset()
+                continue
+            raise
+        finally:
+            con.close()
 
 
 # ---------------------------------------------------------------------------
@@ -647,6 +685,17 @@ def sync_index(force=False):
     try:
         con = open_db()
         try:
+            if not force:
+                # 跨进程共用 20s 最小同步间隔（meta.last_sync_ts），避免 CLI/Web 高频触发全量重解析活跃文件
+                last = float(_INDEX_STATE.get("last") or 0.0)
+                try:
+                    r = con.execute("SELECT v FROM meta WHERE k = 'last_sync_ts'").fetchone()
+                    if r and r[0]:
+                        last = max(last, float(r[0]))
+                except sqlite3.Error:
+                    pass
+                if last and (time.time() - last) < _INDEX_MIN_INTERVAL:
+                    return {"ok": True, "skipped": True, "throttled": True, "state": dict(_INDEX_STATE)}
             todo, gone = _pending_work(con)
             if force:
                 con.execute("DELETE FROM requests")
@@ -690,6 +739,11 @@ def sync_index(force=False):
                     con.commit()
                 _INDEX_STATE["done"] += 1
             _INDEX_STATE["last"] = time.time()
+            try:
+                con.execute("INSERT OR REPLACE INTO meta(k, v) VALUES('last_sync_ts', ?)", (repr(_INDEX_STATE["last"]),))
+                con.commit()
+            except sqlite3.Error:
+                pass
             if todo or gone or force:
                 with _PENDING_CACHE_LOCK:
                     _PENDING_CACHE["t"] = 0.0
@@ -738,6 +792,20 @@ def ensure_index_async(force=False):
         return False
     if not force and (time.time() - float(_INDEX_STATE.get("last") or 0.0)) < _INDEX_MIN_INTERVAL:
         return False
+    if not force and float(_INDEX_STATE.get("last") or 0.0) <= 0.0:
+        # 进程刚启动时读一次持久化的上次同步时间，避免重启后立刻重复全量扫描增长中的会话
+        try:
+            con = open_db()
+            try:
+                r = con.execute("SELECT v FROM meta WHERE k = 'last_sync_ts'").fetchone()
+                if r and r[0]:
+                    _INDEX_STATE["last"] = max(float(_INDEX_STATE.get("last") or 0.0), float(r[0]))
+            finally:
+                con.close()
+        except Exception:  # noqa: BLE001
+            pass
+        if (time.time() - float(_INDEX_STATE.get("last") or 0.0)) < _INDEX_MIN_INTERVAL:
+            return False
     has_work = force or _has_pending_cached()
     if not has_work and not force:
         return False
@@ -1041,16 +1109,6 @@ def _attach_family_info(sessions_out, meta):
                     "sj": None,
                 }
             try:
-                for sid, ch, sj in con.execute(
-                    "SELECT sid, content_hash, seq_json FROM instance"
-                ).fetchall():
-                    s = str(sid)
-                    if s in by_sid:
-                        by_sid[s]["ch"] = str(ch or "")
-                        by_sid[s]["sj"] = sj
-            except sqlite3.Error:
-                pass
-            try:
                 for sid, lid in con.execute("SELECT sid, logical_id FROM family_alias").fetchall():
                     s = str(sid)
                     lid_s = str(lid or "")
@@ -1104,6 +1162,34 @@ def _attach_family_info(sessions_out, meta):
         for c in sessions_out or []
     }
     lids_vis.discard("")
+
+    # 只拉取可见家族相关 sid 的 content_hash / seq_json（避免全表读取数 MB 的 seq_json 大文本）
+    need_sids = {str(c.get("id") or "") for c in (sessions_out or [])}
+    need_sids.discard("")
+    for lid in lids_vis:
+        osid = true_origin.get(lid) or ""
+        if osid:
+            need_sids.add(str(osid))
+    for s, it in by_sid.items():
+        if not it.get("recycled") and (it.get("lid") or "") in lids_vis:
+            need_sids.add(s)
+    if need_sids:
+        try:
+            con = sqlite3.connect("file:%s?mode=ro" % lpath.replace("?", "%3F"), uri=True)
+            try:
+                ordered_sids = sorted(need_sids)
+                for i in range(0, len(ordered_sids), 500):
+                    chunk = ordered_sids[i:i + 500]
+                    sql = "SELECT sid, content_hash, seq_json FROM instance WHERE sid IN (%s)" % ",".join("?" * len(chunk))
+                    for sid, ch, sj in con.execute(sql, chunk).fetchall():
+                        s = str(sid)
+                        if s in by_sid:
+                            by_sid[s]["ch"] = str(ch or "")
+                            by_sid[s]["sj"] = sj
+            finally:
+                con.close()
+        except sqlite3.Error:
+            pass
     try:
         rel_data = _compute_family_relations(lpath, by_sid, lids_vis) if lids_vis else {}
     except Exception:
@@ -1209,8 +1295,7 @@ def _month_bounds(ym):
 
 def _earliest_day():
     """「全部日期」范围用的最早记录日（requests 与 events 取更早者）；无数据返回 None。"""
-    con = open_db()
-    try:
+    def _load(con):
         vals = []
         for sql in (
             "SELECT MIN(day) FROM requests WHERE day IS NOT NULL AND day != ''",
@@ -1224,8 +1309,8 @@ def _earliest_day():
                 vals.append(str(v)[:10])
         days = [d for d in (_parse_ymd(v) for v in vals) if d]
         return min(days) if days else None
-    finally:
-        con.close()
+
+    return _with_db_retry(_load)
 
 
 def calendar_data(month=None, uid=None):
@@ -1238,8 +1323,7 @@ def calendar_data(month=None, uid=None):
     if not bounds:
         bounds = _month_bounds("%04d-%02d" % (today.year, today.month))
     first, last, ym = bounds
-    con = open_db()
-    try:
+    def _load(con):
         rows = con.execute(
             "SELECT session_id, day, input, output, cached FROM requests WHERE day >= ? AND day <= ?",
             (first.isoformat(), last.isoformat()),
@@ -1247,8 +1331,9 @@ def calendar_data(month=None, uid=None):
         year_rows = con.execute(
             "SELECT DISTINCT substr(day, 1, 4) FROM requests WHERE day IS NOT NULL AND day != ''"
         ).fetchall()
-    finally:
-        con.close()
+        return rows, year_rows
+
+    rows, year_rows = _with_db_retry(_load)
     meta = _session_meta() if uid else {}
 
     def in_scope(sid):
@@ -1317,7 +1402,7 @@ def calendar_data(month=None, uid=None):
 def _query_impl(days=7, uid=None, day=None, skill=None, tool=None, cmd=None, search=None,
                 sort="recent", limit=120, account_labels=None, sid=None,
                 start=None, end=None, month=None, cal_month=None, all_dates=False,
-                include_deleted=False, hide_archived=True):
+                include_deleted=False, hide_archived=True, offset=0):
     """按范围与筛选条件聚合洞察数据。
 
     全局日期范围：all_dates（全部记录） > 显式 start/end > month(YYYY-MM) > day(YYYY-MM-DD) > days 预设。
@@ -1337,22 +1422,34 @@ def _query_impl(days=7, uid=None, day=None, skill=None, tool=None, cmd=None, sea
         e = today
         s = first if (first and first <= today) else today
     else:
+        try:
+            preset = max(1, min(int(days or 7), 90))
+        except (TypeError, ValueError):
+            preset = 7
         if s and e:
             if s > e:
                 s, e = e, s
+        elif s:
+            # 单边 start：end 取今天（若 start 在未来则收敛到 start 当天）
+            e = today if s <= today else s
+        elif e:
+            # 单边 end：按 days 预设宽度往前推 start
+            s = e - timedelta(days=preset - 1)
         elif month:
             b = _month_bounds(month)
             if b:
                 s, e = b[0], b[1]
+            else:
+                e = today
+                s = today - timedelta(days=preset - 1)
         elif day:
             _d = _parse_ymd(day)
             if _d:
                 s = e = _d
-        if not s or not e:
-            try:
-                preset = max(1, min(int(days or 7), 90))
-            except (TypeError, ValueError):
-                preset = 7
+            else:
+                e = today
+                s = today - timedelta(days=preset - 1)
+        else:
             e = today
             s = today - timedelta(days=preset - 1)
         if (e - s).days + 1 > 366:
@@ -1365,8 +1462,7 @@ def _query_impl(days=7, uid=None, day=None, skill=None, tool=None, cmd=None, sea
     focus_sid = str(sid).strip() if sid is not None else ""
     focus_sid = focus_sid or None
 
-    con = open_db()
-    try:
+    def _load(con):
         reqs = con.execute(
             "SELECT session_id, turn_id, ts, day, model, input, output, cached, reason, credit, "
             "c_sys, c_tools, c_mcp, c_skills, c_conv, c_reason, c_answer, covered "
@@ -1396,8 +1492,9 @@ def _query_impl(days=7, uid=None, day=None, skill=None, tool=None, cmd=None, sea
         except sqlite3.Error:
             last_indexed = 0.0
         indexed_sessions = len(set(r[1] for r in file_rows))
-    finally:
-        con.close()
+        return reqs, events, file_rows, focus_rows, indexed_files, last_indexed, indexed_sessions
+
+    reqs, events, file_rows, focus_rows, indexed_files, last_indexed, indexed_sessions = _with_db_retry(_load)
 
     meta = _session_meta()
     labels = account_labels or {}
@@ -1604,8 +1701,12 @@ def _query_impl(days=7, uid=None, day=None, skill=None, tool=None, cmd=None, sea
     cards.sort(key=_card_sort_key)
 
     # sid 定位：包含目标会话但不强制置顶，保持当前 sort 排序方式的自然位置（前端翻页+滚动+高亮）
-    lim = max(1, min(int(limit or 120), 400))
-    sessions_out = cards[:lim]
+    lim = max(1, min(int(limit or 120), 5000))
+    try:
+        off = max(0, int(offset or 0))
+    except (TypeError, ValueError):
+        off = 0
+    sessions_out = cards[off:off + lim]
     if focus_sid and (include_deleted or not (meta.get(focus_sid) or {}).get("deleted")):
         found_card = next((c for c in cards if str(c.get("id")) == focus_sid), None)
         if found_card is not None:
@@ -1625,6 +1726,16 @@ def _query_impl(days=7, uid=None, day=None, skill=None, tool=None, cmd=None, sea
 
     _attach_family_info(sessions_out, meta)
 
+    # 口径提示：KPI Token 含归档/软删会话的历史账务消耗，而会话卡片默认排除归档/软删及筛选条件
+    archived_deleted_tokens = 0
+    for sid, agg in per_session.items():
+        m = meta.get(sid) or {}
+        hidden = (not include_deleted and m.get("deleted")) or (
+            hide_archived and m.get("archived") and sid != focus_sid
+        )
+        if hidden:
+            archived_deleted_tokens += int(agg.get("tokens") or 0)
+
     accounts = {}
     for sid in set(list(meta.keys())):
         u = meta[sid].get("uid") or ""
@@ -1633,13 +1744,19 @@ def _query_impl(days=7, uid=None, day=None, skill=None, tool=None, cmd=None, sea
         a = accounts.get(u)
         if a is None:
             a = accounts[u] = {"uid": u, "label": labels.get(u, "") or ("未绑定账号 %s" % u[:8]),
-                               "sessions": 0, "tokens": 0}
+                               "sessions": 0, "tokens": 0, "visible_tokens": 0, "range_sessions": 0}
         if sid in fmeta:
             a["sessions"] += 1
+    for sid in active_sids:
+        u = (meta.get(sid) or {}).get("uid") or ""
+        a = accounts.get(u)
+        if a:
+            a["range_sessions"] += 1
     for c in cards:
         a = accounts.get(c["uid"])
         if a:
             a["tokens"] += c["tokens"]
+            a["visible_tokens"] += c["tokens"]
 
     return {
         "ok": True,
@@ -1650,6 +1767,13 @@ def _query_impl(days=7, uid=None, day=None, skill=None, tool=None, cmd=None, sea
                     "hide_archived": bool(hide_archived), "include_deleted": bool(include_deleted)},
         "hide_archived": bool(hide_archived),
         "kpi": kpi,
+        "kpi_scope_note": (
+            "kpi.total/input/output/credits 与 kpi.sessions 统计日期与账号范围内的全部历史账务（含归档/软删会话）；"
+            "sessions 卡片与 accounts[].tokens（即 visible_tokens）默认排除归档/软删并受技能/工具/命令/标题筛选影响。"
+            "accounts[].sessions 为已索引文件的全历史会话数，accounts[].range_sessions 为日期范围内活跃会话数。"
+        ),
+        "archived_deleted_tokens": archived_deleted_tokens,
+        "visible_sessions_total": len(cards),
         "daily": daily,
         "calendar": cal,
         "composition": _composition(comp),
@@ -1658,6 +1782,8 @@ def _query_impl(days=7, uid=None, day=None, skill=None, tool=None, cmd=None, sea
         "tally_totals": tally_totals,
         "sessions": sessions_out,
         "sessions_total": len(cards),
+        "offset": off,
+        "limit": lim,
         "accounts": sorted(accounts.values(), key=lambda a: (-a["tokens"], a["label"])),
         "index": dict(index_status(), files=indexed_files, sessions=indexed_sessions,
                       last_indexed=last_indexed),
@@ -1689,22 +1815,27 @@ def _session_state_sig():
 def query(days=7, uid=None, day=None, skill=None, tool=None, cmd=None, search=None,
           sort="recent", limit=120, account_labels=None, sid=None,
           start=None, end=None, month=None, cal_month=None, all_dates=False,
-          include_deleted=False, hide_archived=True):
+          include_deleted=False, hide_archived=True, offset=0):
     """带结果缓存的 query 包装：索引 epoch、会话归档/删除状态、今日日期与全部筛选参数共同决定键值。
 
     索引与会话状态无变化时重复请求（15 秒轮询、来回切筛选/分页）直接返回缓存，毫秒级完成；
     返回浅拷贝并实时刷新 index.running 等进度字段，不影响前端对索引进度的判断。
+    offset 为会话卡片分页偏移，参与缓存键计算。
     """
     try:
         lim = int(limit or 120)
     except (TypeError, ValueError):
         lim = 120
+    try:
+        off = max(0, int(offset or 0))
+    except (TypeError, ValueError):
+        off = 0
     labels_key = tuple(sorted((str(k), str(v)) for k, v in (account_labels or {}).items()))
     with _QUERY_CACHE_LOCK:
         epoch = _QUERY_EPOCH[0]
     key = (epoch, date.today().isoformat(), _session_state_sig(), days, str(uid or ""), str(day or ""),
            str(skill or ""), str(tool or ""), str(cmd or ""), str(search or ""),
-           str(sort or "recent"), lim, str(sid or ""), str(start or ""), str(end or ""),
+           str(sort or "recent"), lim, off, str(sid or ""), str(start or ""), str(end or ""),
            str(month or ""), str(cal_month or ""), bool(all_dates), bool(include_deleted),
            bool(hide_archived), labels_key)
     now = time.time()
@@ -1721,7 +1852,7 @@ def query(days=7, uid=None, day=None, skill=None, tool=None, cmd=None, search=No
         days=days, uid=uid, day=day, skill=skill, tool=tool, cmd=cmd, search=search,
         sort=sort, limit=limit, account_labels=account_labels, sid=sid,
         start=start, end=end, month=month, cal_month=cal_month, all_dates=all_dates,
-        include_deleted=include_deleted, hide_archived=hide_archived,
+        include_deleted=include_deleted, hide_archived=hide_archived, offset=off,
     )
     if isinstance(res, dict) and res.get("ok") is not False:
         with _QUERY_CACHE_LOCK:
@@ -1735,6 +1866,19 @@ def query(days=7, uid=None, day=None, skill=None, tool=None, cmd=None, search=No
 # ---------------------------------------------------------------------------
 # 对话全文检索 & 查看会话
 # ---------------------------------------------------------------------------
+def _scanned_count(con):
+    """messages 总规模估算（30s 进程内缓存，避免每次检索额外全表 COUNT(*)）。"""
+    now = time.time()
+    dbp = os.path.abspath(index_path())
+    with _SCANNED_LOCK:
+        if _SCANNED_CACHE["db"] == dbp and (now - _SCANNED_CACHE["t"]) < 30.0:
+            return _SCANNED_CACHE["count"]
+    cnt = int(con.execute("SELECT COUNT(*) FROM messages").fetchone()[0] or 0)
+    with _SCANNED_LOCK:
+        _SCANNED_CACHE.update({"t": now, "count": cnt, "db": dbp})
+    return cnt
+
+
 def _escape_like(s):
     return s.replace("\\", "\\\\").replace("%", "\\%").replace("_", "\\_")
 
@@ -1833,15 +1977,27 @@ def search_messages(query, uid=None, days=0, start=None, end=None, all_dates=Fal
         return {"ok": False, "error": {"code": "EMPTY_QUERY", "message": "请输入要检索的关键词"}}
     meta = _session_meta()
     labels = account_labels or {}
+    eff_role = role if role in ("user", "assistant") else ""
     eff_hide_archived = bool(hide_archived and not sid)
+    lo, hi = _search_range_ms(days=days, start=start, end=end, all_dates=all_dates)
     allowed = None
     if uid:
         allowed = set(s for s, m in meta.items() if m.get("uid") == uid)
         if not allowed:
-            return {"ok": True, "query": raw_q, "terms": terms, "any": bool(any_term),
-                    "total_hits": 0, "sessions": [], "sessions_total": 0, "scanned": 0,
-                    "merge_dup": bool(merge_dup), "hide_archived": eff_hide_archived}
-    lo, hi = _search_range_ms(days=days, start=start, end=end, all_dates=all_dates)
+            return {
+                "ok": True, "query": raw_q, "terms": terms, "any": bool(any_term),
+                "role": eff_role, "range": {"start_ms": lo, "end_ms": hi},
+                "total_hits": 0, "sessions": [], "sessions_total": 0, "scanned": 0,
+                "merged_sessions_total": 0, "merge_dup": bool(merge_dup),
+                "hide_archived": eff_hide_archived, "include_deleted": bool(include_deleted),
+                "truncated": False, "index": dict(index_status()),
+            }
+
+    # 非强制增量同步（内部按 meta.last_sync_ts 与 _INDEX_MIN_INTERVAL=20s 跨进程节流，未变化文件按 size/mtime 跳过）
+    try:
+        sync_index()
+    except Exception:  # noqa: BLE001
+        pass
 
     where = []
     args = []
@@ -1853,9 +2009,9 @@ def search_messages(query, uid=None, days=0, start=None, end=None, all_dates=Fal
     deleted_set = set(s for s, m in meta.items() if not include_deleted and m.get("deleted"))
     archived_set = set(s for s, m in meta.items() if eff_hide_archived and m.get("archived"))
     exclude_set = deleted_set | archived_set
-    if exclude_set and len(exclude_set) <= 30000:
-        where.append("session_id NOT IN (%s)" % ",".join("?" * len(exclude_set)))
-        args.extend(sorted(exclude_set))
+    # 排除集与账号允许集统一用连接级 TEMP 表在 SQL WHERE 内、LIMIT 之前过滤，避免变量上限与 900/30000 截断
+    if exclude_set:
+        where.append("session_id NOT IN (SELECT sid FROM _wbt_excluded)")
     if role in ("user", "assistant"):
         where.append("role = ?")
         args.append(role)
@@ -1863,29 +2019,49 @@ def search_messages(query, uid=None, days=0, start=None, end=None, all_dates=Fal
         where.append("session_id = ?")
         args.append(str(sid))
     if allowed is not None:
-        if len(allowed) > 900:
-            allowed = set(list(allowed)[:900])
-        where.append("session_id IN (%s)" % ",".join("?" * len(allowed)))
-        args.extend(sorted(allowed))
+        where.append("session_id IN (SELECT sid FROM _wbt_allowed)")
     if lo is not None:
         where.append("ts >= ? AND ts < ?")
         args.extend([lo, hi])
     wsql = " AND ".join(where)
 
-    con = open_db()
-    try:
-        total_hits = con.execute("SELECT COUNT(*) FROM messages WHERE " + wsql, args).fetchone()[0]
-        rows = con.execute(
-            "SELECT session_id, msg_idx, ts, role, text FROM messages WHERE " + wsql +
-            " ORDER BY ts DESC, id DESC LIMIT 4000",
-            args,
-        ).fetchall()
-        scanned = con.execute("SELECT COUNT(*) FROM messages").fetchone()[0]
-    finally:
-        con.close()
+    def _query(con):
+        if exclude_set:
+            con.execute("DROP TABLE IF EXISTS _wbt_excluded")
+            con.execute("CREATE TEMP TABLE _wbt_excluded(sid TEXT PRIMARY KEY) WITHOUT ROWID")
+            ex_list = sorted(exclude_set)
+            for i in range(0, len(ex_list), 1000):
+                con.executemany("INSERT OR IGNORE INTO _wbt_excluded(sid) VALUES (?)",
+                                [(s,) for s in ex_list[i:i + 1000]])
+        if allowed is not None:
+            con.execute("DROP TABLE IF EXISTS _wbt_allowed")
+            con.execute("CREATE TEMP TABLE _wbt_allowed(sid TEXT PRIMARY KEY) WITHOUT ROWID")
+            al_list = sorted(allowed)
+            for i in range(0, len(al_list), 1000):
+                con.executemany("INSERT OR IGNORE INTO _wbt_allowed(sid) VALUES (?)",
+                                [(s,) for s in al_list[i:i + 1000]])
+        try:
+            rows = con.execute(
+                "SELECT session_id, msg_idx, ts, role, text FROM messages WHERE " + wsql +
+                " ORDER BY ts DESC, id DESC LIMIT 4000",
+                args,
+            ).fetchall()
+            if len(rows) < 4000:
+                total_hits = len(rows)
+            else:
+                total_hits = con.execute("SELECT COUNT(*) FROM messages WHERE " + wsql, args).fetchone()[0]
+            scanned = _scanned_count(con)
+        finally:
+            con.execute("DROP TABLE IF EXISTS _wbt_allowed")
+            con.execute("DROP TABLE IF EXISTS _wbt_excluded")
+        return rows, int(total_hits), int(scanned)
+
+    rows, total_hits, scanned = _with_db_retry(_query)
 
     groups = {}
     order = []
+    terms_low = [t.lower() for t in terms]
+    per_sess_cap = max(1, int(per_session or 3))
     for msid, midx, ts, mrole, text in rows:
         if exclude_set and msid in exclude_set:
             continue
@@ -1894,11 +2070,13 @@ def search_messages(query, uid=None, days=0, start=None, end=None, all_dates=Fal
             g = groups[msid] = {"hits": 0, "matches": []}
             order.append(msid)
         g["hits"] += 1
-        if len(g["matches"]) < max(1, int(per_session or 3)):
-            term = next((t for t in terms if t.lower() in (text or "").lower()), terms[0])
+        if len(g["matches"]) < per_sess_cap:
+            txt = text or ""
+            low = txt.lower()
+            term = next((terms[i] for i, tl in enumerate(terms_low) if tl in low), terms[0])
             g["matches"].append({
                 "idx": midx, "ts": ts, "role": mrole,
-                "snippet": _search_snippet(text or "", term) or (text or "")[:180],
+                "snippet": _search_snippet(txt, term) or txt[:180],
             })
 
     lim = max(1, min(int(limit or 60), 300))
@@ -1988,7 +2166,7 @@ def search_messages(query, uid=None, days=0, start=None, end=None, all_dates=Fal
 
     return {
         "ok": True, "query": raw_q, "terms": terms, "any": bool(any_term),
-        "role": role if role in ("user", "assistant") else "",
+        "role": eff_role,
         "range": {"start_ms": lo, "end_ms": hi},
         "total_hits": int(total_hits), "sessions": sessions,
         "sessions_total": len(order),
@@ -2007,16 +2185,16 @@ def session_messages(sid, limit=6000, account_labels=None):
     sid = str(sid or "").strip()
     if not sid:
         return {"ok": False, "error": {"code": "NO_SID", "message": "缺少会话 id"}}
-    con = open_db()
-    try:
+    def _load(con):
         rows = con.execute(
             "SELECT msg_idx, ts, role, text FROM messages WHERE session_id = ? "
             "ORDER BY msg_idx ASC, id ASC LIMIT ?",
             (sid, max(1, min(int(limit or 6000), 20000))),
         ).fetchall()
         total = con.execute("SELECT COUNT(*) FROM messages WHERE session_id = ?", (sid,)).fetchone()[0]
-    finally:
-        con.close()
+        return rows, total
+
+    rows, total = _with_db_retry(_load)
     meta = _session_meta().get(sid) or {}
     labels = account_labels or {}
     cwd = meta.get("cwd") or ""

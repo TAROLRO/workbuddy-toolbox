@@ -181,26 +181,36 @@ def normalize_circle_config(raw, strict=False):
             raise ShareError("BAD_REQUEST", "共享圈配置格式不正确")
         return None
 
-    scope_mode = raw.get("scope_mode", "all")
-    if scope_mode == "none":
-        return None
-    if scope_mode not in ("all", "custom"):
-        if strict:
-            raise ShareError("BAD_REQUEST", "不支持的共享范围模式 scope_mode")
+    # fail-closed：显式传入的枚举/布尔键若存在但值非法，非严格模式返回 None（0 共享），绝不回退成 all/True 扩大共享面。
+    if "scope_mode" in raw:
+        scope_mode = raw.get("scope_mode")
+        if scope_mode == "none":
+            return None
+        if scope_mode not in ("all", "custom"):
+            if strict:
+                raise ShareError("BAD_REQUEST", "不支持的共享范围模式 scope_mode")
+            return None
+    else:
         scope_mode = "all"
 
-    content_mode = raw.get("content_mode", "all")
-    if content_mode not in ("all", "spaces", "manual"):
-        if strict:
-            raise ShareError("BAD_REQUEST", "不支持的共享内容模式 content_mode")
+    if "content_mode" in raw:
+        content_mode = raw.get("content_mode")
+        if content_mode not in ("all", "spaces", "manual"):
+            if strict:
+                raise ShareError("BAD_REQUEST", "不支持的共享内容模式 content_mode")
+            return None
+    else:
         content_mode = "all"
 
     bools = {}
     for k, default_v in (("follow_switch", True), ("follow_relay", True), ("keep_both", True)):
-        v = raw.get(k, default_v)
-        if not isinstance(v, bool):
-            if strict:
-                raise ShareError("BAD_REQUEST", "开关 %s 必须是布尔值" % k)
+        if k in raw:
+            v = raw[k]
+            if not isinstance(v, bool):
+                if strict:
+                    raise ShareError("BAD_REQUEST", "开关 %s 必须是布尔值" % k)
+                return None
+        else:
             v = default_v
         bools[k] = v
 
@@ -561,21 +571,19 @@ def _format_fill_errors(errors, label_map=None, max_show=2):
 
 
 def _source_sid_for_item(item, target_uid, pool_owner_uids, lid_owner_sids, prefer_uid=None):
-    if prefer_uid:
-        sid = (item.get("owners") or {}).get(prefer_uid)
-        if sid:
-            return sid
-        sid = (lid_owner_sids.get(item["lid"]) or {}).get(prefer_uid)
+    """选择池内源代表 sid：仅允许 pool_owner_uids 持有的副本，绝不使用圈外账号的副本（含 prefer_uid 指定圈外账号时）。"""
+    _ = lid_owner_sids  # 保留参数签名兼容调用方，但源选择严格限定池内 owners
+    owners_map = item.get("owners") or {}
+    pool_set = set(pool_owner_uids or [])
+    if prefer_uid and prefer_uid in pool_set:
+        sid = owners_map.get(prefer_uid)
         if sid:
             return sid
     for owner in pool_owner_uids or []:
-        if owner == target_uid:
+        if owner == target_uid or owner not in pool_set:
             continue
-        sid = (item.get("owners") or {}).get(owner)
+        sid = owners_map.get(owner)
         if sid:
-            return sid
-    for owner, sid in (lid_owner_sids.get(item["lid"]) or {}).items():
-        if owner != target_uid:
             return sid
     return None
 
@@ -617,18 +625,48 @@ def _plan_initial_fill_srcs(account_uids, pool_items, member_lids, lid_owner_sid
     return out
 
 
-def preview_share_setup(settings, toolbox_dir, lg, current_config=None):
-    """只读预演：返回去重后的真实共享池规模与各账号缺口/预计新补副本数，不写规则、不复制、不落盘。"""
-    settings = dict(settings or {})
+def _validate_circle_inputs(settings):
+    """preview 与 apply 共用的纯输入校验（0 副作用）；返回 (scope_mode, content_mode, bool_vals, policy)。"""
+    settings = settings or {}
     scope_mode = settings.get("scope_mode", "all")
     if scope_mode not in ("all", "custom", "none"):
         raise ShareError("BAD_REQUEST", "不支持的共享范围模式")
     content_mode = settings.get("content_mode", "all")
     if content_mode not in ("all", "spaces", "manual"):
         raise ShareError("BAD_REQUEST", "不支持的共享内容模式")
-    initial_fill = settings.get("initial_fill", True)
-    if not isinstance(initial_fill, bool):
-        initial_fill = bool(initial_fill)
+    bool_vals = {}
+    for k, dv in (("follow_switch", True), ("follow_relay", True), ("keep_both", True), ("initial_fill", True)):
+        v = settings.get(k, dv)
+        if not isinstance(v, bool):
+            raise ShareError("BAD_REQUEST", "选项 %s 必须是布尔值" % k)
+        bool_vals[k] = v
+    policy = settings.get("new_account_policy", "ask")
+    if policy not in ("ask", "auto", "none"):
+        raise ShareError("BAD_REQUEST", "新绑定账号处理方式不正确")
+    return scope_mode, content_mode, bool_vals, policy
+
+
+def _resolve_setup_account_uids(settings, scope_mode, bound_uids):
+    """preview 与 apply 共用的圈成员解析口径。"""
+    bound_set = set(bound_uids)
+    raw_uids = settings.get("account_uids")
+    if scope_mode == "all" and not (isinstance(raw_uids, list) and raw_uids):
+        account_uids = list(bound_uids)
+    else:
+        account_uids = [u for u in _uniq_str(raw_uids if isinstance(raw_uids, list) else []) if u in bound_set]
+    return account_uids
+
+
+def preview_share_setup(settings, toolbox_dir, lg, current_config=None):
+    """只读预演：返回去重后的真实共享池规模与各账号缺口/预计新补副本数，不写规则、不复制、不落盘。
+
+    字段口径：missing_total / missing_copies_total 均为各成员缺口份数之和（副本份数口径，前端 settings.js 按此展示「还缺 N 篇」）；
+    pending_count 为至少被一个圈内成员缺失的逻辑对话家族数（与 compute_share_status 的 pending_count / missing_total 口径一致）。
+    校验规则与 apply_share_setup 完全一致。
+    """
+    settings = dict(settings or {})
+    scope_mode, content_mode, bool_vals, _policy = _validate_circle_inputs(settings)
+    initial_fill = bool_vals["initial_fill"]
 
     if scope_mode == "none":
         return {
@@ -637,18 +675,18 @@ def preview_share_setup(settings, toolbox_dir, lg, current_config=None):
             "scope_desc": "暂不自动共享",
             "initial_fill": initial_fill,
             "missing_total": 0,
+            "missing_copies_total": 0,
+            "pending_count": 0,
             "planned_copies_total": 0,
             "rows": [],
         }
 
     bound = _bound_accounts(toolbox_dir)
-    bound_set = set(a["uid"] for a in bound)
+    bound_uids = [a["uid"] for a in bound]
     label_map = {a["uid"]: a["label"] for a in bound}
-    raw_uids = settings.get("account_uids")
-    if scope_mode == "all" and not (isinstance(raw_uids, list) and raw_uids):
-        account_uids = [u for u in (a["uid"] for a in bound) if u in bound_set]
-    else:
-        account_uids = [u for u in _uniq_str(raw_uids if isinstance(raw_uids, list) else []) if u in bound_set]
+    account_uids = _resolve_setup_account_uids(settings, scope_mode, bound_uids)
+    if len(account_uids) < 2:
+        raise ShareError("BAD_REQUEST", "共享圈至少需要选择 2 个已绑定账号")
 
     spaces = _uniq_str(settings.get("spaces") if isinstance(settings.get("spaces"), list) else [])
     session_ids = _uniq_str(settings.get("session_ids") if isinstance(settings.get("session_ids"), list) else [])
@@ -682,6 +720,10 @@ def preview_share_setup(settings, toolbox_dir, lg, current_config=None):
         scope_desc = "全部本地对话"
 
     missing_total = sum(r["missing"] for r in rows)
+    pending_count = sum(
+        1 for it in pool_items
+        if any(it["lid"] not in member_lids.get(u, set()) for u in account_uids)
+    )
     planned_copies_total = sum(r["planned"] for r in rows) if initial_fill else 0
     return {
         "ok": True,
@@ -689,6 +731,8 @@ def preview_share_setup(settings, toolbox_dir, lg, current_config=None):
         "scope_desc": scope_desc,
         "initial_fill": initial_fill,
         "missing_total": missing_total,
+        "missing_copies_total": missing_total,
+        "pending_count": pending_count,
         "planned_copies_total": planned_copies_total,
         "rows": rows,
     }
@@ -698,33 +742,59 @@ def preview_share_setup(settings, toolbox_dir, lg, current_config=None):
 # 公开共享函数
 # ---------------------------------------------------------------------------
 
+def _disable_old_share_group(old_gid, lg):
+    """关闭共享圈时同步停用 lineage.db 中旧共享分组（保留成员等其余字段）。
+
+    幂等：group_id 为空或分组已不存在时直接返回 False。读取或保存失败抛 ShareError，
+    阻止外层把 config.json 的 share_circle_config 写成 None 而底层分组仍在随迁（fail-closed）。
+    """
+    if not old_gid:
+        return False
+    try:
+        raw = lg.groups_list()
+        gs = raw.get("groups") if isinstance(raw, dict) else raw
+        if not isinstance(gs, list):
+            raise RuntimeError("groups_list 返回格式异常")
+        target = None
+        for g in gs:
+            if isinstance(g, dict) and g.get("group_id") == old_gid:
+                target = g
+                break
+        if target is None:
+            return False
+        g_copy = copy.deepcopy(target)
+        g_copy["enabled"] = False
+        for k in list(g_copy.keys()):
+            if k.startswith("trigger_") and isinstance(g_copy[k], bool):
+                g_copy[k] = False
+        g_copy["trigger_manual"] = False
+        g_copy["trigger_relay"] = False
+        res = lg.groups_save(g_copy)
+        if isinstance(res, dict) and res.get("ok") is False:
+            raise RuntimeError(str(res.get("error") or res.get("report") or "groups_save 返回失败"))
+        return True
+    except ShareError:
+        raise
+    except Exception as exc:  # noqa: BLE001
+        raise ShareError("SHARE_DISABLE_FAILED", "停用原共享分组失败，已保留共享配置未关闭：%s" % exc)
+
+
 def apply_share_setup(settings, toolbox_dir, lg, current_config, mark_guide_done_version=None):
     settings = dict(settings or {})
     current_config = current_config or {}
-    scope_mode = settings.get("scope_mode", "all")
-    if scope_mode not in ("all", "custom", "none"):
-        raise ShareError("BAD_REQUEST", "不支持的共享范围模式")
-    content_mode = settings.get("content_mode", "all")
-    if content_mode not in ("all", "spaces", "manual"):
-        raise ShareError("BAD_REQUEST", "不支持的共享内容模式")
-
-    bool_vals = {}
-    for k, dv in (("follow_switch", True), ("follow_relay", True), ("keep_both", True), ("initial_fill", True)):
-        v = settings.get(k, dv)
-        if not isinstance(v, bool):
-            raise ShareError("BAD_REQUEST", "选项 %s 必须是布尔值" % k)
-        bool_vals[k] = v
-
-    policy = settings.get("new_account_policy", "ask")
-    if policy not in ("ask", "auto", "none"):
-        raise ShareError("BAD_REQUEST", "新绑定账号处理方式不正确")
+    scope_mode, content_mode, bool_vals, policy = _validate_circle_inputs(settings)
 
     bound = _bound_accounts(toolbox_dir)
     bound_uids = [a["uid"] for a in bound]
-    bound_set = set(bound_uids)
     label_map = {a["uid"]: a["label"] for a in bound}
 
     if scope_mode == "none":
+        raw_old_circle = current_config.get("share_circle_config")
+        old_gid = raw_old_circle.get("group_id") if isinstance(raw_old_circle, dict) else ""
+        if not (isinstance(old_gid, str) and old_gid):
+            old_c = normalize_circle_config(raw_old_circle, strict=False)
+            old_gid = (old_c or {}).get("group_id") or ""
+        disabled_group = _disable_old_share_group(old_gid, lg)
         config_patch = {
             "share_circle_config": None,
             "share_new_account_policy": policy,
@@ -732,12 +802,15 @@ def apply_share_setup(settings, toolbox_dir, lg, current_config, mark_guide_done
         }
         if mark_guide_done_version:
             config_patch["guide_done_version"] = mark_guide_done_version
+        report = "已设为暂不自动共享，各账号保持独立；默认采用复制副本方式，原对话始终保留。"
+        if disabled_group:
+            report = "已停用原共享圈自动随迁并设为暂不自动共享，各账号保持独立；已复制的对话副本保留不撤回。"
         return {
             "ok": True,
             "config_patch": config_patch,
             "circle": None,
             "group": None,
-            "report": "已设为暂不自动共享，各账号保持独立；默认采用复制副本方式，原对话始终保留。",
+            "report": report,
             "setup": {
                 "group_id": "",
                 "group_name": "",
@@ -746,11 +819,7 @@ def apply_share_setup(settings, toolbox_dir, lg, current_config, mark_guide_done
             },
         }
 
-    raw_uids = settings.get("account_uids")
-    if scope_mode == "all" and not (isinstance(raw_uids, list) and raw_uids):
-        account_uids = list(bound_uids)
-    else:
-        account_uids = [u for u in _uniq_str(raw_uids if isinstance(raw_uids, list) else []) if u in bound_set]
+    account_uids = _resolve_setup_account_uids(settings, scope_mode, bound_uids)
 
     if len(account_uids) < 2:
         raise ShareError("BAD_REQUEST", "共享圈至少需要选择 2 个已绑定账号")
@@ -1021,12 +1090,26 @@ def share_fill_now(current_config, toolbox_dir, lg, active_uid="", to_uids=None,
     )
     owners = circle["pool_owner_uids"]
 
-    if pair_from_uid and pair_to_uid:
+    if pair_from_uid or pair_to_uid:
+        if not (pair_from_uid and pair_to_uid):
+            raise ShareError("BAD_REQUEST", "pair_from_uid 与 pair_to_uid 需同时指定")
+        if pair_to_uid not in circle["account_uids"] or pair_from_uid not in circle["pool_owner_uids"]:
+            raise ShareError("BAD_REQUEST", "指定来源/目标账号不在共享圈对应范围内")
         plan = [(pair_to_uid, pair_from_uid)]
     else:
-        if isinstance(to_uids, list) and to_uids:
+        if to_uids is not None:
             members = set(circle["account_uids"])
-            targets = [u for u in _uniq_str(to_uids) if u in members]
+            if not isinstance(to_uids, list) or not to_uids:
+                raise ShareError("BAD_REQUEST", "to_uids 必须是非空列表；补齐全部成员请省略 to_uids")
+            unknown = []
+            for u in to_uids:
+                if not isinstance(u, str) or u not in members:
+                    label = str(u)
+                    if label not in unknown:
+                        unknown.append(label)
+            if unknown:
+                raise ShareError("BAD_REQUEST", "以下账号不在共享圈成员内：" + "、".join(unknown[:10]))
+            targets = _uniq_str(to_uids)
         else:
             targets = list(circle["account_uids"])
         plan = [(t, None) for t in targets]
@@ -1053,7 +1136,7 @@ def share_fill_now(current_config, toolbox_dir, lg, active_uid="", to_uids=None,
             if it["lid"] in t_lids:
                 continue
             if prefer is not None:
-                has_src = prefer in (it.get("owners") or {}) or prefer in (lid_owner_sids.get(it["lid"]) or {})
+                has_src = prefer in (it.get("owners") or {})
                 if not has_src:
                     continue
             s = _source_sid_for_item(it, t, owners, lid_owner_sids, prefer_uid=prefer)
@@ -1181,9 +1264,9 @@ def share_inherit_apply(current_config, toolbox_dir, lg, target_uids, contribute
     pool_items, _member_lids, _member_rows, _lid_owner_sids = _build_pool(
         dataset, circle["content_mode"], circle["spaces"], circle["session_ids"], new_pool_owners, lg=lg
     )
+    # 与 apply_share_setup 建组口径一致：仅取 _build_pool 过滤后属于池主且命中选择范围的会话，
+    # 不把原始 circle.session_ids（可能含圈外账号会话）未过滤并入。
     member_sids = [it["sid"] for it in pool_items]
-    if circle["content_mode"] == "manual":
-        member_sids = _uniq_str(member_sids + list(circle.get("session_ids") or []))
 
     group_dict = {
         "group_id": gid,
@@ -1203,7 +1286,7 @@ def share_inherit_apply(current_config, toolbox_dir, lg, target_uids, contribute
         "trigger_manual": old_group.get("trigger_manual", circle["follow_switch"]),
         "trigger_relay": old_group.get("trigger_relay", circle["follow_relay"]),
         "cloud_policy": old_group.get("cloud_policy") or "skip",
-        "enabled": True if old_group.get("enabled", True) else True,
+        "enabled": bool(old_group.get("enabled", True)),
     }
     lg.groups_save(group_dict)
 
@@ -1220,42 +1303,78 @@ def share_inherit_apply(current_config, toolbox_dir, lg, target_uids, contribute
     merged_cfg = dict(cfg)
     merged_cfg["share_circle_config"] = updated_circle
 
-    copied, skipped, errors = 0, 0, []
+    copied, skipped, errors, incomplete_count = 0, 0, [], 0
+    fr = None
+    ok = True
+    error_obj = None
     if fill_now:
         fill_to = new_members if contribute_own else targets
-        fr = share_fill_now(
-            merged_cfg, toolbox_dir, lg, active_uid=active_uid,
-            to_uids=fill_to, reason_kind="share_inherit_fill",
-        )
-        copied = fr.get("copied") or 0
-        skipped = fr.get("skipped") or 0
-        errors = fr.get("errors") or []
+        try:
+            fr = share_fill_now(
+                merged_cfg, toolbox_dir, lg, active_uid=active_uid,
+                to_uids=fill_to, reason_kind="share_inherit_fill",
+            )
+            if not isinstance(fr, dict):
+                raise RuntimeError("补齐返回结果格式异常")
+        except Exception as exc:  # noqa: BLE001
+            fr = {
+                "ok": False, "copied": 0, "skipped": 0, "incomplete_count": 1,
+                "errors": [{"to_uid": "", "src_sid": "", "title": "", "category": "exception", "message": str(exc)}],
+            }
+        copied = int(fr.get("copied") or 0)
+        skipped = int(fr.get("skipped") or 0)
+        errors = [e for e in (fr.get("errors") or []) if isinstance(e, dict)]
+        incomplete_count = fr.get("incomplete_count")
+        incomplete_count = int(incomplete_count) if isinstance(incomplete_count, (int, float)) and not isinstance(incomplete_count, bool) else len(errors)
+        incomplete_count = max(incomplete_count, len(errors))
+        # ok 规则与 ui-and-internals.md / share_fill_now 一致：零问题或 copied > 0 为 True；
+        # 部分补齐时 ok=True 但 errors 非空且 report 如实写未完成项，前端据 errors 非空保留弹窗并提示。
+        ok = (incomplete_count == 0 and not errors) or (copied > 0)
 
     tlabels = [label_map.get(u) or u[:8] for u in (newly_added or targets)]
     tnames = "、".join("「%s」" % x for x in tlabels)
-    if contribute_own:
-        report = "已把共享策略同步给 %s，它已有的对话也已分享进共享圈并双向补齐" % tnames
-    else:
-        report = "已把共享策略同步给 %s，圈内对话已复制给它，它的私有对话保持不外传" % tnames
     if not fill_now:
         report = "已把共享规则同步给 %s（按你的选择暂未立即补齐，可稍后在面板一键补齐）" % tnames
+        state_inherit = "刚刚 · 已同步给" + tnames
+    elif incomplete_count == 0 and not errors:
+        if copied > 0:
+            report = "已把共享策略同步给 %s，本次新复制 %d 篇会话副本（跳过 %d 份已有的）" % (tnames, copied, skipped)
+        else:
+            report = "已把共享策略同步给 %s，圈内共享内容均已是最新（本次新增复制 0 份）" % tnames
+        state_inherit = "刚刚 · 已同步给" + tnames
+    else:
+        err_summary = _format_fill_errors(errors, label_map, max_show=2) or "补齐未全部完成"
+        if copied > 0:
+            report = "共享策略已同步给 %s，本次已复制 %d 份，仍有 %d 项未完成：%s" % (tnames, copied, incomplete_count, err_summary)
+            state_inherit = "刚刚 · 部分同步给" + tnames
+        else:
+            report = "共享策略已保存给 %s，但对话补齐未完成（复制 0 份，未完成 %d 项）：%s" % (tnames, incomplete_count, err_summary)
+            state_inherit = "刚刚 · 补齐未完成"
+            ok = False
+            error_obj = {"code": "SHARE_FILL_FAILED", "message": report}
 
     state = _load_state(toolbox_dir)
-    state["last_inherit_text"] = "刚刚 · 已同步给" + tnames
+    state["last_inherit_text"] = state_inherit
     _save_state(toolbox_dir, state)
 
     status = compute_share_status(merged_cfg, toolbox_dir, lg, active_uid=active_uid)
-    return {
-        "ok": True,
+    out = {
+        "ok": ok,
         "config_patch": {"share_circle_config": updated_circle},
         "added_uids": newly_added,
         "added_labels": [label_map.get(u) or u[:8] for u in newly_added],
         "copied": copied,
         "skipped": skipped,
         "errors": errors,
+        "incomplete_count": incomplete_count,
         "status": status,
         "report": report,
     }
+    if isinstance(fr, dict) and fr.get("client_restart_hint"):
+        out["client_restart_hint"] = fr["client_restart_hint"]
+    if error_obj is not None:
+        out["error"] = error_obj
+    return out
 
 
 def dismiss_new_accounts(uids, toolbox_dir):

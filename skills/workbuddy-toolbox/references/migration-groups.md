@@ -29,7 +29,7 @@
 2. 执行迁移/复制（写操作，先确认）：
    - 移动：`... sessions migrate --to <目标账号> --ids <id,...> --mode move`（或 `--all` 显式全量）
    - 复制：`... sessions migrate --to <目标账号> --ids <id,...> --mode copy`
-   - 携带项：`--with-spaces`（移动时独占空间转归属/同名合并；复制时只复用或新建目标自有空间，绝不动源空间）、`--with-memory`、`--with-connectors`、`--with-automations`（移交源全部自动化归属，默认关闭）、`--reset-cloud-mapping`（移动专用）、`--full`（全部开启，仍受 `--mode` 控制复制还是移动）。`--dry-run` 预览不写入，且附带 `precheck` 逐条计划。
+   - 携带项：`--with-spaces`（移动时独占空间转归属/同名合并；复制时只复用或新建目标自有空间，绝不动源空间）、`--with-memory`、`--with-connectors`、`--with-automations`（移交源全部自动化归属，默认关闭）、`--reset-cloud-mapping`（移动专用，确认清理 `edge_sync_mapping` 云端映射）、`--full`（全部开启含 `--reset-cloud-mapping`，仍受 `--mode` 控制复制还是移动）。**互斥与 E3 守卫**：`--ids` 与 `--all` 互斥（同传报 `BAD_REQUEST`，不再静默全量覆盖）；`--ids` 解析为空或空选择报 `NO_SELECTION`（绝不报成引导重新登录的 `NO_SESSION`）。`move` 模式遇到源会话有 `edge_sync_mapping` 云端映射时 **E3 守卫默认拦截**（`confirm_mapping_move` 默认 False），须改用 `copy` 或在用户明确同意清理映射后加 `--reset-cloud-mapping`（`--full` 已含）再执行；实际删除映射严格按每条目 `extras.cloud_mapping` 判断，且**先对源 `edge-sync-mapping*.db` 做删前整库 `.db` 备份再删行**（备份失败则不删，fail-closed），删前行数据同时记录在清单 JSON 供回滚恢复。`--dry-run` 预览不写入（也不向 `lineage.db` 写新家族/别名，不抢 `workbuddy.db` 写锁测试），并附带 `precheck` 逐条计划。注意 `--all` 按未软删（`LIVE_SQL`）口径选取本地会话（含 `status='archived'` 归档会话）；只想迁活跃会话时请用 `--ids` 显式指定。
    - 执行前 CLI 会先做跨进程互斥（`Local\WorkBuddyToolboxMigration`）、SQLite 在线备份、`BEGIN IMMEDIATE` 与行数核对；结果写 `lineage.db` 与 v3 `backups/migrate-*.json`（含 `pre_row_json`/`post_row_json`/`pre_hash`/`post_hash` 与幂等键）。传了 `--ids` 就必须非空，空选择返回 `NO_SELECTION`（绝不当作全部）。
 3. 血缘账本、护照与指纹（只读）：
    - `... lineage overview`：全库三口径统计与家族列表（`logical_count`、`replica_count`、`version_sum`、`max_identical` 等）。
@@ -39,7 +39,8 @@
    - 历史 `backups/migrate-*.json` 会自动回填为 `manifest` 可信度的只读历史事件（含已回滚记录，幂等不重复），因此升级后即可追溯过去的移动链。工具之外发生的复制只能标「推测/未知」，不冒充事实。
    - 线性领先无损快进：`... lineage fast-forward --from-sid <领先sid> --to-sid <落后sid>`（写操作，需确认；仅当一方消息序列是另一方严格前缀时执行，先备份再追加缺失尾部，`Diverge`/`Unknown` 一律拒绝）。
 4. 回滚（写操作，需确认）：
-   - 回滚指定批次：`... sessions rollback --op-id <批次op_id>` 或 `--manifest <路径>`（`--manifest` 仅支持 `~/.workbuddy/toolbox/backups/` 根目录下的 `migrate-*.json` 历史 v2 移动清单，其它路径或非登记副本一律拒绝）；加 `--dry-run` 先看逐条回滚计划再执行。`... lineage batches` 列出全部批次与可回滚状态。
+   - 回滚指定批次：`... sessions rollback --op-id <批次op_id>` 或 `--manifest <路径>`（`--manifest` 统一限制为 `~/.workbuddy/toolbox/backups/` 根目录下的 `migrate-*.json`：同时支持在 `op_batch` 登记的 v3 清单与能通过 `lineage_event` 核验的历史 v2 移动清单；所有版本统一走 `wb_lineage` 的安全回滚通道做路径白名单、`lineage_event` 与哈希守卫校验。**`backups/` 根目录外的任意路径**（如桌面拷贝、`D:\` 导出件）一律拒绝，请把清单放回 `backups/` 或直接按 `--op-id` 回滚）；加 `--dry-run` 先看逐条回滚计划再执行。`... lineage batches` 列出全部批次与可回滚状态。
+   - **回滚数据保护（哈希 fail-closed + 文件快照比对 + 覆盖前备份）**：`recycle_clone`/`revert_move` 要求存在非空 `post_hash` 且当前内容哈希相等，缺失 `post_hash` 时安全降级保留（copy 不动、move 复制回原账号，绝不强撤）；规划后若目标 JSONL 的 `(size, mtime_ns)` 发生变化（用户在规划与回滚之间又聊了消息），写事务内复核会降级跳过文件覆盖/回收并记 `warnings`；覆盖目标 JSONL 前自动把当前文件另存为同目录 `.pre-restore-*` 备份；`revert_move` 只回退归属与经归属校验的空间，用户迁移后改过的新标题默认保留；空间/自动化回滚明细同时持久化在 `op_batch.summary_json`（清单 JSON 丢失也不漏回滚空间），回滚不完整时如实报 `partial` 与失败明细不谎称完全恢复。只读接口（`diff`/`passport`/`overview`/`precheck`）不写 `family_alias` 等账本行。
    - 安全规则（D4）：不再只回滚「最新一份」。移动项若已被再次迁走（如 A→B→C）不强拽、只跳过并如实报告；移动后在目标里又聊过新内容的，不强拽归属，而是把目标最新版**另存一份恢复副本**到原账号；复制新建的副本若内容未变则软删 DB 行并把 JSONL/目录/acp **移入 `~/.workbuddy/toolbox/recycle/`（可恢复，绝不物理删除）**，若复制后已有新对话则保留不动。绝不整库覆盖备份（避免丢无关新数据）。
 
 ### 4.1 会话分组与随切随迁（`groups`）

@@ -11,6 +11,7 @@ import copy
 import datetime as _dt
 import glob
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -18,6 +19,7 @@ import secrets
 import sqlite3
 import threading
 import time
+import unicodedata
 from collections import deque
 
 _HOOKS = {}
@@ -41,7 +43,9 @@ class _TitleError(Exception):
 
 def _err(code, message):
     msg = str(message or code)
-    return {"ok": False, "error": {"code": str(code), "message": msg}, "report": msg}
+    d = {"ok": False, "error": {"code": str(code), "message": msg}, "report": msg}
+    d.setdefault("reason", msg)
+    return d
 
 
 def _safe(fn):
@@ -113,15 +117,27 @@ def _hook(name, default=None, *args, **kwargs):
     if h is None:
         return None
     if callable(h):
+        if args or kwargs:
+            # 只在签名确实不接受传入参数时才降级无参调用；函数体内部的 TypeError 绝不重调两次
+            try:
+                sig = inspect.signature(h)
+            except (ValueError, TypeError):
+                sig = None
+            if sig is not None:
+                try:
+                    sig.bind(*args, **kwargs)
+                except TypeError:
+                    try:
+                        sig.bind()
+                    except TypeError:
+                        pass
+                    else:
+                        try:
+                            return h()
+                        except Exception:  # noqa: BLE001
+                            return None
         try:
             return h(*args, **kwargs)
-        except TypeError:
-            if args or kwargs:
-                try:
-                    return h()
-                except Exception:  # noqa: BLE001
-                    return None
-            return None
         except Exception:  # noqa: BLE001
             return None
     return h
@@ -168,22 +184,61 @@ def _current_uid():
 
 
 def _client_running():
+    """写库门禁专用：探测异常或未注入 hook 时保守视为可能在运行（返回 True）。"""
     h = _HOOKS.get("client_running")
     if callable(h):
         try:
             return bool(h())
         except Exception:  # noqa: BLE001
-            return False
-    return bool(h) if isinstance(h, bool) else False
+            return True
+    return bool(h) if isinstance(h, bool) else True
+
+
+def _is_live_deleted_at(val):
+    """与全局 LIVE_SQL 对齐：NULL / 空串 / -1（含字符串 '-1'）均视为未软删。"""
+    return val is None or val == "" or val == -1 or val == "-1"
+
+
+_LIVE_SQL_FRAG = "(deleted_at IS NULL OR CAST(deleted_at AS TEXT) IN ('', '-1'))"
+
+
+def _safe_truncate_title(s, max_len):
+    """码点安全截断：剥离尾部残留分隔符、孤立 ZWJ、组合附加符与未配对区域指示符（不写半个国旗/残缺表情）。"""
+    s = str(s or "")[:max(1, int(max_len or 1))]
+    while s:
+        ch = s[-1]
+        if (ch in "｜·-:：,，、/| \t\n\r" or ch == "\u200b" or ch == "\u200d"
+                or ch in ("\ufe0e", "\ufe0f") or unicodedata.combining(ch)):
+            s = s[:-1]
+            continue
+        break
+    # 区域指示符（国旗 emoji 半枚）：尾部连续 RI 数为奇数时去掉最后一个孤立 RI
+    ri_cnt = 0
+    for ch in reversed(s):
+        if "\U0001f1e6" <= ch <= "\U0001f1ff":
+            ri_cnt += 1
+        else:
+            break
+    if ri_cnt % 2 == 1:
+        s = s[:-1]
+        while s and (s[-1] == "\u200d" or unicodedata.combining(s[-1])):
+            s = s[:-1]
+    return s
 
 
 def _invalidate_insights():
     _hook("invalidate_insights")
 
 
+def _sqlite_ro_uri(path):
+    """生成 RFC 3986 安全的 SQLite 只读 URI（完整转义 %/?/# 与非 ASCII 路径字符）。"""
+    from urllib.parse import quote
+    p = os.path.abspath(str(path)).replace("\\", "/")
+    return "file:" + quote(p, safe="/:") + "?mode=ro"
+
+
 def _connect_ro(path):
-    p = os.path.abspath(str(path)).replace("?", "%3F").replace("#", "%23").replace("\\", "/")
-    return sqlite3.connect("file:" + p + "?mode=ro", uri=True, timeout=5)
+    return sqlite3.connect(_sqlite_ro_uri(path), uri=True, timeout=5)
 
 
 def _connect_rw(path):
@@ -404,35 +459,38 @@ def build_from_blocks(blocks, it, opts=None):
         else:
             val = _raw_value_for_block(bk, it, opts)
             if val != "" and val is not None:
-                units.append({"kind": "val", "text": str(val), "isSummary": t == "summary"})
+                units.append({"kind": "val", "text": str(val), "isSummary": t == "summary", "t": t})
+
+    def normalize_units(lst):
+        out = []
+        for u in lst:
+            u = dict(u)
+            if u["kind"] == "sep":
+                if not out:
+                    continue
+                if out[-1]["kind"] == "sep":
+                    prev_s, next_s = out[-1]["text"], u["text"]
+                    out[-1]["text"] = (next_s if (prev_s.strip() and next_s.strip()) else (prev_s + next_s))
+                else:
+                    out.append(u)
+            else:
+                out.append(u)
+        while out and out[-1]["kind"] == "sep":
+            out.pop()
+        return out
 
     clean = []
     for i, u in enumerate(units):
         if u["kind"] == "optsep":
-            later_val = False
-            for j in range(i + 1, len(units)):
-                if units[j]["kind"] == "val":
-                    later_val = True
-                    break
-                if units[j]["kind"] == "sep":
-                    break
-            if later_val:
+            # 只在紧随其后的 result 块真实存在且非空时输出可选分隔符
+            has_next_result = (i + 1 < len(units) and units[i + 1]["kind"] == "val"
+                               and units[i + 1].get("t") == "result")
+            if has_next_result:
                 if not clean or clean[-1]["kind"] != "sep":
                     clean.append({"kind": "sep", "text": u["text"]})
             continue
-        if u["kind"] == "sep":
-            if not clean:
-                continue
-            if clean[-1]["kind"] == "sep":
-                prev_s = clean[-1]["text"]
-                next_s = u["text"]
-                clean[-1]["text"] = (next_s if (prev_s.strip() and next_s.strip()) else (prev_s + next_s))
-            else:
-                clean.append({"kind": "sep", "text": u["text"]})
-        else:
-            clean.append(dict(u))
-    while clean and clean[-1]["kind"] == "sep":
-        clean.pop()
+        clean.append(u)
+    clean = normalize_units(clean)
 
     max_len = _opt(opts, "max_len", "maxLen", default=28)
     try:
@@ -448,23 +506,40 @@ def build_from_blocks(blocks, it, opts=None):
         return s
 
     s = join_now()
+    if len(s) > max_len and any(c.get("isSummary") for c in clean):
+        # 预算优先级：summary 主题 > 核心文字 > 日期/项目等装饰块；放不下时优先省略装饰前缀/后缀块
+        for drop_t in ("project", "date", "slot", "seq", "time"):
+            if len(s) <= max_len:
+                break
+            clean = normalize_units([u for u in clean if not (u["kind"] == "val" and u.get("t") == drop_t)])
+            s = join_now()
+
     summary_units = [c for c in clean if c.get("isSummary")]
     if len(s) > max_len and summary_units:
         target = summary_units[0]
         cur_len = len(target["text"])
-        while len(s) > max_len and cur_len > 4:
+        while len(s) > max_len and cur_len > 1:
             cur_len -= 1
-            target["text"] = re.sub(r"[，、·\s]+$", "", target["text"][:cur_len])
+            cand = re.sub(r"[，、·｜\s]+$", "", target["text"][:cur_len])
+            target["text"] = cand if cand else target["text"][:cur_len]
             s = join_now()
+
     if len(s) > max_len:
-        s = re.sub(r"[｜·\-:：\s]+$", "", s[:max_len])
+        # 非 summary 块仍挤占空间时，按装饰优先顺序继续省略剩余非 summary 块，绝不让主题消失
+        for drop_t in ("time", "slot", "seq", "date", "project", "family", "status"):
+            if len(s) <= max_len:
+                break
+            clean = normalize_units([u for u in clean if not (u["kind"] == "val" and u.get("t") == drop_t)])
+            s = join_now()
+    # 无论长度循环是否已收敛，最终统一剥离尾部 ZWJ/孤立区域指示符/组合符与残留分隔符，确保总长 <= max_len
+    s = _safe_truncate_title(s, max_len)
     return s
 
 
 def format_text_tpl(s):
     mp = {"日期": "date", "时间": "time", "星期": "slot", "时段": "slot", "项目": "project", "项目名": "project",
           "组名": "family", "主题组": "family", "内容": "summary", "内容概括": "summary", "概括": "summary",
-          "序号": "seq", "状态": "status", "结果": "result"}
+          "序号": "seq", "状态": "status", "结果": "result", "可选分隔": "result-sep", "结果分隔": "result-sep"}
     blocks = []
 
     def push_literal(text):
@@ -477,7 +552,7 @@ def format_text_tpl(s):
             else:
                 blocks.append({"t": "text", "v": p})
 
-    pattern = re.compile(r"\{(日期|时间|星期|时段|项目名|项目|组名|主题组|内容概括|内容|概括|序号|状态|结果)\}")
+    pattern = re.compile(r"\{(日期|时间|星期|时段|项目名|项目|组名|主题组|内容概括|内容|概括|序号|状态|结果|可选分隔|结果分隔)\}")
     last = 0
     for m in pattern.finditer(str(s or "")):
         push_literal(str(s)[last:m.start()])
@@ -496,7 +571,7 @@ def blocks_to_text(blocks):
         if t == "sep":
             out.append(bk.get("v") or "")
         elif t == "result-sep":
-            out.append("{结果}")
+            out.append("{可选分隔}")
         elif t == "text":
             out.append(bk.get("v") or "")
         else:
@@ -589,9 +664,11 @@ def _normalize_policy(p):
         out["group_id"] = str(p.get("group_id") or DEFAULT_SHARED_GROUP_ID).strip() or DEFAULT_SHARED_GROUP_ID
     else:
         out["group_id"] = ""
-    for k in ("project", "family_group", "family_root_sid", "sep_override"):
+    for k in ("project", "family_group", "family_root_sid"):
         if k in p and p[k] is not None:
             out[k] = str(p[k])
+    if "sep_override" in p and p["sep_override"] is not None:
+        out["sep_override"] = re.sub(r"[\r\n\t\x00-\x1f]+", "", str(p["sep_override"]))[:8]
     for k in ("protect_manual", "skip_empty", "rule_only", "cloud_result"):
         if k in p:
             out[k] = bool(p[k])
@@ -730,10 +807,38 @@ def _resolve_policy_from_spec(spec):
     return _normalize_policy(doc["policies"][0])
 
 
+def _invalid_blocks_reason(raw_blocks):
+    """显式入口校验用户提交的积木列表：返回 None 表示合法，否则返回原因字符串。"""
+    if not isinstance(raw_blocks, list):
+        return "积木 blocks 必须是数组"
+    if not raw_blocks:
+        return "积木 blocks 不能为空"
+    for bk in raw_blocks:
+        if not isinstance(bk, dict) or bk.get("t") not in _ALLOWED_BLOCK_T:
+            return "积木包含非法类型（合法类型见 block_types）"
+    return _invalid_blocks_empty_after_clean(raw_blocks)
+
+
+def _invalid_blocks_empty_after_clean(raw_blocks):
+    cleaned = _clean_blocks(raw_blocks)
+    if not cleaned:
+        return "没有有效的积木块"
+    if any(isinstance(bk, dict) and bk.get("t") == "sep" and not str(bk.get("v") or "").strip()
+           for bk in cleaned) and all(b.get("t") == "sep" for b in cleaned):
+        return "模板不能只有空分隔符"
+    return None
+
+
 @_safe
 def save_policy(payload):
     payload = payload or {}
     raw = payload.get("policy") or {}
+    if isinstance(raw, dict) and "custom_blocks" in raw and raw.get("custom_blocks") is not None:
+        cb_raw = raw.get("custom_blocks")
+        if cb_raw != []:
+            bad = _invalid_blocks_reason(cb_raw)
+            if bad:
+                return _err("INVALID_BLOCKS", "自定义积木无效：" + bad)
     pol = _normalize_policy(raw)
     with _STATE_LOCK:
         doc = _read_policy_doc()
@@ -756,7 +861,10 @@ def save_policy(payload):
         if not replaced:
             new_list.append(pol)
         doc["policies"] = new_list
-        if payload.get("current_id"):
+        if payload.get("set_default"):
+            # 单次加锁写盘内同时完成新建/更新与设为默认（as_new=True 时也能把新生成的 pol.id 设为默认）
+            doc["current_default_id"] = pol["id"]
+        elif payload.get("current_id"):
             doc["current_default_id"] = str(payload["current_id"])
         _write_policy_doc(doc)
     return {"ok": True, "policy": pol, "policies": doc["policies"]}
@@ -834,6 +942,10 @@ def save_template(payload):
     name = str(tpl.get("name") or "").strip()[:60]
     if not name:
         raise _TitleError("INVALID_TEMPLATE", "模板名字不能为空")
+    if tpl.get("blocks") is not None and tpl.get("blocks") != []:
+        bad_blocks = _invalid_blocks_reason(tpl.get("blocks"))
+        if bad_blocks:
+            return _err("INVALID_BLOCKS", "模板积木无效：" + bad_blocks)
     blocks = _clean_blocks(tpl.get("blocks"))
     if not blocks:
         raise _TitleError("INVALID_TEMPLATE", "模板至少放一个积木")
@@ -880,7 +992,7 @@ def _policy_blocks(policy):
         blocks = copy.deepcopy((tpl or TEMPLATES[0])["blocks"])
     else:
         blocks = copy.deepcopy(blocks)
-    sep = (policy.get("sep_override") or "").strip()
+    sep = re.sub(r"[\r\n\t\x00-\x1f]+", "", (policy.get("sep_override") or "").strip())[:8]
     if sep:
         for bk in blocks:
             if bk.get("t") == "sep":
@@ -891,6 +1003,10 @@ def _policy_blocks(policy):
 @_safe
 def preview_template(payload):
     payload = payload or {}
+    if payload.get("blocks"):
+        bad_blocks = _invalid_blocks_reason(payload.get("blocks"))
+        if bad_blocks:
+            return _err("INVALID_BLOCKS", "预览积木无效：" + bad_blocks)
     blocks = _clean_blocks(payload.get("blocks") or TEMPLATES[0]["blocks"])
     opts = {
         "rule_only": bool(payload.get("rule_only")),
@@ -1532,14 +1648,15 @@ def _query_sessions(where_sql, params, include_cols=None):
         return []
     con = _connect_ro(path)
     try:
-        cols = [c for c in SESSION_BASE_COLS if c in _table_cols(con, "sessions")]
-        if "origin" in _table_cols(con, "sessions"):
+        tbl_cols = _table_cols(con, "sessions")
+        cols = [c for c in SESSION_BASE_COLS if c in tbl_cols]
+        if "origin" in tbl_cols and "origin" not in cols:
             cols.append("origin")
-        if "tags" in _table_cols(con, "sessions"):
+        if "tags" in tbl_cols and "tags" not in cols:
             cols.append("tags")
         if include_cols:
             for c in include_cols:
-                if c in _table_cols(con, "sessions") and c not in cols:
+                if c in tbl_cols and c not in cols:
                     cols.append(c)
         sql = "SELECT %s FROM sessions" % ", ".join(cols)
         if where_sql:
@@ -1674,23 +1791,41 @@ def _extract_msg_text(obj):
     return s
 
 
+_JSONL_INDEX_CACHE = {"ts": 0.0, "root": "", "map": {}}
+
+
 def _find_jsonl(sid):
     now = time.time()
-    ent = _JSONL_PATH_CACHE.get(sid)
-    if ent and now - ent[1] < 60.0:
-        return ent[0] if ent[0] and os.path.isfile(ent[0]) else None
-    found = None
+    root = projects_dir()
+    idx = _JSONL_INDEX_CACHE
+    if idx["root"] != root or now - idx["ts"] >= 60.0 or not idx["map"]:
+        fmap = {}
+        try:
+            for dirpath, _dirnames, filenames in os.walk(root):
+                for fn in filenames:
+                    if fn.endswith(".jsonl"):
+                        stem = fn[:-6]
+                        full = os.path.join(dirpath, fn)
+                        if stem not in fmap:
+                            fmap[stem] = full
+        except Exception:  # noqa: BLE001
+            pass
+        idx["map"] = fmap
+        idx["root"] = root
+        idx["ts"] = now
+    found = idx["map"].get(sid)
+    if found and os.path.isfile(found):
+        return found
+    # 目录索引未命中时兜底一次直接 glob（兼容子目录命名变化/刚落盘文件）
     try:
-        files = [f for f in glob.glob(os.path.join(projects_dir(), "*", sid + ".jsonl")) if os.path.isfile(f)]
+        files = [f for f in glob.glob(os.path.join(root, "*", sid + ".jsonl")) if os.path.isfile(f)]
         if files:
             files.sort(key=lambda f: os.path.getmtime(f), reverse=True)
-            found = files[0]
+            idx["map"][sid] = files[0]
+            return files[0]
     except Exception:  # noqa: BLE001
-        found = None
-    if len(_JSONL_PATH_CACHE) > 2000:
-        _JSONL_PATH_CACHE.clear()
-    _JSONL_PATH_CACHE[sid] = (found or "", now)
-    return found or None
+        pass
+    return None
 
 
 def _bytes_msg_lines(buf, drop_head=False, drop_tail=False):
@@ -1801,14 +1936,18 @@ def _sample_session(m):
             if m.get("fork_sid") and boundary:
                 needle = boundary.encode("utf-8")
                 cursor = size
-                while cursor > 0 and found_abs < 0:
-                    read_start = max(0, cursor - 4194304)
+                searched = 0
+                max_lookback = 32 * 1024 * 1024  # 最多回看 32MB，避免在超大 JSONL 上无限反向扫描
+                while cursor > 0 and found_abs < 0 and searched < max_lookback:
+                    step = min(4194304, max_lookback - searched)
+                    read_start = max(0, cursor - step)
                     f.seek(read_start)
                     buf = f.read(cursor - read_start)
                     i = buf.rfind(needle)
                     if i >= 0:
                         found_abs = read_start + i
                         break
+                    searched += (cursor - read_start)
                     if read_start == 0:
                         break
                     cursor = read_start + len(needle)
@@ -1818,8 +1957,18 @@ def _sample_session(m):
                 f.readline(8 * 1024 * 1024)  # 跳过 anchor 所在整行
                 post_start = f.tell()
                 f.seek(post_start)
-                post_b = f.read()
-                post_items = _bytes_msg_lines(post_b, drop_head=False)
+                post_cap = 2 * 1024 * 1024  # 最多读锚点后 2MB
+                post_end_est = post_start + post_cap
+                post_b = f.read(post_cap)
+                post_lines = _bytes_msg_lines(post_b, drop_head=False, drop_tail=(size > post_end_est))
+                # 若 2MB 窗口未覆盖到文件尾，再补读文件末尾 384KB 窗口保证尾部样本不丢
+                if size > post_end_est:
+                    f.seek(max(post_start, size - 393216))
+                    tail_b = f.read()
+                    tail_lines = _bytes_msg_lines(tail_b, drop_head=True, drop_tail=True)
+                    post_items = post_lines + tail_lines
+                else:
+                    post_items = post_lines
                 inc_users_raw = [x for x in post_items if x[1]]
                 if not inc_users_raw:
                     res = {
@@ -1901,9 +2050,8 @@ def _query_wb_by_ids(sids):
     out = {}
     con = _connect_ro(db_file())
     try:
-        cols = [c for c in SESSION_BASE_COLS if c in _table_cols(con, "sessions")]
-        if "conversation_origin" not in cols:
-            pass
+        tbl_cols = _table_cols(con, "sessions")
+        cols = [c for c in SESSION_BASE_COLS if c in tbl_cols]
         uniq = list(dict.fromkeys(str(s) for s in sids if s))
         for i in range(0, len(uniq), 400):
             chunk = uniq[i:i + 400]
@@ -1923,86 +2071,12 @@ def _match_replicas_for_source(src_row, target_uid, ldb_con=None):
     """严格血缘匹配目标账号本地副本。
 
     返回 {"candidates": [wb_row_dict...], "ambiguous": bool}。
-    绝不按标题文本配对，绝跨源 uid 挂错。
+    只认精确副本关系（instance.cloned_from_sid 或未撤销的 type='copy' 血缘事件），绝不按 logical_id 或标题瞎配对。
     """
+    src_sid = str(src_row.get("sid") or "") if isinstance(src_row, dict) else ""
     target_uid = str(target_uid)
-    src_sid = src_row["sid"]
-    src_uid = src_row.get("uid") or ""
-    own_con = False
-    if ldb_con is None:
-        ldb_con = _read_lineage_ro()
-        own_con = ldb_con is not None
-    try:
-        exact_ids = set()
-        logical_ids = set()
-        logical_sids = set()
-        if ldb_con is not None:
-            try:
-                if _table_exists(ldb_con, "family_alias"):
-                    for r in ldb_con.execute("SELECT logical_id FROM family_alias WHERE sid=?", (src_sid,)).fetchall():
-                        if r[0]:
-                            logical_ids.add(str(r[0]))
-                if _table_exists(ldb_con, "instance"):
-                    for r in ldb_con.execute("SELECT logical_id FROM instance WHERE sid=?", (src_sid,)).fetchall():
-                        if r[0]:
-                            logical_ids.add(str(r[0]))
-                    for r in ldb_con.execute("SELECT sid FROM instance WHERE cloned_from_sid=? AND last_uid=?",
-                                             (src_sid, target_uid)).fetchall():
-                        if r[0] and str(r[0]) != src_sid:
-                            exact_ids.add(str(r[0]))
-                if _table_exists(ldb_con, "lineage_event"):
-                    for r in ldb_con.execute(
-                            "SELECT dst_sid FROM lineage_event WHERE src_sid=? AND to_uid=? AND dst_sid IS NOT NULL",
-                            (src_sid, target_uid)).fetchall():
-                        if r[0] and str(r[0]) != src_sid:
-                            exact_ids.add(str(r[0]))
-                if logical_ids and _table_exists(ldb_con, "instance"):
-                    lids = list(logical_ids)[:50]
-                    marks = ",".join("?" for _ in lids)
-                    for r in ldb_con.execute(
-                            "SELECT sid FROM instance WHERE logical_id IN (%s) AND last_uid=?" % marks,
-                            lids + [target_uid]).fetchall():
-                        if r[0] and str(r[0]) != src_sid:
-                            logical_sids.add(str(r[0]))
-            except Exception:  # noqa: BLE001
-                pass
-
-        all_cand_ids = exact_ids | logical_sids
-        wb_rows = _query_wb_by_ids(list(all_cand_ids))
-
-        def verified(sid):
-            r = wb_rows.get(sid)
-            if not r:
-                return None
-            if str(r.get("user_id") or "") != target_uid:
-                return None
-            if (r.get("transport") or "local") != "local":
-                return None
-            if r.get("deleted_at") is not None:
-                return None
-            # 防止目标本身又恰好等于源本
-            if src_uid and str(r.get("user_id")) == src_uid and target_uid != src_uid:
-                return None
-            return r
-
-        exact_verified = [r for s in sorted(exact_ids) if verified(s) for r in [verified(s)]]
-        if len(exact_verified) == 1:
-            return {"candidates": exact_verified, "ambiguous": False}
-        if len(exact_verified) > 1:
-            return {"candidates": [], "ambiguous": True}
-
-        logical_verified = [r for s in sorted(logical_sids) if verified(s) for r in [verified(s)]]
-        if len(logical_verified) == 1:
-            return {"candidates": logical_verified, "ambiguous": False}
-        if len(logical_verified) > 1:
-            return {"candidates": [], "ambiguous": True}
-        return {"candidates": [], "ambiguous": False}
-    finally:
-        if own_con and ldb_con is not None:
-            try:
-                ldb_con.close()
-            except Exception:  # noqa: BLE001
-                pass
+    out = _match_replicas_for_sources_batch([src_row], [target_uid], ldb_con=ldb_con)
+    return out.get((src_sid, target_uid), {"candidates": [], "ambiguous": False})
 
 
 def _match_replicas_for_sources_batch(src_rows, target_uids, ldb_con=None):
@@ -2034,8 +2108,7 @@ def _match_replicas_for_sources_batch(src_rows, target_uids, ldb_con=None):
 
     try:
         exact_by_pair = {(s, tu): set() for s in src_sids for tu in target_uids}
-        logical_sids_by_pair = {(s, tu): set() for s in src_sids for tu in target_uids}
-        logical_ids_by_src = {s: set() for s in src_sids}
+        cloned_by_src = {s: set() for s in src_sids}
 
         def _chunks(values, size=400):
             vals = list(values)
@@ -2043,108 +2116,80 @@ def _match_replicas_for_sources_batch(src_rows, target_uids, ldb_con=None):
                 yield vals[i:i + size]
 
         if ldb_con is not None:
-            # 表是否存在只在循环外检查一次
-            has_alias = _table_exists(ldb_con, "family_alias")
             has_inst = _table_exists(ldb_con, "instance")
             has_event = _table_exists(ldb_con, "lineage_event")
-
-            if has_alias:
-                try:
-                    for chunk in _chunks(src_sids):
-                        marks = ",".join("?" for _ in chunk)
-                        for r in ldb_con.execute(
-                                "SELECT sid, logical_id FROM family_alias WHERE sid IN (%s)" % marks, chunk).fetchall():
-                            if r[0] and r[1] and str(r[0]) in logical_ids_by_src:
-                                logical_ids_by_src[str(r[0])].add(str(r[1]))
-                except Exception:  # noqa: BLE001
-                    pass
 
             if has_inst:
                 try:
                     for chunk in _chunks(src_sids):
                         marks = ",".join("?" for _ in chunk)
                         for r in ldb_con.execute(
-                                "SELECT sid, logical_id FROM instance WHERE sid IN (%s)" % marks, chunk).fetchall():
-                            if r[0] and r[1] and str(r[0]) in logical_ids_by_src:
-                                logical_ids_by_src[str(r[0])].add(str(r[1]))
-                except Exception:  # noqa: BLE001
-                    pass
-
-                try:
-                    for chunk in _chunks(src_sids):
-                        marks = ",".join("?" for _ in chunk)
-                        for r in ldb_con.execute(
-                                "SELECT cloned_from_sid, sid, last_uid FROM instance WHERE cloned_from_sid IN (%s)" % marks,
+                                "SELECT cloned_from_sid, sid FROM instance WHERE cloned_from_sid IN (%s)" % marks,
                                 chunk).fetchall():
                             if not (r[0] and r[1]):
                                 continue
                             src_s = str(r[0])
                             cand_sid = str(r[1])
-                            if src_s not in logical_ids_by_src or cand_sid == src_s:
-                                continue
-                            last_uid = "" if r[2] is None else str(r[2])
-                            for tu in target_uids:
-                                if last_uid == tu:
-                                    exact_by_pair[(src_s, tu)].add(cand_sid)
+                            if src_s in cloned_by_src and cand_sid != src_s:
+                                cloned_by_src[src_s].add(cand_sid)
                 except Exception:  # noqa: BLE001
                     pass
 
             if has_event:
                 try:
+                    copy_events = []
                     for chunk in _chunks(src_sids):
                         marks = ",".join("?" for _ in chunk)
                         for r in ldb_con.execute(
-                                "SELECT src_sid, to_uid, dst_sid FROM lineage_event "
-                                "WHERE src_sid IN (%s) AND dst_sid IS NOT NULL" % marks, chunk).fetchall():
-                            if not (r[0] and r[2]):
-                                continue
-                            src_s = str(r[0])
-                            cand_sid = str(r[2])
-                            if src_s not in logical_ids_by_src or cand_sid == src_s:
-                                continue
-                            to_uid = "" if r[1] is None else str(r[1])
-                            for tu in target_uids:
-                                if to_uid == tu:
-                                    exact_by_pair[(src_s, tu)].add(cand_sid)
+                                "SELECT id, src_sid, to_uid, dst_sid FROM lineage_event "
+                                "WHERE type='copy' AND src_sid IN (%s) AND dst_sid IS NOT NULL" % marks,
+                                chunk).fetchall():
+                            if r[1] and r[3]:
+                                copy_events.append((r[0] or 0, str(r[1]), "" if r[2] is None else str(r[2]), str(r[3])))
+                    # 已被回滚撤销的 copy 事件（存在同 (src_sid, dst_sid) 且 id 更晚的 rollback 事件）排除
+                    rb_max_id = {}
+                    for chunk in _chunks(src_sids):
+                        marks = ",".join("?" for _ in chunk)
+                        for r in ldb_con.execute(
+                                "SELECT MAX(id), src_sid, dst_sid FROM lineage_event "
+                                "WHERE type='rollback' AND src_sid IN (%s) AND dst_sid IS NOT NULL "
+                                "GROUP BY src_sid, dst_sid" % marks, chunk).fetchall():
+                            if r[1] and r[2] and r[0] is not None:
+                                rb_max_id[(str(r[1]), str(r[2]))] = int(r[0])
+                    for eid, src_s, to_uid, cand_sid in copy_events:
+                        if cand_sid == src_s or src_s not in cloned_by_src:
+                            continue
+                        if rb_max_id.get((src_s, cand_sid), -1) > eid:
+                            continue
+                        for tu in target_uids:
+                            if to_uid == tu:
+                                exact_by_pair[(src_s, tu)].add(cand_sid)
                 except Exception:  # noqa: BLE001
                     pass
 
-            if has_inst:
-                # 与原逻辑一致：每个源的 logical_ids 最多取 [:50] 个
-                src_lids_limited = {s: set(list(logical_ids_by_src[s])[:50]) for s in src_sids}
-                union_lids = set()
-                for lids in src_lids_limited.values():
-                    union_lids |= lids
-                srcs_by_lid = {}
-                for s, lids in src_lids_limited.items():
-                    for lid in lids:
-                        srcs_by_lid.setdefault(lid, []).append(s)
-                if union_lids:
-                    try:
-                        for chunk in _chunks(sorted(union_lids)):
-                            marks = ",".join("?" for _ in chunk)
-                            for r in ldb_con.execute(
-                                    "SELECT sid, logical_id, last_uid FROM instance "
-                                    "WHERE logical_id IN (%s)" % marks, chunk).fetchall():
-                                if not (r[0] and r[1]):
-                                    continue
-                                cand_sid = str(r[0])
-                                lid = str(r[1])
-                                last_uid = "" if r[2] is None else str(r[2])
-                                for src_s in srcs_by_lid.get(lid, []):
-                                    if cand_sid == src_s:
-                                        continue
-                                    for tu in target_uids:
-                                        if last_uid == tu:
-                                            logical_sids_by_pair[(src_s, tu)].add(cand_sid)
-                    except Exception:  # noqa: BLE001
-                        pass
+        # cloned_from_sid 直接指向源会话的克隆候选（实时归属由 verified 按 workbuddy.db user_id 复核）
+        for src_s, cset in cloned_by_src.items():
+            for cand_sid in cset:
+                for tu in target_uids:
+                    exact_by_pair[(src_s, tu)].add(cand_sid)
 
         all_cand_ids = set()
         for ids in exact_by_pair.values():
             all_cand_ids |= ids
-        for ids in logical_sids_by_pair.values():
-            all_cand_ids |= ids
+
+        recycled_sids = set()
+        if ldb_con is not None and all_cand_ids and _table_exists(ldb_con, "instance"):
+            try:
+                for chunk in _chunks(sorted(all_cand_ids)):
+                    marks = ",".join("?" for _ in chunk)
+                    for r in ldb_con.execute(
+                            "SELECT sid FROM instance WHERE sid IN (%s) "
+                            "AND recycled_at IS NOT NULL AND recycled_at != ''" % marks, chunk).fetchall():
+                        if r[0]:
+                            recycled_sids.add(str(r[0]))
+            except Exception:  # noqa: BLE001
+                pass
+
         # 全局只连一次 workbuddy.db 查询候选行
         wb_rows = _query_wb_by_ids(list(all_cand_ids))
 
@@ -2152,11 +2197,13 @@ def _match_replicas_for_sources_batch(src_rows, target_uids, ldb_con=None):
             r = wb_rows.get(sid)
             if not r:
                 return None
+            if sid in recycled_sids:
+                return None
             if str(r.get("user_id") or "") != target_uid:
                 return None
-            if (r.get("transport") or "local") != "local":
+            if r.get("transport") not in ("local", None):
                 return None
-            if r.get("deleted_at") is not None:
+            if not _is_live_deleted_at(r.get("deleted_at")):
                 return None
             # 防止目标本身又恰好等于源本
             if src_uid and str(r.get("user_id")) == src_uid and target_uid != src_uid:
@@ -2173,19 +2220,7 @@ def _match_replicas_for_sources_batch(src_rows, target_uids, ldb_con=None):
                         exact_verified.append(vr)
                 if len(exact_verified) == 1:
                     results[(s, tu)] = {"candidates": exact_verified, "ambiguous": False}
-                    continue
-                if len(exact_verified) > 1:
-                    results[(s, tu)] = {"candidates": [], "ambiguous": True}
-                    continue
-
-                logical_verified = []
-                for cand_s in sorted(logical_sids_by_pair[(s, tu)]):
-                    vr = verified(cand_s, tu, src_uid)
-                    if vr:
-                        logical_verified.append(vr)
-                if len(logical_verified) == 1:
-                    results[(s, tu)] = {"candidates": logical_verified, "ambiguous": False}
-                elif len(logical_verified) > 1:
+                elif len(exact_verified) > 1:
                     results[(s, tu)] = {"candidates": [], "ambiguous": True}
         return results
     finally:
@@ -2241,9 +2276,19 @@ def _migration_sync_state_inner(policy=None, group_info=None):
                 break
     eff_pol = policy if isinstance(policy, dict) else default_pol
 
-    # 引用【对话迁移】里的共享圈配置（取圈内目标账号 allowed_target_uids），与命名范围 scope 解耦
+    # 引用【对话迁移】里的共享圈配置（取圈内目标账号 allowed_target_uids），与命名范围 scope 解耦。
+    # 总开关接管时，实际同步分组必须与总开关前置检查批准的分组一致，不能各自回退到策略 group_id 或默认硬编码组。
     gid_raw = (eff_pol or {}).get("group_id") or DEFAULT_SHARED_GROUP_ID
     group_id = str(gid_raw).strip() or DEFAULT_SHARED_GROUP_ID
+    if _auto_title_master_switch() is True:
+        h_approved = _HOOKS.get("title_auto_sync_group")
+        if callable(h_approved):
+            try:
+                sg = h_approved()
+                if isinstance(sg, dict) and str(sg.get("group_id") or "").strip():
+                    group_id = str(sg["group_id"]).strip()
+            except Exception:  # noqa: BLE001
+                pass
 
     gi = group_info if isinstance(group_info, dict) else None
     h_targets = _HOOKS.get("group_sync_targets")
@@ -2257,8 +2302,13 @@ def _migration_sync_state_inner(policy=None, group_info=None):
     group_err = ""
     group_name = ""
     if gi is not None:
-        if isinstance(gi, dict) and gi.get("ok") is True:
+        if isinstance(gi, dict) and gi.get("ok") is True and gi.get("enabled") is not False:
             raw_targets = [str(u) for u in (gi.get("allowed_target_uids") or []) if str(u or "").strip()]
+            group_name = str(gi.get("group_name") or "")
+        elif isinstance(gi, dict) and gi.get("ok") is True and gi.get("enabled") is False:
+            group_ok = False
+            raw_targets = []
+            group_err = "共享圈规则当前是停用状态"
             group_name = str(gi.get("group_name") or "")
         else:
             group_ok = False
@@ -2635,7 +2685,8 @@ def _preview_inner(spec):
         clauses.append("user_id=?")
         params.append(uid)
     if not include_deleted:
-        clauses.append("((transport='local' AND deleted_at IS NULL) OR (transport='cloud' AND deleted_at=-1))")
+        clauses.append("(((transport='local' OR transport IS NULL) AND " + _LIVE_SQL_FRAG +
+                       ") OR (transport='cloud' AND " + _LIVE_SQL_FRAG + "))")
     if not include_archived:
         clauses.append("status != 'archived'")
 
@@ -2682,6 +2733,12 @@ def _preview_inner(spec):
         manual = _is_manual_row(r)
         if not in_scope and sid not in force_ids:
             out_of_scope += 1
+            continue
+        if manual and policy.get("protect_manual", True) and sid not in force_ids:
+            skipped.append({
+                "sid": sid, "title": r["display_title"],
+                "reason": "你自己手动改过的名字（保护不动）", "forceable": True,
+            })
             continue
 
         samp = _sample_session(r)
@@ -3151,6 +3208,13 @@ def _gen_plan_id():
 @_safe
 def create_plan(spec):
     spec = spec or {}
+    if not isinstance(spec, dict):
+        return _err("BAD_JSON", "参数必须是对象")
+    raw_edits = spec.get("edits")
+    if raw_edits is not None and not isinstance(raw_edits, list):
+        return _err("BAD_JSON", "edits 必须是 [{sid, draft}] 数组")
+    if isinstance(raw_edits, list) and any(not isinstance(e, dict) or not e.get("sid") for e in raw_edits):
+        return _err("BAD_JSON", "edits 元素必须是含 sid 的对象：[{sid, draft}]")
     pv = _preview_inner(spec)
     policy = pv["policy"]
     with _STATE_LOCK:
@@ -3162,7 +3226,7 @@ def create_plan(spec):
         meta_map = pv_internal["meta_map"]
         req_mode = str(spec.get("edits_mode") or "").strip() == "requirement"
         edits_map = {}
-        for e in (spec.get("edits") or []):
+        for e in (raw_edits or []):
             if isinstance(e, dict) and e.get("sid"):
                 val = e.get("draft", e.get("title", ""))
                 cd = _clean_draft_title(val)
@@ -3259,6 +3323,8 @@ def get_plan(plan_id):
             sc[st] += 1
         items.append({
             "sid": it["sid"], "title": it.get("pre_custom_title") or it.get("pre_title") or it.get("title") or "",
+            "orig_title": it.get("pre_custom_title") or it.get("pre_title") or it.get("title") or "",
+            "needs_ai": bool(it.get("needs_ai")),
             "draft": it.get("draft") or "", "status": st, "error_code": it.get("error_code"),
             "error_msg": it.get("error_msg"), "transport": it.get("transport"), "selected": bool(it.get("selected")),
             "user_requirement": it.get("user_requirement") or "", "manual_edit": bool(it.get("manual_edit")),
@@ -3274,22 +3340,33 @@ def get_plan(plan_id):
 
 @_safe
 def draft_plan(plan_id, drafts):
+    if not isinstance(drafts, list) or any(not isinstance(d, dict) for d in drafts):
+        return _err("BAD_JSON", "drafts 必须是 [{sid, ...}] 数组")
+    max_len = 28
     with _STATE_LOCK:
         job = _load_job(plan_id)
         policy = job.get("policy") or {}
+        try:
+            max_len = max(1, int(policy.get("max_len", 28)))
+        except Exception:  # noqa: BLE001
+            max_len = 28
         blocks = _policy_blocks(policy)
         opts = {"rule_only": bool(policy.get("rule_only")), "max_len": policy.get("max_len", 28),
                 "cloud_result": bool(policy.get("cloud_result"))}
         draft_map = {}
-        for d in (drafts or []):
-            if isinstance(d, dict) and d.get("sid"):
+        for d in drafts:
+            if d.get("sid"):
                 draft_map[str(d["sid"])] = d
 
+        protected_statuses = ("applied", "unchanged", "rolled_back", "rollback_queued")
+        has_applied_item = any(it.get("status") in ("applied", "unchanged") for it in job.get("items", []))
         changed = []
         count = 0
         for it in job.get("items", []):
             sid = it["sid"]
             if not it.get("selected") or sid not in draft_map:
+                continue
+            if it.get("status") in protected_statuses:
                 continue
             d = draft_map[sid]
             has_explicit_title = isinstance(d.get("title"), str) and bool(d["title"].strip())
@@ -3304,11 +3381,13 @@ def draft_plan(plan_id, drafts):
                 ctx["topic"] = s_clean
                 ctx["short"] = s_clean[:12]
                 new_draft = build_from_blocks(blocks, ctx, opts)
-            if not new_draft and isinstance(d.get("title"), str) and d["title"].strip():
+            if not new_draft and has_explicit_title:
                 new_draft = _clean_draft_title(d["title"])
             if not new_draft:
                 continue
-            new_draft = _clean_draft_title(new_draft)
+            new_draft = _safe_truncate_title(_clean_draft_title(new_draft), max_len) or _clean_draft_title(new_draft)[:max_len]
+            if not new_draft:
+                continue
             it["draft"] = new_draft
             it["new_title"] = new_draft
             it["needs_ai"] = False
@@ -3318,15 +3397,21 @@ def draft_plan(plan_id, drafts):
             count += 1
             changed.append((sid, new_draft))
 
-        job["status"] = "drafted"
+        if count == 0:
+            return _err("DRAFT_NO_MATCH", "没有可写入的归纳草稿（drafts 为空、sid 均不属于该计划或条目已定稿不可重复起草）")
+
+        if not has_applied_item:
+            job["status"] = "drafted"
         _save_job(job)
         with _ledger_rw() as con:
             for sid, nd in changed:
                 con.execute(
                     "UPDATE title_item SET new_title=?, status='drafted', updated_at=? "
-                    "WHERE batch_id=? AND sid=? AND role='local_primary' AND target_uid='' AND status NOT IN ('applied','rolled_back')",
+                    "WHERE batch_id=? AND sid=? AND role='local_primary' AND target_uid='' "
+                    "AND status NOT IN ('applied','unchanged','rolled_back','rollback_queued')",
                     (nd, _now_ms(), plan_id, sid))
-            con.execute("UPDATE title_batch SET status='drafted', updated_at=? WHERE id=?", (_now_ms(), plan_id))
+            if not has_applied_item:
+                con.execute("UPDATE title_batch SET status='drafted', updated_at=? WHERE id=?", (_now_ms(), plan_id))
 
     return {"ok": True, "plan_id": plan_id, "drafted": count, "report": "已把 %d 条 AI 主题拼成完整标题" % count}
 
@@ -3384,6 +3469,10 @@ def apply_plan(plan_id, via="prepare", edits=None, selected_sids=None, confirmed
         return _err("CONFIRM_REQUIRED", "直接写本地数据库前需要先确认")
     if via not in ("prepare", "sqlite"):
         return _err("INVALID_VIA", "不支持的写回方式：%s" % via)
+    if edits is not None and not isinstance(edits, list):
+        return _err("BAD_JSON", "edits 必须是 [{sid, draft}] 数组")
+    if isinstance(edits, list) and any(not isinstance(e, dict) or not e.get("sid") for e in edits):
+        return _err("BAD_JSON", "edits 元素必须是含 sid 的对象")
 
     with _STATE_LOCK:
         job = _load_job(plan_id)
@@ -3397,11 +3486,15 @@ def apply_plan(plan_id, via="prepare", edits=None, selected_sids=None, confirmed
                     if cd:
                         emap[str(e["sid"])] = cd
             for it in job.get("items", []):
-                if it["sid"] in emap:
+                if it["sid"] in emap and it.get("status") not in ("applied", "unchanged", "rolled_back", "rollback_queued"):
                     it["draft"] = emap[it["sid"]]
                     it["new_title"] = emap[it["sid"]]
                     it["needs_ai"] = False
+                    if it.get("status") in ("pending_ai", "prepared"):
+                        it["status"] = "drafted"
         if selected_sids is not None:
+            if not isinstance(selected_sids, list):
+                return _err("BAD_JSON", "selected_sids 必须是数组")
             sset = {str(x) for x in selected_sids}
             for it in job.get("items", []):
                 it["selected"] = it["sid"] in sset
@@ -3415,7 +3508,13 @@ def apply_plan(plan_id, via="prepare", edits=None, selected_sids=None, confirmed
             mcp_calls = []
             skipped = []
             queued_sids = []
+            skipped_pending_ai = 0
             for it in _selected_work_items(job):
+                if it.get("needs_ai") and it.get("status") not in ("drafted",):
+                    skipped_pending_ai += 1
+                    skipped.append({"sid": it["sid"], "reason": "PENDING_AI_NOT_DRAFTED",
+                                    "message": "待 AI 归纳，尚未执行 titles draft 定稿"})
+                    continue
                 draft = _clean_draft_title(it.get("draft"))
                 if not draft:
                     skipped.append({"sid": it["sid"], "reason": "新标题为空，已跳过"})
@@ -3428,7 +3527,7 @@ def apply_plan(plan_id, via="prepare", edits=None, selected_sids=None, confirmed
                 it["new_title"] = draft
                 mcp_calls.append({"conversationId": it["sid"], "title": draft})
                 queued_sids.append(it["sid"])
-            job["status"] = "queued"
+            job["status"] = "queued" if mcp_calls else (job.get("status") or "prepared")
             job["via"] = "mcp"
             _save_job(job)
             with _ledger_rw() as con:
@@ -3436,12 +3535,17 @@ def apply_plan(plan_id, via="prepare", edits=None, selected_sids=None, confirmed
                     con.execute(
                         "UPDATE title_item SET status='queued', updated_at=? WHERE batch_id=? AND sid=? AND role='local_primary'",
                         (_now_ms(), plan_id, sid))
-                _upsert_ledger_batch(con, plan_id, job.get("policy") or {}, "mcp", "queued",
+                _upsert_ledger_batch(con, plan_id, job.get("policy") or {}, "mcp", "queued" if mcp_calls else job["status"],
                                      job.get("created_at"), {"pol_name": (job.get("policy") or {}).get("name"), "count": len(mcp_calls)})
         report = "已生成 %d 条官方改名参数，请在会话里让 AI 调用官方改名工具执行" % len(mcp_calls)
-        return {"ok": True, "via": "mcp", "plan_id": plan_id, "mcp_calls": mcp_calls, "skipped": skipped, "report": report}
+        if skipped_pending_ai:
+            report += "（%d 条待 AI 归纳项未生成参数，请先执行 titles draft）" % skipped_pending_ai
+        return {"ok": True, "via": "mcp", "plan_id": plan_id, "mcp_calls": mcp_calls, "skipped": skipped,
+                "skipped_pending_ai": skipped_pending_ai, "report": report}
 
     # via == sqlite
+    if not cur_uid:
+        return _err("CURRENT_UID_REQUIRED", "无法确认当前登录账号 uid，拒绝直写会话库")
     if _client_running() and not allow_while_client_running:
         return _err("CLIENT_RUNNING_CONFIRM_REQUIRED",
                     "客户端正在运行，直接写库不会立即刷新界面内存，需重开列表或重启软件才完全显示；确认继续或改用 AI 官方工具")
@@ -3450,7 +3554,13 @@ def apply_plan(plan_id, via="prepare", edits=None, selected_sids=None, confirmed
         job = _load_job(plan_id)
     skipped = []
     candidates = []
+    skipped_pending_ai = 0
     for it in _selected_work_items(job):
+        if it.get("needs_ai") and it.get("status") not in ("drafted",):
+            skipped_pending_ai += 1
+            skipped.append({"sid": it["sid"], "reason": "PENDING_AI_NOT_DRAFTED",
+                            "code": "PENDING_AI_NOT_DRAFTED", "message": "待 AI 归纳，请先执行 titles draft"})
+            continue
         draft = _clean_draft_title(it.get("draft") or it.get("new_title"))
         if not draft:
             skipped.append({"sid": it["sid"], "reason": "新标题为空，已跳过"})
@@ -3459,14 +3569,16 @@ def apply_plan(plan_id, via="prepare", edits=None, selected_sids=None, confirmed
         if it.get("transport") != "local":
             skipped.append({"sid": it["sid"], "reason": "云端任务请用 AI 官方工具改"})
             continue
-        if cur_uid and it.get("uid") != cur_uid:
-            skipped.append({"sid": it["sid"], "reason": "非当前登录账号，请通过账号同步通道处理"})
+        if it.get("uid") != cur_uid:
+            skipped.append({"sid": it["sid"], "reason": "非当前登录账号，请通过账号同步通道处理", "code": "UID_MISMATCH"})
             continue
         candidates.append(it)
 
     counts = {"applied": 0, "unchanged": 0, "failed": 0, "skipped": len(skipped)}
     cache_updates = []
     applied_sids = set()
+    guard_mismatch_sids = set()
+    hard_failed = 0
 
     if candidates:
         with _write_lock(timeout=5.0):
@@ -3476,35 +3588,61 @@ def apply_plan(plan_id, via="prepare", edits=None, selected_sids=None, confirmed
                 con.execute("BEGIN IMMEDIATE")
                 for it in candidates:
                     sid = it["sid"]
-                    row = con.execute("SELECT title, custom_title FROM sessions WHERE id=?", (sid,)).fetchone()
-                    was_applied = bool(it.get("post_hash")) and it.get("status") in ("applied", "unchanged")
-                    expected_hash = it.get("post_hash") if was_applied else it.get("pre_hash")
-                    new_t_preview = it.get("draft") or it.get("new_title") or ""
-                    if not row or (title_hash(row[0], row[1]) != expected_hash and
-                                   not (row[0] == new_t_preview and (row[1] or "") == new_t_preview)):
+                    row = con.execute(
+                        "SELECT title, custom_title, user_id, transport, deleted_at FROM sessions WHERE id=?",
+                        (sid,)).fetchone()
+                    new_t = it["draft"]
+                    if (not row or str(row[2] or "") != cur_uid or row[3] not in ("local", None)
+                            or not _is_live_deleted_at(row[4])):
                         counts["skipped"] += 1
+                        skipped.append({"sid": sid, "reason": "会话已不属于当前账号或已删除/非本地，已安全跳过",
+                                        "code": "ACCOUNT_OR_STATE_CHANGED"})
+                        continue
+                    old_t, old_ct = row[0], row[1]
+                    cur_hash = title_hash(old_t, old_ct)
+                    was_applied = bool(it.get("post_hash"))
+                    same_as_target = (old_t == new_t and (old_ct or "") == new_t)
+                    # 已应用幂等：当前库内已是上次应用结果（post_hash 匹配）或本次目标标题
+                    if (was_applied and cur_hash == it.get("post_hash")) or (was_applied and same_as_target):
+                        if it.get("status") not in ("applied", "unchanged"):
+                            it["status"] = "applied"
+                        it["new_title"] = old_t if old_t == new_t else it.get("new_title")
+                        it["post_title"], it["post_custom_title"] = old_t, old_ct
+                        counts["unchanged"] += 1
+                        continue
+                    if cur_hash != it.get("pre_hash") and not same_as_target:
+                        counts["failed"] += 1
+                        guard_mismatch_sids.add(sid)
                         skipped.append({"sid": sid, "reason": "guard_mismatch", "code": "guard_mismatch",
                                         "message": "这条会话在你预览后又被改过，已安全跳过"})
                         if was_applied:
-                            # 此前已成功应用过：不抹掉账本里的 applied 回滚记录，只记录本次未写入说明
+                            # 此前已成功应用过：不抹掉账本里的 applied 回执记录，只记录本次未写入说明
                             it["last_apply_note"] = "当前标题与上次应用结果不一致，本次未改动"
                         else:
                             it["status"] = "skipped"
                             it["error_code"] = "guard_mismatch"
                             it["error_msg"] = "当前标题与计划时不一致，已跳过"
                         continue
-                    new_t = it["draft"]
-                    old_t, old_ct = row[0], row[1]
-                    if old_t == new_t and (old_ct or "") == new_t:
+                    if same_as_target:
                         it["status"] = "applied"
                         it["new_title"] = new_t
                         it["post_title"] = old_t
                         it["post_custom_title"] = old_ct
-                        it["post_hash"] = title_hash(old_t, old_ct)
+                        it["post_hash"] = cur_hash
                         counts["unchanged"] += 1
                         applied_sids.add(sid)
                         continue
-                    con.execute("UPDATE sessions SET title=?, custom_title=? WHERE id=?", (new_t, new_t, sid))
+                    cur_w = con.execute(
+                        "UPDATE sessions SET title=?, custom_title=? WHERE id=? AND user_id=?",
+                        (new_t, new_t, sid, cur_uid))
+                    if cur_w.rowcount != 1:
+                        hard_failed += 1
+                        counts["failed"] += 1
+                        it["status"] = "failed" if not was_applied else it.get("status")
+                        it["error_code"] = "WRITE_CONFLICT"
+                        it["error_msg"] = "写库时归属发生变化，未写入"
+                        skipped.append({"sid": sid, "reason": "写库时归属发生变化，未写入", "code": "WRITE_CONFLICT"})
+                        continue
                     _apply_cloud_title_meta(con, sid, 1)
                     it["status"] = "applied"
                     it["new_title"] = new_t
@@ -3513,6 +3651,7 @@ def apply_plan(plan_id, via="prepare", edits=None, selected_sids=None, confirmed
                     it["post_hash"] = title_hash(new_t, new_t)
                     it["error_code"] = None
                     it["error_msg"] = None
+                    it.pop("external_edit", None)
                     counts["applied"] += 1
                     applied_sids.add(sid)
                     cache_updates.append((sid, new_t, new_t))
@@ -3526,12 +3665,6 @@ def apply_plan(plan_id, via="prepare", edits=None, selected_sids=None, confirmed
             finally:
                 con.close()
 
-    job["via"] = "sqlite"
-    job["status"] = "applied" if counts["failed"] == 0 else "partial"
-    with _STATE_LOCK:
-        _save_job(job)
-
-    replica_summary = None
     policy = job.get("policy") or {}
     with _ledger_rw() as lcon:
         for it in job.get("items", []):
@@ -3544,11 +3677,27 @@ def apply_plan(plan_id, via="prepare", edits=None, selected_sids=None, confirmed
                     "post_custom_title": it.get("post_custom_title"), "post_hash": it.get("post_hash"),
                     "status": "applied",
                 })
-            elif it.get("error_code") == "guard_mismatch":
+            elif it["sid"] in guard_mismatch_sids and not it.get("post_hash"):
                 lcon.execute(
                     "UPDATE title_item SET status='skipped', error_code='guard_mismatch', error_msg=?, updated_at=? "
-                    "WHERE batch_id=? AND sid=? AND role='local_primary'",
+                    "WHERE batch_id=? AND sid=? AND role='local_primary' AND status NOT IN ('applied','unchanged')",
                     (it.get("error_msg"), _now_ms(), plan_id, it["sid"]))
+        lcounts = {r[0]: r[1] for r in lcon.execute(
+            "SELECT status, COUNT(*) FROM title_item WHERE batch_id=? AND role='local_primary' GROUP BY status",
+            (plan_id,)).fetchall()}
+
+    ledger_done = (lcounts.get("applied", 0) or 0) + (lcounts.get("unchanged", 0) or 0)
+    sel_count = sum(1 for x in job.get("items", []) if x.get("selected") and not x.get("skip_reason"))
+    if ledger_done == 0:
+        job["status"] = "failed" if hard_failed > 0 else "drafted"
+    elif ledger_done >= max(1, sel_count) and skipped_pending_ai == 0 and counts["failed"] == 0:
+        job["status"] = "applied"
+    else:
+        job["status"] = "partial"
+    job["via"] = "sqlite"
+    with _STATE_LOCK:
+        _save_job(job)
+    with _ledger_rw() as lcon:
         _upsert_ledger_batch(lcon, plan_id, policy, "sqlite", job["status"], job.get("created_at"), {
             "pol_name": policy.get("name"), "count": counts["applied"], "summary": counts,
         })
@@ -3556,40 +3705,65 @@ def apply_plan(plan_id, via="prepare", edits=None, selected_sids=None, confirmed
     _invalidate_insights()
     _best_effort_instance_cache(cache_updates)
 
-    if _policy_sync_enabled(policy):
-        rep = sync_replicas(plan_id, replica_manual=policy.get("replica_manual"), dry_run=False, confirmed=True,
-                            allow_while_client_running=True)
+    replica_summary = None
+    replica_sync_ok = None
+    replica_sync_error = None
+    if _policy_sync_enabled(policy) and (counts["applied"] + counts["unchanged"]) > 0:
+        # 隐式副本同步不绕过客户端运行保护（allow_while_client_running 默认 False），失败如实经 replica_sync_ok/error 返回
+        rep = sync_replicas(plan_id, replica_manual=policy.get("replica_manual"), dry_run=False, confirmed=True)
         replica_summary = rep
+        replica_sync_ok = bool(isinstance(rep, dict) and rep.get("ok"))
+        if not replica_sync_ok:
+            replica_sync_error = str(((rep or {}).get("error") or {}).get("message") or (rep or {}).get("report") or "副本同步失败")
         with _STATE_LOCK:
             job2 = _load_job(plan_id)
             job2["replica_summary"] = rep
-            job2["replica_sync_done"] = True
+            job2["replica_sync_done"] = replica_sync_ok
             _save_job(job2)
 
-    report = "本机直接写库完成：成功 %d 个，原本一致 %d 个，跳过 %d 个" % (counts["applied"], counts["unchanged"], counts["skipped"])
-    return {
+    report = "本机直接写库完成：成功 %d 个，原本一致 %d 个，失败 %d 个，跳过 %d 个" % (
+        counts["applied"], counts["unchanged"], counts["failed"], counts["skipped"])
+    if skipped_pending_ai:
+        report += "（%d 条待 AI 归纳项未写回，请先执行 titles draft）" % skipped_pending_ai
+    if replica_sync_ok is False and replica_sync_error:
+        report += "（注意：副本同步未完成：%s）" % replica_sync_error
+    ret = {
         "ok": True, "via": "sqlite", "plan_id": plan_id, "batch_id": plan_id,
-        "summary": counts, "replica_summary": replica_summary, "skipped": skipped, "report": report,
+        "summary": counts, "replica_summary": replica_summary, "skipped": skipped,
+        "skipped_pending_ai": skipped_pending_ai, "report": report,
     }
+    if replica_sync_ok is not None:
+        ret["replica_sync_ok"] = replica_sync_ok
+        if replica_sync_error:
+            ret["replica_sync_error"] = replica_sync_error
+    return ret
 
 
 @_safe
 def record_results(plan_id_or_batch_id, results, phase="apply"):
+    if not isinstance(results, list) or not results or any(not isinstance(r, dict) or not r.get("sid") for r in results):
+        return _err("BAD_JSON", "results 必须是非空 [{sid, ok, ...}] 数组")
+    phase = str(phase or "apply")
+    if phase not in ("apply", "rollback"):
+        return _err("INVALID_PHASE", "phase 只支持 apply 或 rollback")
     plan_id = str(plan_id_or_batch_id)
     with _STATE_LOCK:
         job = _load_job(plan_id)
         policy = job.get("policy") or {}
         by_sid = {it["sid"]: it for it in job.get("items", [])}
         rmap = {}
-        for r in (results or []):
-            if isinstance(r, dict) and r.get("sid"):
-                rmap[str(r["sid"])] = r
+        for r in results:
+            rmap[str(r["sid"])] = r
         recorded = 0
+        ignored = 0
+        applied_recorded = 0
         cache_updates = []
         ledger_updates = []
-        db_sids = [it["sid"] for it in job.get("items", []) if it["sid"] in rmap]
+        unrestored = []
+        external_edits = []
+        db_sids = list(rmap.keys())
         cur_rows = {}
-        if phase == "apply" and db_sids and os.path.exists(db_file()):
+        if db_sids and os.path.exists(db_file()):
             rcon = _connect_ro(db_file())
             try:
                 for i in range(0, len(db_sids), 400):
@@ -3600,30 +3774,78 @@ def record_results(plan_id_or_batch_id, results, phase="apply"):
             finally:
                 rcon.close()
 
+        expect_status = "queued" if phase == "apply" else "rollback_queued"
         for sid, r in rmap.items():
             it = by_sid.get(sid)
-            if not it:
+            if not it or it.get("status") != expect_status:
+                ignored += 1
                 continue
             ok = bool(r.get("ok"))
             if phase == "rollback":
                 if ok:
-                    it["status"] = "rolled_back"
-                    it["rollback_mode"] = "mcp_text"
-                    ledger_updates.append((it, "rolled_back"))
-                    recorded += 1
+                    ct_pair = cur_rows.get(sid)
+                    pre_t = it.get("pre_title") or ""
+                    restored_ok = bool(ct_pair and (
+                        (it.get("pre_hash") and title_hash(ct_pair[0], ct_pair[1]) == it.get("pre_hash"))
+                        or (ct_pair[0] or "") == pre_t))
+                    if restored_ok:
+                        it["status"] = "rolled_back"
+                        it["rollback_mode"] = "mcp_text"
+                        it["error_code"] = None
+                        it["error_msg"] = None
+                        ledger_updates.append((it, "rolled_back"))
+                        recorded += 1
+                    else:
+                        # 未在库内核实已恢复原标题：保留可回滚状态，绝不盲目标 rolled_back
+                        it["error_code"] = "ROLLBACK_NOT_CONFIRMED"
+                        it["error_msg"] = "未在本地库确认标题已恢复为原标题，保留可回滚状态"
+                        ledger_updates.append((it, it.get("status") or "rollback_queued"))
+                        unrestored.append(sid)
+                        ignored += 1
+                else:
+                    ignored += 1
                 continue
 
             if ok:
                 ct_pair = cur_rows.get(sid)
-                if ct_pair is None:
-                    ct_pair = (_clean_draft_title(it.get("draft")), _clean_draft_title(it.get("draft")))
-                it["post_title"], it["post_custom_title"] = ct_pair[0], ct_pair[1]
-                it["post_hash"] = title_hash(ct_pair[0], ct_pair[1])
-                it["status"] = "applied"
-                it["error_code"] = None
-                it["error_msg"] = None
-                ledger_updates.append((it, "applied"))
-                cache_updates.append((sid, ct_pair[0], ct_pair[1]))
+                planned_title = _clean_draft_title(it.get("draft") or it.get("new_title"))
+                pre_t = it.get("pre_title") or ""
+                is_plan_applied = bool(ct_pair is not None and planned_title
+                                       and _clean_draft_title(ct_pair[0]) == planned_title)
+                is_pre_unchanged = bool(ct_pair is not None and (
+                    (it.get("pre_hash") and title_hash(ct_pair[0], ct_pair[1]) == it.get("pre_hash"))
+                    or (ct_pair[0] or "") == pre_t))
+                if is_plan_applied and ct_pair is not None:
+                    it["post_title"], it["post_custom_title"] = ct_pair[0], ct_pair[1]
+                    it["post_hash"] = title_hash(ct_pair[0], ct_pair[1])
+                    it["new_title"] = ct_pair[0]
+                    it["status"] = "applied"
+                    it["error_code"] = None
+                    it["error_msg"] = None
+                    it.pop("external_edit", None)
+                    ledger_updates.append((it, "applied"))
+                    cache_updates.append((sid, ct_pair[0], ct_pair[1]))
+                    applied_recorded += 1
+                elif ct_pair is None or is_pre_unchanged:
+                    # 库内仍是原标题（官方工具未生效）或本地行不存在：绝不伪造 post_hash
+                    it["status"] = "failed"
+                    it["post_hash"] = None
+                    it["error_code"] = str(r.get("code") or "") if r.get("code") not in (None, "", "0") else "NOT_APPLIED"
+                    if it["error_code"] == "OFFICIAL_RENAME_FAILED":
+                        it["error_code"] = "NOT_APPLIED"
+                    it["error_msg"] = "库内标题未变为本批目标标题，判定未生效" if ct_pair is not None else "未在本地库找到该会话行，无法确认已生效"
+                    ledger_updates.append((it, "failed"))
+                else:
+                    # 窗口内用户又手改成了第三标题：标 applied 但 post_hash 置空，回滚绝不冲掉用户手改标题
+                    it["post_title"], it["post_custom_title"] = ct_pair[0], ct_pair[1]
+                    it["post_hash"] = None
+                    it["external_edit"] = True
+                    it["status"] = "applied"
+                    it["error_code"] = None
+                    it["error_msg"] = None
+                    ledger_updates.append((it, "applied"))
+                    external_edits.append(sid)
+                    applied_recorded += 1
             else:
                 it["status"] = "failed"
                 it["error_code"] = str(r.get("code") or "OFFICIAL_RENAME_FAILED")
@@ -3633,37 +3855,37 @@ def record_results(plan_id_or_batch_id, results, phase="apply"):
 
         # 批次状态按选中项汇总
         selected = [it for it in job.get("items", []) if it.get("selected")]
-        if phase == "apply":
-            succ = sum(1 for it in selected if it["status"] == "applied")
-            fail = sum(1 for it in selected if it["status"] == "failed")
-            if fail == 0 and succ > 0:
-                bstatus = "applied"
-            elif succ > 0:
-                bstatus = "partial"
-            elif fail > 0:
-                bstatus = "failed"
+        bstatus = job.get("status")
+        if recorded > 0:
+            if phase == "apply":
+                succ = sum(1 for it in selected if it["status"] in ("applied", "unchanged"))
+                fail = sum(1 for it in selected if it["status"] == "failed")
+                pending_q = sum(1 for it in selected if it["status"] == "queued")
+                if fail == 0 and succ > 0 and pending_q == 0:
+                    bstatus = "applied"
+                elif succ > 0:
+                    bstatus = "partial"
+                elif fail > 0 and pending_q == 0:
+                    bstatus = "failed"
             else:
-                bstatus = job.get("status") or "queued"
+                rolled = sum(1 for it in selected if it["status"] == "rolled_back")
+                rem_open = sum(1 for it in selected if it["status"] in ("applied", "unchanged", "rollback_queued"))
+                if rolled > 0 and rem_open == 0:
+                    bstatus = "rolled_back"
+                elif rolled > 0:
+                    bstatus = "partial"
             job["status"] = bstatus
-        else:
-            rolled = sum(1 for it in selected if it["status"] == "rolled_back")
-            rem_applied = sum(1 for it in selected if it["status"] == "applied")
-            if rolled > 0 and rem_applied == 0:
-                bstatus = "rolled_back"
-            elif rolled > 0:
-                bstatus = "partial"
-            else:
-                bstatus = job.get("status") or "queued"
-            job["status"] = bstatus
-        job["via"] = "mcp" if phase == "apply" else job.get("via")
+        if phase == "apply" and recorded > 0:
+            job["via"] = "mcp"
         _save_job(job)
 
         with _ledger_rw() as con:
             for it, st in ledger_updates:
                 if phase == "rollback":
                     con.execute(
-                        "UPDATE title_item SET status=?, updated_at=? WHERE batch_id=? AND sid=? AND role='local_primary'",
-                        (st, _now_ms(), plan_id, it["sid"]))
+                        "UPDATE title_item SET status=?, error_code=?, error_msg=?, updated_at=? "
+                        "WHERE batch_id=? AND sid=? AND role='local_primary' AND status IN ('rollback_queued','rolled_back')",
+                        (st, it.get("error_code"), it.get("error_msg"), _now_ms(), plan_id, it["sid"]))
                 else:
                     _upsert_ledger_item(con, {
                         "batch_id": plan_id, "sid": it["sid"], "role": "local_primary", "target_uid": "",
@@ -3673,30 +3895,46 @@ def record_results(plan_id_or_batch_id, results, phase="apply"):
                         "post_custom_title": it.get("post_custom_title"), "post_hash": it.get("post_hash"),
                         "status": st, "error_code": it.get("error_code"), "error_msg": it.get("error_msg"),
                     })
-            con.execute("UPDATE title_batch SET status=?, via=?, updated_at=? WHERE id=?",
-                        (bstatus, "mcp" if phase == "apply" else "mcp", _now_ms(), plan_id))
+            if recorded > 0:
+                con.execute("UPDATE title_batch SET status=?, via=?, updated_at=? WHERE id=?",
+                            (bstatus, "mcp", _now_ms(), plan_id))
 
     _invalidate_insights()
     _best_effort_instance_cache(cache_updates)
 
-    replica_summary = None
-    if phase == "apply" and _policy_sync_enabled(policy) and not job.get("replica_sync_done"):
-        rep = sync_replicas(plan_id, replica_manual=policy.get("replica_manual"), dry_run=False, confirmed=True,
-                            allow_while_client_running=True)
+    replica_summary = job.get("replica_summary")
+    replica_sync_ok = None
+    replica_sync_error = None
+    if phase == "apply" and applied_recorded > 0 and _policy_sync_enabled(policy):
+        # 隐式副本同步不绕过客户端运行保护（allow_while_client_running 默认 False），失败如实经 replica_sync_ok/error 返回
+        rep = sync_replicas(plan_id, replica_manual=policy.get("replica_manual"), dry_run=False, confirmed=True)
         replica_summary = rep
+        replica_sync_ok = bool(isinstance(rep, dict) and rep.get("ok"))
+        if not replica_sync_ok:
+            replica_sync_error = str(((rep or {}).get("error") or {}).get("message") or (rep or {}).get("report") or "副本同步失败")
         with _STATE_LOCK:
             job2 = _load_job(plan_id)
             job2["replica_summary"] = rep
-            job2["replica_sync_done"] = True
+            job2["replica_sync_done"] = replica_sync_ok
             _save_job(job2)
-            replica_summary = job2.get("replica_summary")
-    elif job.get("replica_summary"):
-        replica_summary = job.get("replica_summary")
 
-    return {
-        "ok": True, "plan_id": plan_id, "recorded": recorded, "batch_status": bstatus,
-        "replica_summary": replica_summary, "report": "已记录 %d 条执行结果，批次状态：%s" % (recorded, bstatus),
+    report = "已记录 %d 条执行结果，批次状态：%s" % (recorded, bstatus)
+    if ignored:
+        report += "（忽略 %d 条状态不符或未确认恢复的记账）" % ignored
+    if external_edits:
+        report += "（其中 %d 条库内标题与本批草稿不同，已保护用户后续手改标题不做回滚覆盖）" % len(external_edits)
+    if replica_sync_ok is False and replica_sync_error:
+        report += "（注意：副本同步未完成：%s）" % replica_sync_error
+    ret = {
+        "ok": True, "plan_id": plan_id, "recorded": recorded, "ignored": ignored,
+        "unrestored": unrestored, "external_edits": external_edits, "batch_status": bstatus,
+        "replica_summary": replica_summary, "report": report,
     }
+    if replica_sync_ok is not None:
+        ret["replica_sync_ok"] = replica_sync_ok
+        if replica_sync_error:
+            ret["replica_sync_error"] = replica_sync_error
+    return ret
 
 
 # ---------------------------------------------------------------------------
@@ -3705,74 +3943,97 @@ def record_results(plan_id_or_batch_id, results, phase="apply"):
 def _plan_replica_changes(job, state, replica_manual, dry_run):
     per_acc = {}
     labels = {b["uid"]: b["label"] for b in state.get("bound_accounts", [])}
-    for tu in state.get("target_uids", []):
+    target_uids = list(state.get("target_uids", []))
+    for tu in target_uids:
         per_acc[tu] = {"uid": tu, "label": labels.get(tu, "账号 " + tu[:6]), "matched": 0,
                        "will_change": 0, "skip_manual": 0, "skip_unchanged": 0, "skip_ambiguous": 0}
 
-    # 最近一次的副本同步账本 post_hash：用于区分「我们自己同步写入的标题」与「用户手改的标题」
+    # 统一 dry-run 与 execute 候选口径：只同步本地已成功应用/原本一致的源项，绝不外推手改覆盖保护项
+    src_items = []
+    for it in job.get("items", []):
+        if it.get("role", "local_primary") != "local_primary" or not it.get("selected"):
+            continue
+        if it.get("status") not in ("applied", "unchanged") or it.get("external_edit"):
+            continue
+        new_title = _clean_draft_title(it.get("new_title") or it.get("draft"))
+        if not new_title:
+            continue
+        src_items.append((it, new_title))
+
+    # 单次批量血缘匹配（共用同一个 lineage.db 连接 + 一次 workbuddy.db 预取），替代 S×T 次逐条开库
+    ldb = _read_lineage_ro()
+    matched_per_item = []
+    try:
+        batch_map = _match_replicas_for_sources_batch(
+            [{"sid": it["sid"], "uid": it.get("uid") or ""} for it, _nt in src_items],
+            target_uids, ldb_con=ldb) if src_items else {}
+    finally:
+        if ldb is not None:
+            ldb.close()
+
+    for it, new_title in src_items:
+        src_uid = it.get("uid") or ""
+        for tu in target_uids:
+            if tu == src_uid:
+                continue
+            mm = batch_map.get((it["sid"], tu)) or {"candidates": [], "ambiguous": False}
+            matched_per_item.append((tu, new_title, mm))
+
+    # 只按本次匹配到的副本候选 sid 集合查询历史已同步账本（分片 <=500），不全表扫历史 title_item
+    cand_sids = set()
+    for _tu, _nt, mm in matched_per_item:
+        for cand in mm.get("candidates") or []:
+            if cand.get("id"):
+                cand_sids.add(str(cand["id"]))
     synced_map = {}
     try:
         lpath = lineage_db()
-        if os.path.exists(lpath):
+        if os.path.exists(lpath) and cand_sids:
             lcon = _connect_ro(lpath)
             try:
                 if _table_exists(lcon, "title_item"):
-                    for r in lcon.execute(
-                            "SELECT sid, target_uid, post_hash FROM title_item "
-                            "WHERE role='replica_sync' AND status='applied' AND post_hash IS NOT NULL "
-                            "ORDER BY updated_at ASC, rowid ASC"):
-                        if r[0] and r[2]:
-                            synced_map[(str(r[0]), str(r[1] or ""))] = str(r[2])
+                    cand_list = sorted(cand_sids)
+                    for i in range(0, len(cand_list), 500):
+                        chunk = cand_list[i:i + 500]
+                        marks = ",".join("?" for _ in chunk)
+                        for r in lcon.execute(
+                                "SELECT sid, target_uid, post_hash FROM title_item "
+                                "WHERE role='replica_sync' AND status='applied' AND post_hash IS NOT NULL "
+                                "AND sid IN (%s) ORDER BY updated_at ASC, rowid ASC" % marks, chunk):
+                            if r[0] and r[2]:
+                                synced_map[(str(r[0]), str(r[1] or ""))] = str(r[2])
             finally:
                 lcon.close()
     except Exception:  # noqa: BLE001
         synced_map = {}
 
-    ldb = _read_lineage_ro()
     changes = []
-    try:
-        for it in job.get("items", []):
-            if it.get("role", "local_primary") != "local_primary" or not it.get("selected"):
+    for tu, new_title, mm in matched_per_item:
+        acc = per_acc[tu]
+        if mm["ambiguous"]:
+            acc["skip_ambiguous"] += 1
+            continue
+        for cand in mm["candidates"]:
+            acc["matched"] += 1
+            ct = cand.get("custom_title")
+            pre_t = cand.get("title")
+            pre_ct = ct
+            cur_h = title_hash(pre_t, pre_ct)
+            our_prev_sync = synced_map.get((str(cand["id"]), tu)) == cur_h
+            if (replica_manual == "keep" and not our_prev_sync and ct and str(ct).strip()
+                    and not FORK_DEFAULT_RE.match(str(ct))):
+                acc["skip_manual"] += 1
                 continue
-            if not dry_run and it.get("status") not in ("applied", "unchanged"):
+            if pre_t == new_title and ct == new_title:
+                acc["skip_unchanged"] += 1
                 continue
-            new_title = _clean_draft_title(it.get("new_title") or it.get("draft"))
-            if not new_title:
-                continue
-            src_uid = it.get("uid") or ""
-            src_row = {"sid": it["sid"], "uid": src_uid}
-            for tu in state.get("target_uids", []):
-                if tu == src_uid:
-                    continue
-                acc = per_acc[tu]
-                mm = _match_replicas_for_source(src_row, tu, ldb)
-                if mm["ambiguous"]:
-                    acc["skip_ambiguous"] += 1
-                    continue
-                for cand in mm["candidates"]:
-                    acc["matched"] += 1
-                    ct = cand.get("custom_title")
-                    pre_t = cand.get("title")
-                    pre_ct = ct
-                    cur_h = title_hash(pre_t, pre_ct)
-                    our_prev_sync = synced_map.get((str(cand["id"]), tu)) == cur_h
-                    if (replica_manual == "keep" and not our_prev_sync and ct and str(ct).strip()
-                            and not FORK_DEFAULT_RE.match(str(ct))):
-                        acc["skip_manual"] += 1
-                        continue
-                    if pre_t == new_title and ct == new_title:
-                        acc["skip_unchanged"] += 1
-                        continue
-                    pre_h = cur_h
-                    acc["will_change"] += 1
-                    if not dry_run:
-                        changes.append({
-                            "sid": str(cand["id"]), "target_uid": tu, "new_title": new_title,
-                            "pre_title": pre_t, "pre_custom_title": pre_ct, "pre_hash": pre_h,
-                        })
-    finally:
-        if ldb is not None:
-            ldb.close()
+            pre_h = cur_h
+            acc["will_change"] += 1
+            if not dry_run:
+                changes.append({
+                    "sid": str(cand["id"]), "target_uid": tu, "new_title": new_title,
+                    "pre_title": pre_t, "pre_custom_title": pre_ct, "pre_hash": pre_h,
+                })
     return [per_acc[u] for u in sorted(per_acc.keys())], changes
 
 
@@ -3797,7 +4058,10 @@ def sync_replicas(plan_id, replica_manual=None, dry_run=True, confirmed=False, a
         if dry_run:
             return {"ok": True, "ready": False, "reason": state.get("reason") or "未开启同步", "per_account": [],
                     "total_will_change": 0, "report": state.get("reason") or "未开启同步"}
-        return _err("SYNC_NOT_CONFIGURED", state.get("reason") or "尚未在对话迁移启用同步范围，不能执行同步")
+        msg_nc = state.get("reason") or "尚未在对话迁移启用同步范围，不能执行同步"
+        d_nc = _err("SYNC_NOT_CONFIGURED", msg_nc)
+        d_nc["reason"] = msg_nc
+        return d_nc
 
     rm = replica_manual if replica_manual in ("keep", "overwrite") else (policy.get("replica_manual") or "keep")
     per_account, changes = _plan_replica_changes(job, state, rm, bool(dry_run))
@@ -3823,12 +4087,20 @@ def sync_replicas(plan_id, replica_manual=None, dry_run=True, confirmed=False, a
             try:
                 con.execute("BEGIN IMMEDIATE")
                 for ch in changes:
-                    row = con.execute("SELECT title, custom_title FROM sessions WHERE id=?", (ch["sid"],)).fetchone()
-                    if not row or title_hash(row[0], row[1]) != ch["pre_hash"]:
+                    row = con.execute(
+                        "SELECT title, custom_title, user_id, deleted_at FROM sessions WHERE id=?",
+                        (ch["sid"],)).fetchone()
+                    if (not row or title_hash(row[0], row[1]) != ch["pre_hash"]
+                            or str(row[2] or "") != ch["target_uid"] or not _is_live_deleted_at(row[3])):
                         skipped += 1
                         continue
                     nt = ch["new_title"]
-                    con.execute("UPDATE sessions SET title=?, custom_title=? WHERE id=?", (nt, nt, ch["sid"]))
+                    cur_w = con.execute(
+                        "UPDATE sessions SET title=?, custom_title=? WHERE id=? AND user_id=?",
+                        (nt, nt, ch["sid"], ch["target_uid"]))
+                    if cur_w.rowcount != 1:
+                        skipped += 1
+                        continue
                     _apply_cloud_title_meta(con, ch["sid"], 1)
                     applied += 1
                     cache_updates.append((ch["sid"], nt, nt))
@@ -3977,6 +4249,8 @@ def _find_batch_row(ref):
 
 @_safe
 def rollback_plan(ref, via="prepare-mcp", dry_run=True, confirmed=False, allow_while_client_running=False):
+    if via not in ("prepare-mcp", "sqlite"):
+        return _err("INVALID_VIA", "回滚方式只支持 sqlite 或 prepare-mcp")
     ref = str(ref)
     bid, items = _find_batch_row(ref)
     if not bid:
@@ -3985,7 +4259,7 @@ def rollback_plan(ref, via="prepare-mcp", dry_run=True, confirmed=False, allow_w
         bid = job["plan_id"]
         items = []
         for ji in job.get("items", []):
-            if ji.get("status") in ("applied", "unchanged"):
+            if ji.get("status") in ("applied", "unchanged", "rollback_queued"):
                 items.append({
                     "batch_id": bid, "sid": ji["sid"], "role": "local_primary", "target_uid": "",
                     "transport": ji.get("transport"), "pre_title": ji.get("pre_title"),
@@ -3993,10 +4267,9 @@ def rollback_plan(ref, via="prepare-mcp", dry_run=True, confirmed=False, allow_w
                     "post_title": ji.get("post_title"), "post_custom_title": ji.get("post_custom_title"),
                     "post_hash": ji.get("post_hash"), "status": ji.get("status"),
                 })
-    else:
-        bid, items = _find_batch_row(bid)
 
-    targets = [it for it in items if it.get("status") in ("applied", "unchanged")]
+    # rollback_queued 但当前库内哈希仍等于 post_hash 的项也可重新发起回滚（MCP 中途取消恢复）
+    targets = [it for it in items if it.get("status") in ("applied", "unchanged", "rollback_queued")]
     sids = list(dict.fromkeys(it["sid"] for it in targets))
     wb_rows = _query_wb_by_ids(sids)
 
@@ -4004,8 +4277,8 @@ def rollback_plan(ref, via="prepare-mcp", dry_run=True, confirmed=False, allow_w
     skipped_mod = []
     for it in targets:
         cur = wb_rows.get(it["sid"])
-        if not cur:
-            skipped_mod.append({"sid": it["sid"], "reason": "会话已不在本地列表里，跳过"})
+        if not cur or not _is_live_deleted_at(cur.get("deleted_at")):
+            skipped_mod.append({"sid": it["sid"], "reason": "会话已不在本地列表里或已删除，跳过"})
             continue
         cur_hash = title_hash(cur.get("title"), cur.get("custom_title"))
         if not it.get("post_hash") or cur_hash != it.get("post_hash"):
@@ -4022,6 +4295,9 @@ def rollback_plan(ref, via="prepare-mcp", dry_run=True, confirmed=False, allow_w
             "report": "可恢复 %d 条，后续又被手改而跳过 %d 条" % (len(restorable), len(skipped_mod)),
         }
 
+    if not confirmed:
+        return _err("CONFIRM_REQUIRED", "执行回滚前需要先确认（confirmed=True）")
+
     if via == "prepare-mcp":
         cur_uid = _current_uid()
         mcp_calls = []
@@ -4035,28 +4311,37 @@ def rollback_plan(ref, via="prepare-mcp", dry_run=True, confirmed=False, allow_w
             if cur_uid and str(cur.get("user_id") or "") != cur_uid:
                 skipped.append({"sid": it["sid"], "reason": "非当前登录账号的本地副本，在线工具改不到；请用离线精确恢复（via=sqlite）"})
                 continue
-            old_disp = it.get("pre_custom_title") or it.get("pre_title") or "恢复原标题"
+            old_disp = _clean_draft_title(it.get("pre_custom_title") or it.get("pre_title") or "")
+            if not old_disp:
+                skipped.append({"sid": it["sid"], "reason": "原标题为空无法安全回滚"})
+                continue
             mcp_calls.append({"conversationId": it["sid"], "title": old_disp[:200]})
             queued_keys.append((it["sid"], it.get("role") or "local_primary", it.get("target_uid") or ""))
         if queued_keys:
+            queued_local_sids = {k[0] for k in queued_keys if k[1] == "local_primary"}
             with _ledger_rw() as con:
                 for sid, role, tu in queued_keys:
                     con.execute(
                         "UPDATE title_item SET status='rollback_queued', updated_at=? WHERE batch_id=? AND sid=? AND role=? AND target_uid=?",
                         (_now_ms(), bid, sid, role, tu))
+            try:
+                job_rb = _load_job(bid)
+                for ji in job_rb.get("items", []):
+                    if ji.get("sid") in queued_local_sids and ji.get("status") in ("applied", "unchanged"):
+                        ji["status"] = "rollback_queued"
+                _save_job(job_rb)
+            except Exception:  # noqa: BLE001
+                pass
         return {
             "ok": True, "via": "mcp", "mcp_calls": mcp_calls, "skipped": skipped,
             "rollback_note": "在线用官方工具回滚只恢复标题文字，custom_title 仍为锁定状态；若要精确还原为无 custom_title 状态，请关闭客户端后选择离线精确还原",
             "report": "已生成 %d 条官方回滚参数（跳过 %d 条）" % (len(mcp_calls), len(skipped)),
         }
 
-    if via != "sqlite":
-        return _err("INVALID_VIA", "回滚方式只支持 sqlite 或 prepare-mcp")
-    if not confirmed:
-        return _err("CONFIRM_REQUIRED", "离线精确恢复前需要先确认")
     if _client_running() and not allow_while_client_running:
         return _err("CLIENT_RUNNING_CONFIRM_REQUIRED", "客户端正在运行，离线精确恢复需先确认允许")
 
+    cur_uid = _current_uid()
     restored = 0
     skipped_extra = 0
     restored_sids = []
@@ -4068,17 +4353,32 @@ def rollback_plan(ref, via="prepare-mcp", dry_run=True, confirmed=False, allow_w
             try:
                 con.execute("BEGIN IMMEDIATE")
                 for it, _old_cur in restorable:
-                    row = con.execute("SELECT title, custom_title FROM sessions WHERE id=?", (it["sid"],)).fetchone()
-                    if not row or title_hash(row[0], row[1]) != it.get("post_hash"):
+                    row = con.execute(
+                        "SELECT title, custom_title, user_id, deleted_at FROM sessions WHERE id=?",
+                        (it["sid"],)).fetchone()
+                    if (not row or not it.get("post_hash") or title_hash(row[0], row[1]) != it.get("post_hash")
+                            or not _is_live_deleted_at(row[3])):
+                        skipped_extra += 1
+                        continue
+                    if cur_uid and str(row[2] or "") != cur_uid:
                         skipped_extra += 1
                         continue
                     pt = it.get("pre_title") or ""
                     pct = it.get("pre_custom_title")  # 保留 None → SQL NULL
-                    con.execute("UPDATE sessions SET title=?, custom_title=? WHERE id=?", (pt, pct, it["sid"]))
+                    if cur_uid:
+                        cur_w = con.execute(
+                            "UPDATE sessions SET title=?, custom_title=? WHERE id=? AND user_id=?",
+                            (pt, pct, it["sid"], cur_uid))
+                    else:
+                        cur_w = con.execute(
+                            "UPDATE sessions SET title=?, custom_title=? WHERE id=?", (pt, pct, it["sid"]))
+                    if cur_w.rowcount != 1:
+                        skipped_extra += 1
+                        continue
+                    _apply_cloud_title_meta(con, it["sid"], 1)
                     restored += 1
                     restored_sids.append(it["sid"])
                     cache_updates.append((it["sid"], pt, pct))
-                    # 同步在循环结束后批量更新账本
                 con.execute("COMMIT")
             except Exception as e:  # noqa: BLE001
                 try:
@@ -4090,7 +4390,6 @@ def rollback_plan(ref, via="prepare-mcp", dry_run=True, confirmed=False, allow_w
                 con.close()
 
     restored_set = set(restored_sids)
-    new_bstatus = "rolled_back"
     with _ledger_rw() as lcon:
         for it, _c in restorable:
             if it["sid"] in restored_set:
@@ -4098,16 +4397,20 @@ def rollback_plan(ref, via="prepare-mcp", dry_run=True, confirmed=False, allow_w
                     "UPDATE title_item SET status='rolled_back', updated_at=? WHERE batch_id=? AND sid=? AND role=? AND target_uid=?",
                     (_now_ms(), bid, it["sid"], it.get("role") or "local_primary", it.get("target_uid") or ""))
         rem = lcon.execute(
-            "SELECT COUNT(*) FROM title_item WHERE batch_id=? AND status IN ('applied','unchanged')", (bid,)).fetchone()[0]
-        new_bstatus = "rolled_back" if rem == 0 else "partial"
+            "SELECT COUNT(*) FROM title_item WHERE batch_id=? AND status IN ('applied','unchanged','rollback_queued')",
+            (bid,)).fetchone()[0]
+        old_row = lcon.execute("SELECT status FROM title_batch WHERE id=?", (bid,)).fetchone()
+        old_bst = old_row[0] if old_row else "partial"
+        new_bstatus = "rolled_back" if rem == 0 else ("partial" if restored > 0 else (old_bst or "partial"))
         lcon.execute("UPDATE title_batch SET status=?, updated_at=? WHERE id=?", (new_bstatus, _now_ms(), bid))
 
     try:
         job = _load_job(bid)
         for ji in job.get("items", []):
-            if ji["sid"] in restored_set and ji.get("status") in ("applied", "unchanged"):
+            if ji["sid"] in restored_set and ji.get("status") in ("applied", "unchanged", "rollback_queued"):
                 ji["status"] = "rolled_back"
-        job["status"] = new_bstatus
+        if restored_set:
+            job["status"] = new_bstatus
         _save_job(job)
     except Exception:  # noqa: BLE001
         pass
@@ -4140,9 +4443,45 @@ def update_web_run(plan_id, web_run):
         pass
 
 
+_RETRYABLE_SUMMARY_CODES = frozenset((
+    "SUMMARY_TIMEOUT", "SUMMARY_UPSTREAM_BUSY", "SUMMARY_NETWORK", "SUMMARY_PARSE_FAILED",
+))
+
+
 def _is_retryable_batch_err(info):
-    s = json.dumps(info, ensure_ascii=False).lower() if isinstance(info, (dict, list)) else str(info).lower()
-    return any(k in s for k in ("timeout", "timed out", "超时", "500", "502", "503", "504", "overloaded", "temporar"))
+    """只对明确的超时/上游繁忙/网络/解析失败错误码与明确 HTTP 5xx 词边界重试，绝不裸匹配 '500' 子串。"""
+    if info is None:
+        return False
+    code_val = None
+    msg_parts = []
+    if isinstance(info, dict):
+        code_val = info.get("code")
+        err_sub = info.get("error")
+        if isinstance(err_sub, dict):
+            if code_val is None:
+                code_val = err_sub.get("code")
+            if err_sub.get("message"):
+                msg_parts.append(str(err_sub.get("message")))
+        if info.get("message"):
+            msg_parts.append(str(info.get("message")))
+        if not msg_parts and not code_val:
+            msg_parts.append(json.dumps(info, ensure_ascii=False)[:600])
+    else:
+        msg_parts.append(str(info))
+
+    code_str = str(code_val).strip().upper() if code_val is not None else ""
+    if code_str in _RETRYABLE_SUMMARY_CODES:
+        return True
+    if isinstance(code_val, int) and code_val in (429, 500, 502, 503, 504):
+        return True
+    s = " ".join(msg_parts)
+    if re.search(r"\b(SUMMARY_TIMEOUT|SUMMARY_UPSTREAM_BUSY|SUMMARY_NETWORK|SUMMARY_PARSE_FAILED)\b", s, re.I):
+        return True
+    if re.search(r"\bHTTP\s*5\d\d\b", s, re.I):
+        return True
+    if re.search(r"\b(?:429|50[0234])\s+(?:too many|internal|bad gateway|service unavailable|gateway timeout|overloaded)", s, re.I):
+        return True
+    return bool(re.search(r"timed out|timeout|超时|overloaded|temporar(?:y|ily)", s, re.I))
 
 
 @_safe
@@ -4157,7 +4496,12 @@ def web_auto_run(plan_id):
                                  "message": "纯规则模式，直接拼好标题准备写回"})
         res = apply_plan(plan_id, via="sqlite", confirmed=True, allow_while_client_running=True)
         if res.get("ok"):
-            update_web_run(plan_id, {"state": "done", "stage": "已完成", "done": total_sel, "total": total_sel,
+            s0 = res.get("summary") or {}
+            applied0 = (s0.get("applied") or 0) + (s0.get("unchanged") or 0)
+            ok_all0 = applied0 > 0 and not s0.get("failed") and not s0.get("skipped")
+            update_web_run(plan_id, {"state": "done" if ok_all0 else ("partial" if applied0 > 0 else "error"),
+                                     "stage": "已完成" if ok_all0 else ("部分完成" if applied0 > 0 else "写回失败"),
+                                     "done": applied0, "total": total_sel,
                                      "message": res.get("report", "已完成")})
         else:
             update_web_run(plan_id, {"state": "error", "stage": "写回失败", "done": 0, "total": total_sel,
@@ -4170,30 +4514,35 @@ def web_auto_run(plan_id):
     em = effective_models(policy) if total_need > 0 else {"chain": []}
     chain = em.get("chain") or []
     update_web_run(plan_id, {"state": "running", "stage": "准备归纳" if total_need > 0 else "按原文写回手改/已定稿标题",
-                             "done": 0, "total": total_need,
+                             "done": 0, "total": total_sel or total_need,
                              "message": ("共 %d 条需要 AI 起主题短语" % total_need) if total_need > 0
                                         else "所有勾选标题均已定稿或为手动输入，无需 AI 归纳，直接写回"})
 
     if total_need > 0 and not chain:
         msg = "没有可用的免费/低成本模型，请调整模型勾选或改用「复制给 AI」"
-        update_web_run(plan_id, {"state": "error", "stage": "无可用模型", "done": 0, "total": total_need, "message": msg})
+        update_web_run(plan_id, {"state": "error", "stage": "无可用模型", "done": 0, "total": total_sel or total_need, "message": msg})
         return _err("AUTO_MODEL_UNAVAILABLE", msg)
 
     run_fn = _HOOKS.get("run_summary_batch")
     if total_need > 0 and not callable(run_fn):
         msg = "当前后端未提供模型归纳通道，请改用「复制给 AI」让会话里的 AI 帮你起名"
-        update_web_run(plan_id, {"state": "error", "stage": "归纳失败", "done": 0, "total": total_need, "message": msg})
+        update_web_run(plan_id, {"state": "error", "stage": "归纳失败", "done": 0, "total": total_sel or total_need, "message": msg})
         return _err("AUTO_SUMMARY_UNAVAILABLE", msg)
 
     done = 0
+    drafted_need = 0
+    working_idx = 0  # 已验证可用的模型索引，下一批直接从可用模型开始，避免每批白付首选超时
+    undrafted_sids = []
     for i in range(0, total_need, 20):
         batch = need_items[i:i + 20]
         samples = [{"sid": it["sid"], "sample_text": (job.get("samples") or {}).get(it["sid"], ""),
                     "style": policy.get("style") or "clean",
                     "user_requirement": it.get("user_requirement") or ""} for it in batch]
-        update_web_run(plan_id, {"state": "running", "stage": "AI 归纳主题", "done": done, "total": total_need,
+        update_web_run(plan_id, {"state": "running", "stage": "AI 归纳主题", "done": done, "total": total_sel or total_need,
                                  "message": "正在让便宜模型读对话起短语（%d/%d）" % (done, total_need)})
-        model_id = chain[0]["id"]
+        start_idx = working_idx if working_idx < len(chain) else 0
+        cur_idx = start_idx
+        model_id = chain[start_idx]["id"]
         last_res = None
         for attempt in (0, 1):
             try:
@@ -4203,10 +4552,11 @@ def web_auto_run(plan_id):
             last_res = r if isinstance(r, dict) else {"ok": False, "error": {"message": str(r)}}
             if last_res.get("ok") and isinstance(last_res.get("summaries"), list):
                 break
-            # 仅超时/5xx 类最多重试 1 次
+            # 仅超时/上游繁忙/网络/解析失败类最多重试 1 次，退避 1.5s 后切换备选模型
             if attempt == 0 and _is_retryable_batch_err(last_res.get("error") or last_res):
-                alt_idx = 1 if len(chain) > 1 else 0
-                model_id = chain[alt_idx]["id"]
+                time.sleep(1.5)
+                cur_idx = ((start_idx + 1) % len(chain)) if len(chain) > 1 else start_idx
+                model_id = chain[cur_idx]["id"]
                 continue
             break
 
@@ -4215,8 +4565,9 @@ def web_auto_run(plan_id):
             reason = eobj.get("message") or str(eobj) or "模型归纳失败"
             msg = "第 %d~%d 条归纳失败：%s（已完成的 %d 条草稿已保留，可重试或改用「复制给 AI」）" % (
                 i + 1, i + len(batch), reason, done)
-            update_web_run(plan_id, {"state": "error", "stage": "归纳失败", "done": done, "total": total_need, "message": msg})
+            update_web_run(plan_id, {"state": "error", "stage": "归纳失败", "done": done, "total": total_sel or total_need, "message": msg})
             return {"ok": False, "report": msg, "error": {"code": "AUTO_SUMMARY_FAILED", "message": msg}}
+        working_idx = cur_idx
 
         smap = {}
         for s in last_res["summaries"]:
@@ -4229,30 +4580,62 @@ def web_auto_run(plan_id):
                     drafts.append({"sid": it["sid"], "title": smap[it["sid"]]})
                 else:
                     drafts.append({"sid": it["sid"], "summary": smap[it["sid"]]})
-            elif it.get("user_requirement"):
-                drafts.append({"sid": it["sid"], "title": it.get("user_requirement") or it.get("draft")})
             else:
-                drafts.append({"sid": it["sid"], "title": it.get("rule_draft") or it.get("draft")})
-        dr = draft_plan(plan_id, drafts)
-        if not dr.get("ok"):
-            msg = "草稿写回失败：%s" % dr.get("report", "未知错误")
-            update_web_run(plan_id, {"state": "error", "stage": "草稿保存失败", "done": done, "total": total_need, "message": msg})
-            return {"ok": False, "report": msg}
-        done += len(batch)
-        update_web_run(plan_id, {"state": "running", "stage": "AI 归纳主题", "done": done, "total": total_need,
+                # 绝不拿需求原文或占位规则草稿冒充 AI 主题：保持 pending_ai 让 apply_plan 自动跳过
+                undrafted_sids.append(it["sid"])
+        if drafts:
+            dr = draft_plan(plan_id, drafts)
+            if not dr.get("ok"):
+                msg = "草稿写回失败：%s" % dr.get("report", "未知错误")
+                update_web_run(plan_id, {"state": "error", "stage": "草稿保存失败", "done": done, "total": total_sel or total_need, "message": msg})
+                return {"ok": False, "report": msg}
+        done += len(drafts)
+        drafted_need += len(drafts)
+        update_web_run(plan_id, {"state": "running", "stage": "AI 归纳主题", "done": done, "total": total_sel or total_need,
                                  "message": "已拼好 %d/%d 条完整标题" % (done, total_need)})
 
-    update_web_run(plan_id, {"state": "running", "stage": "正在写回标题", "done": total_need, "total": total_need,
-                             "message": ("主题全部就绪，正在写回本地会话" if total_need > 0 else "正在把手动输入的标题原样写回本地")})
+    if total_need > 0 and drafted_need == 0:
+        msg = "本轮 AI 未返回任何有效主题摘要，已保留全部原标题未写回；可稍后重试或改用「复制给 AI」"
+        update_web_run(plan_id, {"state": "error", "stage": "归纳失败", "done": 0, "total": total_sel, "message": msg})
+        return {"ok": False, "error": {"code": "AUTO_SUMMARY_FAILED", "message": msg}, "report": msg,
+                "undrafted_count": len(undrafted_sids)}
+
+    update_web_run(plan_id, {"state": "running", "stage": "正在写回标题", "done": done, "total": total_sel or done,
+                             "message": ("主题就绪项正在写回本地会话" if total_need > 0 else "正在把手动输入的标题原样写回本地")})
     res = apply_plan(plan_id, via="sqlite", confirmed=True, allow_while_client_running=True)
     if res.get("ok"):
-        done_cnt = (res.get("summary") or {}).get("applied", 0) + (res.get("summary") or {}).get("unchanged", 0)
-        done_show = done_cnt if done_cnt > 0 else total_sel
-        update_web_run(plan_id, {"state": "done", "stage": "已完成", "done": done_show, "total": total_sel or done_show,
-                                 "message": res.get("report", "整理完成")})
-        res["report"] = (res.get("report") or "") + "（Web 后台自动归纳并写回完成）"
+        summary = res.get("summary") or {}
+        applied_n = (summary.get("applied") or 0) + (summary.get("unchanged") or 0)
+        undrafted_count = len(undrafted_sids)
+        fail_or_skip = (summary.get("failed") or 0) + (summary.get("skipped") or 0)
+        if applied_n == 0:
+            msg = res.get("report") or "本次没有成功写入任何标题"
+            update_web_run(plan_id, {"state": "error", "stage": "写回失败", "done": 0, "total": total_sel, "message": msg})
+            res["ok"] = False
+            res["error"] = {"code": "AUTO_APPLY_NO_EFFECT", "message": msg}
+            res["report"] = msg
+            res["partial"] = False
+        elif undrafted_count > 0 or fail_or_skip > 0:
+            if undrafted_count > 0:
+                msg = ("已写回 %d 条，%d 条因模型未返回有效主题保留原标题未写，可重试或改用「复制给 AI」"
+                       % (applied_n, undrafted_count))
+            else:
+                msg = "已写回 %d 条，另有 %d 条因守卫跳过/失败未写入，可核对后重试" % (applied_n, fail_or_skip)
+            update_web_run(plan_id, {"state": "partial", "stage": "部分完成", "done": applied_n,
+                                     "total": total_sel or applied_n, "message": msg})
+            res["partial"] = True
+            res["report"] = msg
+        else:
+            msg = res.get("report", "整理完成")
+            update_web_run(plan_id, {"state": "done", "stage": "已完成", "done": applied_n,
+                                     "total": total_sel or applied_n, "message": msg})
+            res["report"] = msg + "（Web 后台自动归纳并写回完成）"
+            res["partial"] = False
+        res["undrafted_count"] = undrafted_count
     else:
-        update_web_run(plan_id, {"state": "error", "stage": "写回失败", "done": total_need, "total": total_need,
+        # 写回失败（含 CURRENT_UID_REQUIRED 等）：如实报告已完成归纳数，不假报 done
+        fail_done = (res.get("summary") or {}).get("applied", 0) if isinstance(res.get("summary"), dict) else 0
+        update_web_run(plan_id, {"state": "error", "stage": "写回失败", "done": fail_done, "total": total_sel,
                                  "message": res.get("report", "写回失败")})
     return res
 

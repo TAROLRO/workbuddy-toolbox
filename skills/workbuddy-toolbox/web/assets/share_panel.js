@@ -330,12 +330,35 @@
     "</div>";
   }
 
+  function fillBusyAttr() {
+    return pendingKeys.share_fill_all_shared ? ' disabled data-busy="1"' : "";
+  }
+
+  function setFillBusyUi(busy) {
+    var sels = [
+      '#wbShareBannerMount [data-sp-act="fill-all"]', '#spDrawer [data-sp-act="fill-all"]',
+      '#wbShareBannerMount [data-sp-fill-uid]', '#spDrawer [data-sp-fill-uid]'
+    ];
+    sels.forEach(function (sel) {
+      try {
+        Array.prototype.forEach.call(document.querySelectorAll(sel), function (b) {
+          b.disabled = !!busy;
+          if (busy) b.setAttribute("data-busy", "1"); else b.removeAttribute("data-busy");
+        });
+      } catch (e) {}
+    });
+  }
+
+  function inheritFullyOk(r) {
+    return !!(r && r.ok === true && !(r.errors && r.errors.length) && !(Number(r.incomplete_count || 0) > 0));
+  }
+
   function memberRowHtml(r) {
     var pct = Math.max(0, Math.min(100, num(r.pct, r.target ? Math.round(num(r.have, 0) * 100 / num(r.target, 1)) : 100)));
     var miss = num(r.missing, 0);
     var tagHtml = r.is_current ? '<span class="sp-tag-cur">当前</span>' : "";
     var fillInner = miss > 0
-      ? '<button type="button" class="sp-mfill-btn" data-sp-fill-uid="' + esc(r.uid) + '" title="为该账号补齐缺失的 ' + miss + ' 篇对话">补齐 ' + miss + "</button>"
+      ? '<button type="button" class="sp-mfill-btn" data-sp-fill-uid="' + esc(r.uid) + '"' + fillBusyAttr() + ' title="为该账号补齐缺失的 ' + miss + ' 篇对话">补齐 ' + miss + "</button>"
       : '<span class="sp-mok">已齐</span>';
     return '<div class="sp-mrow">' +
       avatarHtml(memberLabel(r)) +
@@ -419,7 +442,7 @@
           '<div class="sp-col-foot">' +
             '<span class="sp-scope-line" title="共享范围：' + esc(ss.scope_desc || "") + " · 最近补齐：" + esc(lastTxt) + '">共享范围：' + esc(ss.scope_desc || "全部本地对话") + " · 复制副本 · 最近补齐：" + esc(lastTxt) + "</span>" +
             '<span class="sp-foot-ops">' +
-              (mt > 0 ? '<button type="button" class="btn small primary" id="spBtnFillAll" data-sp-act="fill-all">一键补齐差异</button>' : "") +
+              (mt > 0 ? '<button type="button" class="btn small primary" id="spBtnFillAll" data-sp-act="fill-all"' + fillBusyAttr() + '>一键补齐差异</button>' : "") +
               '<button type="button" class="sp-pill-link" data-sp-act="go-groups">规则明细 →</button>' +
             "</span>" +
           "</div>" +
@@ -508,7 +531,7 @@
           '<div><b>' + ss.rows.length + '</b><span>圈成员</span></div>' +
         "</div>" +
         '<div class="sp-dbtn-row">' +
-          (mt > 0 ? '<button type="button" class="btn small primary" data-sp-act="fill-all">一键补齐差异</button>' : "") +
+          (mt > 0 ? '<button type="button" class="btn small primary" data-sp-act="fill-all"' + fillBusyAttr() + '>一键补齐差异</button>' : "") +
           '<button type="button" class="btn small soft" data-sp-act="open-inherit">同步策略到新增账号</button>' +
         "</div>" +
         '<div class="sp-dmeta">共享范围：' + esc(ss.scope_desc || "全部本地对话") + " · 复制副本 · 最近补齐：" + esc(ss.last_sync_text || "尚未执行") + "</div>" +
@@ -531,7 +554,7 @@
             avatarHtml(memberLabel(r)) +
             '<span class="sp-mc-name">' + esc(memberLabel(r)) + (r.is_current ? '<span class="sp-tag-cur">当前</span>' : "") + "</span>" +
             '<span class="sp-mc-num">' + num(r.have, 0) + "/" + num(r.target, 0) + " 篇</span>" +
-            (miss > 0 ? '<button type="button" class="btn small" data-sp-fill-uid="' + esc(r.uid) + '">补齐 ' + miss + " 篇</button>" : '<span class="sp-ok-mini">已齐</span>') +
+            (miss > 0 ? '<button type="button" class="btn small" data-sp-fill-uid="' + esc(r.uid) + '"' + fillBusyAttr() + '>补齐 ' + miss + " 篇</button>" : '<span class="sp-ok-mini">已齐</span>') +
           "</div>" +
           '<div class="sp-bar sp-bar-wide"><i style="width:' + pct + '%"></i></div>' +
           '<div class="sp-mc-sub">覆盖 ' + pct + "%" + (num(r.non_shared, 0) > 0 ? " · 本号另有 " + num(r.non_shared, 0) + " 篇未纳入共享范围" : "") + "</div>" +
@@ -832,19 +855,39 @@
       return Promise.resolve(null);
     }
     var key = opts.key || (payload.action + (payload.to_uids ? ":" + payload.to_uids.join(",") : "") + (payload.target_uids ? ":" + payload.target_uids.join(",") : ""));
-    if (pendingKeys[key]) return Promise.resolve(null);
+    if (pendingKeys[key]) {
+      if (key === "share_fill_all_shared") toast("同步补齐正在进行中，请稍候再试", "warn");
+      return Promise.resolve(null);
+    }
     pendingKeys[key] = true;
+    if (key === "share_fill_all_shared") setFillBusyUi(true);
     var btn = opts.btn;
     if (btn) { btn.disabled = true; btn.setAttribute("data-busy", "1"); }
+    var isInherit = payload.action === "share_inherit_apply";
 
     return Promise.resolve(B.postAction(payload)).then(function (r) {
       if (!r || r.ok !== true) {
-        var msg = (r && r.error && r.error.message) || (r && r.report) || (r && r.message) || "操作未完成";
+        var msg = isInherit
+          ? ((r && (r.report || (r.error && r.error.message) || r.message)) || "同步未完成")
+          : ((r && r.error && r.error.message) || (r && r.report) || (r && r.message) || "操作未完成");
         toast(msg, "err");
         return loadAndRefresh().then(function () { return r; }, function () { return r; });
       }
       var hasErrs = !!(r.errors && r.errors.length);
-      if (!opts.silentToast) toast(r.report || opts.okText || "已完成", hasErrs ? "warn" : "ok");
+      if (!opts.silentToast) {
+        if (isInherit) {
+          var incomplete = Number(r.incomplete_count || 0) > 0;
+          if (hasErrs || incomplete) {
+            var wtxt = r.report || ("部分同步未完成：已复制 " + num(r.copied, 0) + " 份，仍有 " + Math.max(1, Number(r.incomplete_count || 0)) + " 项未完成（可查看报告后重试）");
+            if (wtxt.length > 120) wtxt = wtxt.slice(0, 120) + "…";
+            toast(wtxt, "warn");
+          } else {
+            toast(r.report || opts.okText || "已完成", "ok");
+          }
+        } else {
+          toast(r.report || opts.okText || "已完成", hasErrs ? "warn" : "ok");
+        }
+      }
       var crHint = r.client_restart_hint || (r.setup && r.setup.fill && r.setup.fill.client_restart_hint) || "";
       if (crHint) setTimeout(function () { toast(crHint, "warn"); }, 450);
       return loadAndRefresh().then(function () { return r; }, function () { return r; });
@@ -853,6 +896,7 @@
       return null;
     }).then(function (r) {
       delete pendingKeys[key];
+      if (key === "share_fill_all_shared") setFillBusyUi(false);
       if (btn && btn.isConnected) { btn.disabled = false; btn.removeAttribute("data-busy"); }
       return r;
     });
@@ -896,7 +940,7 @@
         renderBanner(getData());
         break;
       case "fill-all":
-        doAction({ action: "share_fill_now" }, { btn: el });
+        doAction({ action: "share_fill_now" }, { btn: el, key: "share_fill_all_shared" });
         break;
       case "open-inherit":
         openInherit(null);
@@ -961,7 +1005,7 @@
     var fillBtn = t.closest("[data-sp-fill-uid]");
     if (fillBtn && (t.closest("#wbShareBannerMount") || t.closest("#spDrawer"))) {
       var uid = fillBtn.getAttribute("data-sp-fill-uid");
-      if (uid) doAction({ action: "share_fill_now", to_uids: [uid] }, { btn: fillBtn });
+      if (uid) doAction({ action: "share_fill_now", to_uids: [uid] }, { btn: fillBtn, key: "share_fill_all_shared" });
       return;
     }
 
@@ -986,7 +1030,8 @@
         contribute_own: !!inhState.contribute,
         fill_now: !!inhState.fillNow
       }, { btn: t }).then(function (r) {
-        if (r && r.ok) closeInherit();
+        // 只有全部成功（无 errors 且无未完成项）才关弹窗；部分/全部失败保留弹窗供重试（toast 由 doAction 统一弹）
+        if (inheritFullyOk(r)) closeInherit();
       });
       return;
     }
@@ -1018,6 +1063,7 @@
     if (hasOpenCsel()) return;
     var im = document.getElementById("spInheritMask");
     if (im && !im.hidden) {
+      if (otherModalOpen()) return; // 让顶层查看器等浮层先响应 Esc（otherModalOpen 不含 spInheritMask）
       e.stopPropagation(); e.preventDefault();
       closeInherit();
       return;

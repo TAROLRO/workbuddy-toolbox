@@ -46,7 +46,7 @@
    - 需要包含已归档会话：加 `--include-archived`（或 `--spec-json` 里带 `"include_archived": true`）。
 4. **AI 主题归纳**（标题含 `summary` 积木且非纯 `rule_only` 时）：
    - 在 WorkBuddy 会话内：读 `... titles context --plan-id <plan_id>` 拿抽样文本与 `style`/`style_hint`；可把每批 10~20 条（含 `sid`、`sample_text`/`text`、分叉标注与风格要求）交给插件声明的 `session-titler` 子代理（`Agent` 工具 `subagent_type="session-titler"`，模型按策略低价/免费模型）或直接由主 Agent 归纳，产出 `[{"sid":"...","summary":"4~16字主题短语"}]`，写临时 JSON 文件后执行 `... titles draft --plan-id <plan_id> --drafts-file <路径>`。后端用 `build_from_blocks` 按模板积木、`style`（非 clean 时拼 summary 要求）、`sep_override`（自动 `.strip()`）、`max_len` 确定性拼出完整标题，返回每条最终 `draft` 供确认。
-   - 面板「Web 后台自动归纳」无需 Agent 经手：Web 后端直连所选低价/免费模型 SSE 归纳（`reasoning_effort:"none"`，不拉起子进程、不轮换登录态），用完即写回。
+   - 面板「Web 后台自动归纳」无需 Agent 经手：Web 后端直连所选低价/免费模型 SSE 归纳（`reasoning_effort:"none"`、`stream:true`，`max_tokens` 按批次动态放大；全局并发信号量限制同时归纳请求 ≤2，超时/限流/解析失败最多退避 1.5 秒后换备选模型重试一次，不拉起子进程、不轮换登录态）。**写回安全规则**：对模型未返回有效主题的个别条目**保留原标题不写入**（绝不拿用户 `user_requirement` 原文或 `rule_draft` 占位当正式标题兜底强写）；写回结果如实反映：`web_run.state` 为 `"done"`（全部写回成功）、`"partial"`（部分写回成功，`done` 为真实写回数，`message` 说明未写回原因，面板弹黄色部分完成提示并保留可点击查看的胶囊）、或 `"error"`（全部未写回，弹红色失败提示）。接口 `titles_execute_web` 返回 `started:true/false`：若该计划已在后台运行返回 `ok:true, started:false`，前端提示并同步真实进度，不伪造「排队启动中」。
 5. **把最终标题对照展示给用户并取得确认**（这一步不可省略）。
 6. **执行写入**：
    - 本地直写库：`... titles apply --plan-id <id> --via sqlite --confirmed`（若客户端正在运行还需 `--allow-while-client-running`——运行中直写 SQLite 界面不会立即刷新，需重开列表或重启客户端显示；**绝不擅自杀 WorkBuddy 进程**，先提示用户）。
@@ -54,7 +54,7 @@
 7. **其他账号本地副本同步**（可选，受总开关与共享圈前置约束）：先 `... titles sync-replicas --plan-id <id>`（dry-run 预演给用户看）→ 确认且总开关生效后加 `--execute`（运行中需另加 `--allow-while-client-running`）。
 8. **查询与回滚**：
    - `... titles status --plan-id <id>`（计划进度）、`... titles batches --limit 30`（历史批次与 `can_rollback`）。
-   - 回滚先预演 `... titles rollback --batch-id <批次id>`（默认 dry-run）；用户确认后 `--via sqlite --execute --confirmed`（离线回滚）或 `--via prepare-mcp --execute`（拿官方工具参数在线恢复文字后 `titles record --phase rollback` 记账）。
+   - 回滚先预演 `... titles rollback --batch-id <批次id>`（默认 dry-run）；用户确认后 `--via sqlite --execute --confirmed`（离线回滚）或 `--via prepare-mcp --execute`（拿官方工具参数在线恢复文字后 `titles record --phase rollback` 记账）。模块层对所有 `via` 的**非 dry-run 回滚统一强制 `confirmed=True`**（CLI 的 `--execute` 即确认并自动传 `confirmed=True`；Web 调用须传 `confirmed:true`），未确认返回 `CONFIRM_REQUIRED` 不改账本。`rollback_queued` 中当前标题哈希仍等于 `post_hash` 的条目可再次纳入回滚（在线恢复中途取消/漏执行后仍可重新发起，不会永久丢失回滚入口）；原标题为空的项安全跳过，绝不把占位文字写进会话名。
 
 ### 5. 策略与标题样式字段（`titles policy-save` / `titles policies` / `titles templates`）
 
@@ -62,7 +62,7 @@
 - 写策略（需 `--yes`）：`... titles policy-save --policy-file <policy.json> [--as-new] [--set-default] --yes`（也支持 `--policy-json '<JSON>'`）。
   - 常用策略字段（后端 `_normalize_policy` 白名单归一化）：
     - `id`（更新已有策略时传原 `id`；不传或加 `--as-new` 生成新 `pol-xxxxxxxx` id 且 `builtin=false`）、`name`（名称）
-    - `tpl_id`（模板 id，内置或自定义模板 id 均可；默认 `t-date-topic`）或 `custom_blocks`（非空自定义积木数组时优先于 `tpl_id`；每个元素 `{"t": 类型, "v": 文本}`，**只有 `text` 和 `sep` 带 `v`**（限 30 字），其余只写 `{"t": 类型}`。合法 `t` 见 `titles templates` 的 `block_types`：`date` 日期、`time` 时间、`slot` 星期/时段、`project` 项目名、`family` 主题组名、`summary` 内容概括、`seq` 分支序号、`status` 完成状态、`result` 执行结果、`text` 固定文字、`sep` 分隔符、`result-sep` 可选分隔）
+    - `tpl_id`（模板 id，内置或自定义模板 id 均可；默认 `t-date-topic`）或 `custom_blocks`（非空自定义积木数组时优先于 `tpl_id`；每个元素 `{"t": 类型, "v": 文本}`，**只有 `text` 和 `sep` 带 `v`**（限 30 字），其余只写 `{"t": 类型}`。合法 `t` 见 `titles templates` 的 `block_types`：`date` 日期、`time` 时间、`slot` 星期/时段、`project` 项目名、`family` 主题组名、`summary` 内容概括、`seq` 分支序号、`status` 完成状态、`result` 执行结果、`text` 固定文字、`sep` 分隔符、`result-sep` 可选分隔；`result-sep` 的文字占位写作 `{可选分隔}`，`result` 写作 `{结果}`，两者不会混淆；非空 `custom_blocks` 若类型非法或全为未知积木报 `INVALID_BLOCKS`）。策略 `sep_override` 限长 ≤8 字并清理换行控制符；`max_len` 较小时优先省略日期/项目等装饰块以保留 `summary` 主题（`max_len=6` 也不会只输出日期而吞掉主题），截断后自动剥离尾部残留分隔符、孤立 ZWJ、组合附加符与半枚国旗区域指示符
     - `style`（命名风格，6 选 1，默认 `clean`）：`clean` 简洁清晰 / `action` 动作结果 / `plain` 直白记事 / `minimal` 极简短语 / `detail` 信息完整 / `lively` 自然口语。非 `clean` 风格同时作用于预览占位摘要、AI 归纳 system prompt 与「复制给 AI」提示词；用户的具体修改要求始终优先于风格。
     - `max_len`（完整标题最大长度字数，**范围 6~200**，默认 28）、`sep_override`（分隔符覆盖，例如 `"·"` 或 `" - "`；后端会 `.strip()`，留空 `""` 用模板默认分隔符）
     - `scope`（范围：`smart` 智能/`project` 项目/`family` 分支家族/`auto` 自动任务/`all` 全部；旧 `group` 自动归一为 `all`）、`project`（项目名过滤）
@@ -97,7 +97,7 @@
    - **默认推荐 · 官方工具（侧边栏立即刷新、支持当前账号的云端会话、不直写数据库）**：`titles apply --plan-id <id> --via prepare`（不加 `--via` 默认也是 `prepare`）→ 返回 `mcp_calls: [{conversationId, title}]`（已预检剔除不支持类型与非当前账号行）。主 Agent 先调 `ToolSearch(tool_names=["workbuddy_app_set_conversation_title"])` 加载官方工具，再用 `DeferExecuteTool` 分批（每批 5~10 个）执行 `conversationId=sid, title=...`：
      - 该官方工具只能改**当前登录账号**可见的会话；非当前账号会话返回 `NOT_FOUND`，`genie` / `personal-cloudagents` / `enterprise-cloudagents` 来源返回 `PERMISSION_DENIED`——这两类计入跳过并向用户说明，不要硬改或换 SQL 强改；
      - 同名且已是用户标题时返回 `changed:false` 也算成功；遇到 `RATE_LIMITED` / `CONFLICT` 等 `retryable` 错误可稍候重试一次；
-     - 每批结果整理成 JSON 数组文件：`[{"sid":"...","ok":true,"changed":true}]`（失败的写 `{"sid":"...","ok":false,"code":"错误码","message":"原因"}`），再执行 `titles record --plan-id <id> --results-file <路径>` 写回独立账本。若「自动命名整理」总开关生效（见第 5 条），`record` 会自动触发一次全账号副本同步并在返回值里给出 `replica_summary`。
+     - 每批结果整理成 JSON 数组文件：`[{"sid":"...","ok":true,"changed":true}]`（失败的写 `{"sid":"...","ok":false,"code":"错误码","message":"原因"}`），再执行 `titles record --plan-id <id> --results-file <路径>` 写回独立账本。**记账与回滚守卫**：`results` 必须是 JSON 非空数组（非数组或空数组报 `BAD_JSON`）；只接受当前处于 `queued` 状态的条目，其他计入返回 `ignored` 不改状态；官方工具报 `ok:true` 后会核对本地库实际标题——等于计划草稿才写 `post_hash`，被用户在窗口内手改成其他标题的标 `external_edit=true` 且 `post_hash=NULL`（后续回滚绝不覆盖用户手改标题，并在返回 `external_edits` 列出），实际未改动的标 `failed`/`NOT_APPLIED`。若「自动命名整理」总开关生效（见第 5 条），`record` 仅在**本次实际新记本地 `applied` 数 >0** 时自动触发一次全账号副本同步并在返回值里给出 `replica_summary`（副本同步失败不吞：仅 `rep.ok` 才标 `replica_sync_done=true`，否则返回 `replica_sync_ok:false`、`replica_sync_error` 并在 `report` 追加提示）。`apply`（含 `apply --via sqlite`）同样在总开关生效且有本地成功项时自动联动副本同步，其内部副本同步使用 SQL 直写，**自 v1.7.2 起不再硬编码 `allow_while_client_running=True`**：若客户端正在运行，隐式副本同步会被客户端运行保护拦截（内部码 `CLIENT_RUNNING_CONFIRM_REQUIRED`），本地改名仍成功（顶层 `ok:true`），但 `replica_sync_done` 不置位且返回 `replica_sync_ok:false`、`replica_sync_error` 与 `report` 追加提示，需告知用户稍后（客户端关闭后）重跑 `sync-replicas` 补齐（或用户明确同意在运行中写副本时用显式 `sync-replicas --execute --allow-while-client-running`）。同时，总开关接管时副本同步分组强制取总开关前置检查批准的共享圈 `group_id`（经 `title_auto_sync_group` hook 对齐），且该分组规则 `enabled=false`（已停用）时拒绝同步（`B-P2-30` 修复）。`apply` 还会跳过所有 `needs_ai=true` 且尚未 `draft` 定稿（非 `drafted`）的条目（计入返回 `skipped_pending_ai`），sqlite 直写要求能读取当前桌面 `cur_uid` 且复核实时 `user_id` 一致（否则报 `CURRENT_UID_REQUIRED` 或跳过已迁走条目）。
    - **备选 · 本地直写库（仅限当前账号 local 会话，云端 cloud 会话改不了）**：`titles apply --plan-id <id> --via sqlite --confirmed`（**高风险确认命令**）。若客户端正在运行且未加 `--allow-while-client-running`，会返回 `CLIENT_RUNNING_CONFIRM_REQUIRED`——此时必须向用户说明「客户端运行中直接写库不会立即刷新界面，需重开列表或重启软件才完全显示；也可以改用官方工具方式立即生效」，用户同意后才加 `--allow-while-client-running` 重跑。脚本在确有写入前会自动备份数据库到 `backups/workbuddy-title-*.db`、逐行核对 `pre_hash` 乐观守卫（不一致的标 `guard_mismatch` 跳过）、用 `BEGIN IMMEDIATE` 事务只更新 `title` / `custom_title` 两列，不改 `updated_at` 等排序时间戳、不碰 JSONL。
 5. **全账号副本同步（统一由「自动命名整理」总开关 `title_auto_tidy_enabled` 控制）**：
 
@@ -110,7 +110,7 @@
    - **同步目标账号与执行顺序**：总开关生效时，在**先完成当前账号本机改名**后，把新标题同步到共享圈 `allowed_target_uids` 指定的目标账号（排除当前本机 uid）中**已存在的同族/同名副本**（目标账号在「对话迁移 → 分组跟随」维护）。`allowed_target_uids` 为空时同步 `enabled=false` 并返回明确 `reason`（绝不默认写到全部绑定账号）。总开关未开启时 `preview` 的 `replica_preview` 直接返回 `ready:false` 与原因，并跳过副本 SQL 计算。
    - 先跑 dry-run：`titles sync-replicas --plan-id <id>`（默认 dry-run，0 写入；可加 `--replica-manual keep|overwrite`，默认 `keep` 保护手改过的副本标题）→ 查看 `per_account` 里每个目标账号的 `will_change` / `skip_manual`（手改保护跳过）/ `skip_unchanged`（已同名）/ `skip_ambiguous`（多义副本安全跳过）。
    - 把 dry-run 结果给用户看并获得明确确认后，才执行 `titles sync-replicas --plan-id <id> --execute`。
-   - 匹配严格按血缘（`logical_id` / `lineage_event` / `cloned_from_sid`）绝不按标题字符串瞎配对；只改本地副本 DB 的 `title` / `custom_title` 两列，不动 JSONL（内容指纹与血缘不变），副本在下次切号或重开列表时显示新名（官方工具改不了非当前登录账号的会话）。
+   - 匹配严格按**精确副本关系**绝不按标题字符串瞎配对：只认 `instance.cloned_from_sid` 指向源会话、或未被回滚撤销的 `type='copy'` 血缘事件记录（且实例在目标账号、未回收、未软删），**不再仅凭共享 `logical_id` 且目标唯一候选就认定为副本**（避免 `link_inferred_family` 合并家族里的分叉兄弟会话被误改名）；多条精确副本歧义时宁可跳过不改。只改本地副本 DB 的 `title` / `custom_title` 两列，不动 JSONL（内容指纹与血缘不变），副本在下次切号或重开列表时显示新名（官方工具改不了非当前登录账号的会话）。dry-run 预演与 `--execute` 使用完全相同的候选过滤（只同步本地状态已为 `applied`/`unchanged` 的项），预演多少条实写就是多少条。
 6. **回滚**：
    - 先跑默认 dry-run：`titles rollback --batch-id <id>`（`--batch-id` 就是当初的 `plan_id`，不加 `--execute` 一律只预演）→ 返回 `restorable`（可恢复数）与 `skipped_modified`（「你后来又改过，已自动跳过」，哈希守卫保护）。把预演结果给用户确认。
    - 确认后二选一执行：

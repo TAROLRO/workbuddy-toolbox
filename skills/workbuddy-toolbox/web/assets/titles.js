@@ -89,6 +89,17 @@
 
   // 一键整理弹窗当前展示状态（非轮询状态本身）
   var TIDY_VIEW = { planId: null, prompt: "", autoReady: false, initing: false, channelErr: "", copyOk: false, closed: false };
+  var tidyPlanSeq = 0;
+  var tidyPlanCreating = false;
+  var tidyCreateBtns = [];
+  var batchWatchTimer = null;
+  var batchWatchSeq = 0;
+
+  function unlockTidyCreating() {
+    tidyPlanCreating = false;
+    (tidyCreateBtns || []).forEach(function (b) { if (b) b.disabled = false; });
+    tidyCreateBtns = [];
+  }
 
   function $(sel, root) { return (root || document).querySelector(sel); }
   function $$(sel, root) { return Array.prototype.slice.call((root || document).querySelectorAll(sel)); }
@@ -469,7 +480,8 @@
     });
     return box;
   }
-function closeSubModal() {
+  function closeSubModal() {
+    clearBatchWatch();
     var m = document.getElementById("wbtSubMask");
     if (m) m.classList.remove("show");
     var box = document.getElementById("wbtSubDialog");
@@ -610,7 +622,14 @@ function closeSubModal() {
     });
   }
 
+  // 简洁主页只挂载自动命名/历史记录/进度胶囊卡，没有预览列表（cleanSubHtml 未挂载）；
+  // 仅专业模式或页面上确有列表容器时才请求全量 titles_preview，省掉主页无意义的抽样 IO。
+  function previewListVisible() {
+    return S.mode === "pro" || !!document.getElementById("wbtHomeListBox") || !!document.getElementById("wbtProListBox");
+  }
+
   function refreshPreview(mode) {
+    if (!previewListVisible()) { S.previewLoading = false; return Promise.resolve(false); }
     var p = curWorkPolicy();
     var seq = ++S.previewSeq;
     S.previewLoading = true;
@@ -696,7 +715,10 @@ function closeSubModal() {
     // 恢复后台未完成任务轮询
     Object.keys(S.runTasks).forEach(function (pid) {
       var t = S.runTasks[pid];
-      if (t && !t.finished && !t.timer) startPlanPolling(pid, "bg");
+      if (t && !t.finished && !t.timer) {
+        t.deadline = Date.now() + 180000; // 切回页面恢复轮询时给全新 3 分钟窗口，避免旧过期 deadline 立即停表
+        startPlanPolling(pid, "bg");
+      }
     });
     var now = Date.now();
     if (S.showInflight || (now - (S.lastShowAt || 0) < 800)) {
@@ -735,6 +757,7 @@ function closeSubModal() {
     }
     if (viewName !== "insights") {
       closeDotsMenu();
+      clearBatchWatch();
       // 离开命名页时暂停界面轮询（后台任务继续跑，下次 onShow 重新拉起）
       Object.keys(S.runTasks).forEach(function (pid) {
         var t = S.runTasks[pid];
@@ -818,6 +841,8 @@ function autoMasterCardHtml() {
     var am = S.autoMaster || {};
     var pol = curWorkPolicy();
     var enabled = !!am.enabled;
+    var effOn = am.effective_enabled !== undefined ? !!am.effective_enabled : enabled;
+    var suspended = enabled && !effOn;
     var pr = am.prereq || {};
     var prereqOk = pr.ok !== undefined ? !!pr.ok : true;
     var showPrereqWarn = !!am.loaded && !prereqOk;
@@ -826,12 +851,15 @@ function autoMasterCardHtml() {
       : ((pr.scope_mode === "all" && pr.content_mode === "all") ? "全部账号共享全部对话" : "尚未开启「全部账号共享全部对话」");
     var subText = !am.loaded
       ? "正在读取自动命名整理状态…"
-      : (enabled
-        ? "开启中：整理后的新名字会自动同步到共享圈其他账号已有的副本。"
-        : "已关闭：点下方「手动修改」可以随时挑选当前账号的会话改名。");
+      : (suspended
+        ? "开关已记录开启，但共享圈前置条件未满足，当前暂停副本自动同步；满足后自动生效。"
+        : (effOn
+          ? "开启中：整理后的新名字会自动同步到共享圈其他账号已有的副本。"
+          : "已关闭：点下方「手动修改」可以随时挑选当前账号的会话改名。"));
     var badgeHtml = !am.loaded
       ? '<span class="wbt-badge outline">读取中</span>'
-      : (enabled ? '<span class="wbt-badge ok">已开启</span>' : '<span class="wbt-badge outline">已关闭</span>');
+      : (suspended ? '<span class="wbt-badge warm">已挂起（前置未满足）</span>'
+        : (effOn ? '<span class="wbt-badge ok">已开启</span>' : '<span class="wbt-badge outline">已关闭</span>'));
     var prereqHtml = "";
     if (showPrereqWarn) {
       prereqHtml =
@@ -846,7 +874,7 @@ function autoMasterCardHtml() {
           '</div>' +
         '</div>';
     }
-    return '<section class="card wbt-auto-card wbt-auto-hero' + (enabled ? " is-on" : "") + '" id="wbtAutoMasterCard">' +
+    return '<section class="card wbt-auto-card wbt-auto-hero' + (effOn ? " is-on" : "") + '" id="wbtAutoMasterCard">' +
       '<div class="wbt-auto-head">' +
         '<div class="wbt-auto-title-wrap">' +
           '<div class="wbt-auto-icon">' +
@@ -858,7 +886,7 @@ function autoMasterCardHtml() {
           '</div>' +
         '</div>' +
         '<div class="wbt-auto-switch-box">' +
-          '<button type="button" class="wbt-sw wbt-sw-lg' + (enabled ? " is-on" : "") + '" data-wt-act="toggle-auto-master" role="switch" aria-checked="' + (enabled ? "true" : "false") + '" aria-label="自动命名整理总开关"' + (busy ? " disabled" : "") + '>' +
+          '<button type="button" class="wbt-sw wbt-sw-lg' + (effOn ? " is-on" : "") + '" data-wt-act="toggle-auto-master" role="switch" aria-checked="' + (effOn ? "true" : "false") + '" aria-label="自动命名整理总开关"' + (suspended ? ' title="开关已记录开启，前置条件未满足，当前挂起"' : '') + (busy ? " disabled" : "") + '>' +
             '<span class="wbt-sw-knob"></span>' +
           '</button>' +
         '</div>' +
@@ -1129,12 +1157,19 @@ function historyModalBodyHtml(list) {
     if (!filtered.length) {
       return '<div class="wbt-empty" style="padding:26px 10px;text-align:center">' + (q ? "没有找到包含该关键词的改名记录。" : "还没有改名记录。") + '</div>';
     }
-    return filtered.map(function (b) {
+    var rowBudget = 300, totalRows = 0;
+    filtered.forEach(function (b) { totalRows += (b.items || []).length; });
+    var parts = [];
+    for (var i = 0; i < filtered.length && rowBudget > 0; i++) {
+      var b = filtered[i];
       var bid = b.id || b.plan_id || "";
       var isRb = !!b.rolled_back || b.status === "rolled_back";
       var stBadge = isRb ? '<span class="wbt-badge outline">已回滚</span>'
         : '<span class="wbt-badge brand">改了 ' + esc(b.count || (b.items || []).length) + ' 个</span>';
-      return '<div class="wbt-hb-block hm" data-hm-bid="' + esc(bid) + '">' +
+      var take = Math.min((b.items || []).length, rowBudget);
+      rowBudget -= take;
+      var bView = Object.assign({}, b, { items: (b.items || []).slice(0, take) });
+      parts.push('<div class="wbt-hb-block hm" data-hm-bid="' + esc(bid) + '">' +
         '<div class="wbt-hb-head">' +
           '<div class="wbt-hb-meta"><span class="wbt-hb-time">' + esc(b.range_text || b.time_text || "") + '</span>' + stBadge +
             '<span class="wbt-hb-pol">' + esc(b.pol_name || "命名整理") + '</span>' +
@@ -1142,9 +1177,13 @@ function historyModalBodyHtml(list) {
           '<div class="wbt-hb-ops">' +
             (b.can_rollback && !isRb ? '<button type="button" class="btn small ghost" data-wt-hm-rb="' + esc(bid) + '">回滚这批</button>' : '') + '</div>' +
         '</div>' +
-        '<div class="wbt-hb-items">' + histItemsHtml(b, 0, true) + '</div>' +
-      '</div>';
-    }).join("");
+        '<div class="wbt-hb-items">' + histItemsHtml(bView, 0, true) + '</div>' +
+      '</div>');
+    }
+    if (totalRows > 300) {
+      parts.push('<div class="wbt-muted-xs" style="padding:10px;text-align:center">仅显示前 300 条匹配明细，请细化搜索词</div>');
+    }
+    return parts.join("");
   }
 
 function openHistoryModal(focusInfo) {
@@ -1235,12 +1274,25 @@ function openHistoryModal(focusInfo) {
       }
     });
     if (si) {
-      si.addEventListener("input", function () {
+      var hmSearchTimer = null, hmComposing = false;
+      var applyHmSearch = function () {
+        if (!HIST_MODAL.open || !document.getElementById("wbtHmScroll")) return;
         HIST_MODAL.q = si.value;
         lastSel = null;
         pendingScroll = false;
         var sc = document.getElementById("wbtHmScroll");
         if (sc) { sc.innerHTML = historyModalBodyHtml(S.batches || []); sc.scrollTop = 0; }
+      };
+      si.addEventListener("compositionstart", function () { hmComposing = true; });
+      si.addEventListener("compositionend", function () {
+        hmComposing = false;
+        clearTimeout(hmSearchTimer);
+        hmSearchTimer = setTimeout(applyHmSearch, 200);
+      });
+      si.addEventListener("input", function (e) {
+        if (hmComposing || (e && e.isComposing)) return;
+        clearTimeout(hmSearchTimer);
+        hmSearchTimer = setTimeout(applyHmSearch, 200);
       });
     }
     var rf = document.getElementById("wbtHmRefresh");
@@ -1310,7 +1362,8 @@ function openHistoryModal(focusInfo) {
     }, function () {});
   }
 
-  function fetchPickBaseItems() {
+  function fetchPickBaseItems(offset) {
+    var off = Number(offset || 0);
     return resolvePickCurUid().then(function () {
       var b = bridge();
       if (!b || typeof b.fetchSessionsForPick !== "function") {
@@ -1326,14 +1379,16 @@ function openHistoryModal(focusInfo) {
         sort: PICK.sort,
         search: String(PICK.q || "").trim(),
         hideArchived: false,
-        limit: 500
+        limit: 500,
+        offset: off
       }).then(function (d) {
         if (d && d.ok === false) {
           return { ok: false, message: (d.error && (d.error.message || d.error.code)) || d.message || "读取会话失败" };
         }
-        var list = (d && d.sessions) ? d.sessions.slice() : [];
-        list = list.filter(function (c) { return String(c.uid || "") === String(PICK.curUid); });
-        return { ok: true, items: list };
+        var raw = (d && d.sessions) ? d.sessions.slice() : [];
+        var list = raw.filter(function (c) { return String(c.uid || "") === String(PICK.curUid); });
+        var total = (d && d.sessions_total != null) ? Number(d.sessions_total) : raw.length;
+        return { ok: true, items: list, rawCount: raw.length, total: isFinite(total) ? total : raw.length };
       }).catch(function (e) {
         return { ok: false, message: String((e && e.message) || e || "读取会话失败") };
       });
@@ -1503,10 +1558,10 @@ function openHistoryModal(focusInfo) {
     PICK.loading = true;
     PICK.err = "";
     updatePickLoadingUI();
-    fetchPickBaseItems().then(function (r) {
+    fetchPickBaseItems(0).then(function (r) {
       if (!PICK.open || seq !== PICK.seq) return;
-      PICK.loading = false;
       if (!r.ok) {
+        PICK.loading = false;
         PICK.baseItems = [];
         PICK.err = r.message || "读取失败";
         updatePickLoadingUI();
@@ -1514,10 +1569,13 @@ function openHistoryModal(focusInfo) {
         return;
       }
       PICK.baseItems = r.items || [];
-      handlePickPreTargets();
-      updatePickLoadingUI();
-      renderPickCardsAndPager();
-      if (PICK.pendingLocateSid) schedulePickLocate(PICK.pendingLocateSid);
+      handlePickPreTargets(seq, r.total, r.rawCount).then(function () {
+        if (!PICK.open || seq !== PICK.seq) return;
+        PICK.loading = false;
+        updatePickLoadingUI();
+        renderPickCardsAndPager();
+        if (PICK.pendingLocateSid) schedulePickLocate(PICK.pendingLocateSid);
+      });
     });
   }
 
@@ -1528,40 +1586,67 @@ function openHistoryModal(focusInfo) {
     refreshPickData(seq, false);
   }
 
-  function handlePickPreTargets() {
-    if (!PICK.preTargetSids || !PICK.preTargetSids.length) return;
+  function handlePickPreTargets(seq, total, firstRawCount) {
+    if (!PICK.preTargetSids || !PICK.preTargetSids.length) return Promise.resolve();
     var targets = PICK.preTargetSids.slice();
     PICK.preTargetSids = [];
     var byId = {};
     (PICK.baseItems || []).forEach(function (c) { byId[String(c.id)] = c; });
-    var missing = 0, firstFound = "", archivedHit = false;
-    targets.forEach(function (sid) {
-      var c = byId[String(sid)];
-      if (!c || (PICK.curUid && String(c.uid || "") !== String(PICK.curUid))) {
-        PICK.selected.delete(sid);
-        missing++;
-      } else {
-        PICK.selected.add(sid);
-        if (pickIsArchived(c)) archivedHit = true;
-        if (!firstFound) firstFound = sid;
+    var findMissing = function () {
+      return targets.filter(function (sid) {
+        var c = byId[String(sid)];
+        return !c || (PICK.curUid && String(c.uid || "") !== String(PICK.curUid));
+      });
+    };
+    var offset = Number(firstRawCount || 0), fetchedRaw = Number(firstRawCount || 0), totalAll = Number(total || 0);
+    function chainFetch() {
+      var stillMiss = findMissing();
+      if (!stillMiss.length || fetchedRaw >= 3000 || (totalAll > 0 && offset >= totalAll)) return Promise.resolve();
+      return fetchPickBaseItems(offset).then(function (pr) {
+        if (!PICK.open || seq !== PICK.seq || !pr || !pr.ok || !pr.rawCount) return;
+        offset += pr.rawCount;
+        fetchedRaw += pr.rawCount;
+        if (pr.total) totalAll = pr.total;
+        var merged = (PICK.baseItems || []).slice();
+        pr.items.forEach(function (c) {
+          var k = String(c.id);
+          if (!byId[k]) { byId[k] = c; merged.push(c); }
+        });
+        PICK.baseItems = merged;
+        return chainFetch();
+      });
+    }
+    return chainFetch().then(function () {
+      if (!PICK.open || seq !== PICK.seq) return;
+      var missing = 0, firstFound = "", archivedHit = false;
+      targets.forEach(function (sid) {
+        var c = byId[String(sid)];
+        if (!c || (PICK.curUid && String(c.uid || "") !== String(PICK.curUid))) {
+          PICK.selected.delete(sid);
+          missing++;
+        } else {
+          PICK.selected.add(sid);
+          if (pickIsArchived(c)) archivedHit = true;
+          if (!firstFound) firstFound = sid;
+        }
+      });
+      if (archivedHit) {
+        PICK.hideArch = false;
+        var ha = document.getElementById("wbtMpHideArch");
+        if (ha) ha.checked = false;
+      }
+      if (missing > 0) {
+        toast(missing === 1
+          ? "该会话未找到（可能已删除、不属于当前账号，或未在当前加载范围内），可尝试搜索标题后手动勾选"
+          : (missing + " 个会话未找到（可能已删除、不属于当前账号，或未在当前加载范围内），已去掉勾选；可搜索标题后手动勾选"), "warn");
+      }
+      if (firstFound) {
+        var view = pickViewItems();
+        var idx = view.findIndex(function (c) { return String(c.id) === String(firstFound); });
+        if (idx >= 0) PICK.page = Math.floor(idx / PICK.ps) + 1;
+        PICK.pendingLocateSid = firstFound;
       }
     });
-    if (archivedHit) {
-      PICK.hideArch = false;
-      var ha = document.getElementById("wbtMpHideArch");
-      if (ha) ha.checked = false;
-    }
-    if (missing > 0) {
-      toast(missing === 1
-        ? "这条会话不属于当前登录账号（或已删除），命名只能改当前账号的对话"
-        : (missing + " 条会话不属于当前登录账号（或已删除），已去掉勾选"), "warn");
-    }
-    if (firstFound) {
-      var view = pickViewItems();
-      var idx = view.findIndex(function (c) { return String(c.id) === String(firstFound); });
-      if (idx >= 0) PICK.page = Math.floor(idx / PICK.ps) + 1;
-      PICK.pendingLocateSid = firstFound;
-    }
   }
 
   function schedulePickLocate(sid) {
@@ -2031,6 +2116,11 @@ function focusSessionForRenameNow(sid, attempt) {
     var st = document.getElementById("wbtRbStatus");
     if (st) st.textContent = "正在生成回滚指令并复制…";
     post({ action: "titles_rollback", batch_id: batchId, via: "prepare-mcp", dry_run: true }).then(function (res) {
+      if (!res || !res.ok) {
+        if (st) st.innerHTML = '<div class="wbt-callout warn">预检失败：' + esc(errMsg(res)) + '，请稍后重试。</div>';
+        toast("回滚预检失败：" + errMsg(res), "err");
+        return;
+      }
       var promptText = buildRollbackPrompt(batchId, res);
       return copyText(promptText).then(function (ok) {
         if (!ok) { toast("自动复制失败，请检查浏览器剪贴板权限后重试。", "err"); if (st) st.textContent = "复制失败，请重试。"; return; }
@@ -2044,21 +2134,35 @@ function focusSessionForRenameNow(sid, attempt) {
     });
   }
 
+  function clearBatchWatch() {
+    batchWatchSeq++;
+    if (batchWatchTimer) { clearTimeout(batchWatchTimer); batchWatchTimer = null; }
+  }
+
   function startBatchWatch(batchId) {
+    clearBatchWatch();
+    var watchSeq = batchWatchSeq;
     var deadline = Date.now() + 120000;
     function tick() {
-      if (Date.now() > deadline) return;
+      if (watchSeq !== batchWatchSeq) return;
+      if (Date.now() > deadline) { batchWatchTimer = null; return; }
       post({ action: "titles_batches", limit: 30 }).then(function (res) {
+        if (watchSeq !== batchWatchSeq) return;
         if (res && res.ok) {
           S.batches = realHistoryBatches(res.batches);
           renderHistoryCardOnly();
           var b = S.batches.filter(function (x) { return (x.id || x.plan_id) === batchId; })[0];
-          if (b && b.rolled_back) { refreshPreview("keep"); return; }
+          // can_rollback=false 表示已没有 applied/unchanged 可回滚行（兼容部分回滚）
+          if (b && (b.rolled_back || b.can_rollback === false || b.status === "rolled_back")) {
+            batchWatchTimer = null;
+            refreshPreview("keep");
+            return;
+          }
         }
-        setTimeout(tick, 3000);
+        batchWatchTimer = setTimeout(tick, 3000);
       });
     }
-    setTimeout(tick, 3000);
+    batchWatchTimer = setTimeout(tick, 3000);
   }
 
   function doRollbackSqlite(batchId, box) {
@@ -2292,7 +2396,8 @@ function focusSessionForRenameNow(sid, attempt) {
         var nextEx = clone(existing);
         nextEx.sync_all_accounts = true;
         post({ action: "titles_policy_save", policy: nextEx, as_new: false }).then(function (res) {
-          if (res && res.ok && res.policies) S.policies = res.policies.map(normalizePolicy);
+          if (!res || !res.ok) { toast("保存全账号同步策略失败：" + errMsg(res), "err"); return; }
+          if (res.policies) S.policies = res.policies.map(normalizePolicy);
           selectPolicyAndClose(existing.id);
         });
       } else {
@@ -2756,7 +2861,7 @@ function focusSessionForRenameNow(sid, attempt) {
   // ---------- 内嵌模板编辑器（同一主弹窗内切换，不开第二主弹窗） ----------
   function blockLabel(bk) {
     if (bk.t === "sep") return "分隔 " + (bk.v === " " ? "空格" : (bk.v || "｜"));
-    if (bk.t === "result-sep") return "结果分隔 ·";
+    if (bk.t === "result-sep") return "可选分隔 ·";
     if (bk.t === "text") return "「" + (bk.v || "") + "」";
     var bt = (S.templates.block_types || BLOCK_TYPES_FALLBACK).filter(function (x) { return x.t === bk.t; })[0];
     return bt ? bt.label : bk.t;
@@ -2765,15 +2870,15 @@ function focusSessionForRenameNow(sid, attempt) {
     var map = { date: "{日期}", time: "{时间}", slot: "{星期}", project: "{项目}", family: "{组名}", summary: "{内容}", seq: "{序号}", status: "{状态}", result: "{结果}" };
     return (blocks || []).map(function (b) {
       if (b.t === "sep") return b.v;
-      if (b.t === "result-sep") return "{结果}";
+      if (b.t === "result-sep") return "{可选分隔}";
       if (b.t === "text") return b.v || "";
       return map[b.t] || "";
     }).join("");
   }
   function textToBlocks(str) {
-    var map = { "日期": "date", "时间": "time", "星期": "slot", "时段": "slot", "项目": "project", "项目名": "project", "组名": "family", "主题组": "family", "内容": "summary", "内容概括": "summary", "概括": "summary", "序号": "seq", "状态": "status", "结果": "result" };
+    var map = { "日期": "date", "时间": "time", "星期": "slot", "时段": "slot", "项目": "project", "项目名": "project", "组名": "family", "主题组": "family", "内容": "summary", "内容概括": "summary", "概括": "summary", "序号": "seq", "状态": "status", "结果": "result", "可选分隔": "result-sep", "结果分隔": "result-sep" };
     var blocks = [];
-    var re = /\{(日期|时间|星期|时段|项目名|项目|组名|主题组|内容概括|内容|概括|序号|状态|结果)\}/g;
+    var re = /\{(日期|时间|星期|时段|项目名|项目|组名|主题组|内容概括|内容|概括|序号|状态|结果|可选分隔|结果分隔)\}/g;
     var last = 0, m;
     function pushLit(text) {
       if (!text) return;
@@ -2792,6 +2897,8 @@ function focusSessionForRenameNow(sid, attempt) {
     var all = S.templates.all;
     var base = tid ? all.filter(function (t) { return t.id === tid; })[0] : null;
     PM.tplDraft = base ? clone({ id: base.id, name: base.name, desc: base.desc || "", blocks: base.blocks }) : { id: null, name: "", desc: "", blocks: [{ t: "date" }, { t: "sep", v: "｜" }, { t: "summary" }] };
+    PM.tplDraft.textDirty = false;
+    PM.tplDraft.textDraft = "";
     PM.view = "tplEdit";
     document.getElementById("wbtPolMask").classList.add("show");
     PM.open = true;
@@ -2844,7 +2951,10 @@ function focusSessionForRenameNow(sid, attempt) {
           '<button type="button" data-wt-tpa="d" data-i="' + i + '" title="移除">×</button></span>';
       }).join("") : '<span class="wbt-muted-xs">点上方积木开始拼</span>';
       var ti = document.getElementById("wbtTpTextInp");
-      if (ti && document.activeElement !== ti) ti.value = blocksToText(td.blocks);
+      if (ti && !td.textDirty) {
+        ti.value = blocksToText(td.blocks);
+        td.textDraft = ti.value;
+      }
       if (editIdx >= 0) {
         var ci = document.getElementById("wbtTpCellInp");
         if (ci) {
@@ -2906,11 +3016,17 @@ function focusSessionForRenameNow(sid, attempt) {
       redrawTrack();
       fetchTpPreview();
     });
+    var tpTextInpEl = document.getElementById("wbtTpTextInp");
+    if (tpTextInpEl) tpTextInpEl.addEventListener("input", function () {
+      td.textDirty = true;
+      td.textDraft = tpTextInpEl.value;
+    });
     document.getElementById("wbtTpTextBtn").addEventListener("click", function () {
       var v = document.getElementById("wbtTpTextInp").value;
       var parsed = textToBlocks(v);
       if (!parsed.length) { toast("没识别出有效格式，试试 {日期}｜{内容} 这样的写法。", "warn"); return; }
       td.blocks = parsed;
+      td.textDirty = false;
       redrawTrack();
       fetchTpPreview();
       toast("已同步到积木。", "ok");
@@ -3132,10 +3248,11 @@ function focusSessionForRenameNow(sid, attempt) {
         renderM();
       }
       box.querySelectorAll("[data-wt-mmid]").forEach(function (r) {
-        r.addEventListener("click", function (e) { if (!e.target.closest("[data-wt-mup]")) toggle(r.getAttribute("data-wt-mmid")); });
-      });
-      box.querySelectorAll("[data-wt-mmcid]").forEach(function (c) {
-        c.addEventListener("click", function (e) { e.stopPropagation(); });
+        r.addEventListener("click", function (e) {
+          if (e.target.closest("[data-wt-mup]")) return;
+          // 复选框点击自然冒泡到行统一 toggle（renderM 重绘 checked），保证恰好触发一次
+          toggle(r.getAttribute("data-wt-mmid"));
+        });
       });
       box.querySelectorAll("[data-wt-mup]").forEach(function (b) {
         b.addEventListener("click", function (e) {
@@ -3416,6 +3533,7 @@ function focusSessionForRenameNow(sid, attempt) {
   }
 
 function openQuickTidy(override) {
+    if (tidyPlanCreating) { toast("正在创建整理计划，请稍候…", "warn"); return; }
     var sids = (override && override.sids) ? override.sids.slice() : selectedSidsList();
     if (!sids.length) { toast(override ? "先点左下角打勾按钮勾选要改名的会话。" : "先选几个要整理的名字吧。", "warn"); return; }
     var pol = clone(curWorkPolicy());
@@ -3427,6 +3545,11 @@ function openQuickTidy(override) {
       reqText = String(override.requirement || "").trim();
       edits = reqText ? sids.map(function (sid) { return { sid: sid, draft: reqText }; }) : [];
     }
+
+    tidyPlanCreating = true;
+    var seq = ++tidyPlanSeq;
+    tidyCreateBtns = Array.prototype.slice.call(document.querySelectorAll('[data-wt-act="quick-tidy"]'));
+    tidyCreateBtns.forEach(function (b) { b.disabled = true; });
 
     ensureModalLayers();
     TIDY_VIEW.closed = false;
@@ -3447,16 +3570,21 @@ function openQuickTidy(override) {
       selected_sids: sids,
       edits: edits,
       edits_mode: "requirement",
-      home_filter: S.homeFilter
+      home_filter: S.homeFilter,
+      force_ids: (S.forceIds || []).slice()
     };
     if (override) {
       payload.ids = sids.slice();
       payload.force_ids = sids.slice();
       payload.home_filter = "all";
       payload.include_archived = true;
+    } else if (sids.length) {
+      // 让后端 SQL 范围直接收敛到用户勾选的会话集合，避免把策略范围内未勾选会话也写进 job.items
+      payload.ids = sids.slice();
     }
     post(payload).then(function (res) {
-      if (TIDY_VIEW.closed) return;
+      unlockTidyCreating();
+      if (TIDY_VIEW.closed || seq !== tidyPlanSeq) return;
       if (!res || !res.ok) {
         dlg.innerHTML = headHtml("手动修改标题", "", "", "exec") +
           '<div class="wbt-dlg-body"><div class="wbt-callout err">' + esc(errMsg(res, "生成整理计划失败")) + '</div></div>' +
@@ -3467,19 +3595,32 @@ function openQuickTidy(override) {
       }
       var pid = res.plan_id;
       var polUsed = normalizePolicy(res.policy || pol);
-      var selCount = (res.items || []).filter(function (it) { return it.selected !== false; }).length || sids.length;
+      var selCount = (res.stats && res.stats.selected_default != null)
+        ? Number(res.stats.selected_default)
+        : (res.items || []).filter(function (it) { return it.selected !== false; }).length;
+      if (!(selCount > 0)) {
+        toast("所选会话均被范围或保护规则跳过，未生成可执行项", "warn");
+        closeTidyModal();
+        return;
+      }
       if (res.effective_models) S.effModels = res.effective_models;
       var t = S.runTasks[pid] || { planId: pid, lastApplied: 0, lastDone: 0 };
       t.planId = pid; t.pol = polUsed; t.selCount = selCount; t.lastPlanRes = res; t.finished = false; t.webMode = false;
+      t.failedState = false; t.partialState = false; t.toastDoneShown = false; t.failCount = 0;
       t.startedAt = Date.now(); t.deadline = 0;
       S.runTasks[pid] = t;
       TIDY_VIEW.planId = pid;
       renderTidyModalFromState();
       pollPlanOnce(pid);
+    }, function () {
+      unlockTidyCreating();
     });
   }
 
   function openExistingPlanModal(planId) {
+    if (!planId) return;
+    unlockTidyCreating(); // 取消可能在途的旧 openQuickTidy 占用并解锁按钮
+    var seq = ++tidyPlanSeq;
     var t = S.runTasks[planId];
     ensureModalLayers();
     TIDY_VIEW.closed = false;
@@ -3496,6 +3637,7 @@ function openQuickTidy(override) {
       dlg.innerHTML = headHtml("一键整理进度", "", "", "exec") + '<div class="wbt-dlg-body"><div class="wbt-callout">正在读取任务进度…</div></div>';
       document.getElementById("wbtExecMask").classList.add("show");
       post({ action: "titles_plan_status", plan_id: planId }).then(function (res) {
+        if (TIDY_VIEW.closed || TIDY_VIEW.planId !== planId || seq !== tidyPlanSeq) return;
         if (!res || !res.ok) { closeTidyModal(); toast("读取任务状态失败：" + errMsg(res), "err"); return; }
         var nt = t || { planId: planId, lastApplied: 0, lastDone: 0 };
         nt.lastPlanRes = res; nt.pol = normalizePolicy(res.policy || curWorkPolicy());
@@ -3508,9 +3650,22 @@ function openQuickTidy(override) {
 
   function closeTidyModal() {
     TIDY_VIEW.closed = true;
+    tidyPlanSeq++; // 使在途的旧 openQuickTidy / openExistingPlanModal 回调失效
+    var curPid = TIDY_VIEW.planId;
+    if (curPid && S.runTasks[curPid] && S.runTasks[curPid].finished && S.runTasks[curPid].failedState) {
+      delete S.runTasks[curPid]; // 失败/部分失败提示在用户查看并关闭弹窗后清除
+    }
+    TIDY_VIEW.planId = null;
     var m = document.getElementById("wbtExecMask");
     if (m) m.classList.remove("show");
     renderRunPills();
+  }
+
+  // 后端 draft_plan/apply_plan 定稿时会把 needs_ai 置 false 且 status 置 drafted；这里同时用 status 兜底防旧缓存
+  function itemNeedsAi(it) {
+    if (!it) return false;
+    if (it.status === "drafted" || it.status === "applied" || it.status === "unchanged" || it.status === "rolled_back") return false;
+    return it.needs_ai === undefined ? it.status === "pending_ai" : !!it.needs_ai;
   }
 
   function buildApplyPrompt(planId, pol, count, direct) {
@@ -3522,10 +3677,11 @@ function openQuickTidy(override) {
     var reqIds = {};
     reqList.forEach(function (it) { reqIds[it.sid] = true; });
     var manualLockedN = selPlanItems.filter(function (it) { return !!it.manual_edit && !it.user_requirement; }).length;
-    var aiNeedN = (pol.rule_only && reqList.length === 0) ? 0 : selPlanItems.filter(function (it) { return (!!it.needs_ai && !reqIds[it.sid]); }).length;
+    var aiNeedN = (pol.rule_only && reqList.length === 0) ? 0 : selPlanItems.filter(function (it) { return itemNeedsAi(it) && !reqIds[it.sid]; }).length;
+    var hasPendingAi = selPlanItems.some(function (it) { return it.status === "pending_ai" && it.needs_ai !== false; });
     var effRuleOnly = !!pol.rule_only && reqList.length === 0;
 
-    if (!effRuleOnly && selPlanItems.length > 0 && aiNeedN === 0 && reqList.length === 0) {
+    if (!effRuleOnly && selPlanItems.length > 0 && aiNeedN === 0 && reqList.length === 0 && !hasPendingAi) {
       var dSteps = [];
       dSteps.push("1. 这批标题已经全部定稿，不需要任何 AI 归纳或改写，也不要套模板、不要改字。直接运行：\n   python \"<技能目录>/scripts/wb_toolbox.py\" titles apply --plan-id " + planId + " --via prepare 获取官方工具参数 mcp_calls。");
       dSteps.push("2. 用 ToolSearch 搜索并加载官方改名工具 workbuddy_app_set_conversation_title，把 mcp_calls 里的 {conversationId, title} 原样分批用 DeferExecuteTool 写回（不要写 SQLite 数据库、不要改 JSONL 文件）。把每次调用结果整理成 [{\"sid\":\"...\",\"ok\":true/false,\"message\":\"...\"}] 写入临时文件，运行：\n   python \"<技能目录>/scripts/wb_toolbox.py\" titles record --plan-id " + planId + " --results-file <结果json路径>");
@@ -3542,10 +3698,10 @@ function openQuickTidy(override) {
     var steps = [];
     steps.push("1. 运行只读抽样命令读取增量对话内容与当前草稿：\n   python \"<技能目录>/scripts/wb_toolbox.py\" titles context --plan-id " + planId);
     if (!effRuleOnly || reqList.length > 0) {
-      var normalItems = selPlanItems.filter(function (it) { return !reqIds[it.sid] && (!!it.needs_ai || !effRuleOnly); });
+      var normalItems = selPlanItems.filter(function (it) { return !reqIds[it.sid] && (itemNeedsAi(it) || !effRuleOnly); });
       if (reqList.length > 0) {
         var reqLines = reqList.map(function (it, i) {
-          return "   (" + (i + 1) + ") sid=\"" + it.sid + "\"\n       原标题：" + String(it.orig_title || "").replace(/\s+/g, " ") + "\n       我的修改要求（原文）：「" + String(it.user_requirement).trim() + "」";
+          return "   (" + (i + 1) + ") sid=\"" + it.sid + "\"\n       原标题：" + String(it.orig_title || it.title || "").replace(/\s+/g, " ") + "\n       我的修改要求（原文）：「" + String(it.user_requirement).trim() + "」";
         }).join("\n");
         steps.push([
           "2. 依照我的需求改成这个名字",
@@ -3681,16 +3837,16 @@ function openQuickTidy(override) {
 
     if (run && run.state && run.state !== "idle") {
       var pct = run.total ? Math.min(100, Math.round((run.done || 0) / run.total * 100)) : (run.state === "done" ? 100 : 20);
-      var stCls = run.state === "error" ? "err" : (run.state === "done" ? "info" : "info");
+      var stCls = run.state === "error" ? "err" : (run.state === "partial" ? "warn" : "info");
       var extra = "";
       if (run.state === "done") {
         var rs = t.lastPlanRes && (t.lastPlanRes.replica_summary || t.lastPlanRes.sync_summary);
         extra = '<div style="margin-top:6px;font-size:11.5px">本机标题已写入' + (rs && rs.summary ? '，副本同步：改 ' + (rs.summary.applied || 0) + ' 个 / 跳 ' + (rs.summary.skipped || 0) + ' 个' : ((pol.scope === "group" && pol.sync_all_accounts) ? '，副本同步状态见改名记录' : '')) + '。</div>';
-      } else if (run.state === "error") {
+      } else if (run.state === "error" || run.state === "partial") {
         extra = '<div style="margin-top:8px"><button type="button" class="btn small primary" id="wbtSwitchToAiBtn">改用复制给 AI</button></div>';
       }
       box.innerHTML = '<div class="wbt-callout ' + stCls + '" style="font-size:12px;padding:10px 11px">' +
-        '<div style="display:flex;justify-content:space-between;gap:8px"><b>' + esc(run.stage || (run.state === "done" ? "已完成" : run.state === "error" ? "失败" : "进行中")) + '</b><span>' + (run.done || 0) + '/' + (run.total || t.selCount || 0) + '</span></div>' +
+        '<div style="display:flex;justify-content:space-between;gap:8px"><b>' + esc(run.stage || (run.state === "done" ? "已完成" : run.state === "error" ? "失败" : run.state === "partial" ? "部分完成" : "进行中")) + '</b><span>' + (run.done || 0) + '/' + (run.total || t.selCount || 0) + '</span></div>' +
         '<div class="wbt-progress" style="margin:8px 0"><i style="width:' + pct + '%"></i></div>' +
         (run.message ? '<div style="font-size:11.5px;word-break:break-word">' + esc(run.message) + '</div>' : '') + extra + '</div>';
       var sw = document.getElementById("wbtSwitchToAiBtn");
@@ -3701,7 +3857,7 @@ function openQuickTidy(override) {
         if (c1) c1.style.boxShadow = "0 0 0 3px var(--brand-line)";
       });
 
-      btnBox.innerHTML = run.state === "done" || run.state === "error"
+      btnBox.innerHTML = run.state === "done" || run.state === "error" || run.state === "partial"
         ? '<button type="button" class="btn small ghost block" id="wbtWebCloseDoneBtn">关闭并查看改名记录</button>'
         : '<button type="button" class="btn small ghost block" id="wbtWebMinBtn">最小化到主页进度胶囊（后台继续）</button>';
       var cd = document.getElementById("wbtWebCloseDoneBtn");
@@ -3713,7 +3869,7 @@ function openQuickTidy(override) {
 
     var itemsList = (t.lastPlanRes && t.lastPlanRes.items) || null;
     var selList = itemsList ? itemsList.filter(function (it) { return it.selected !== false; }) : null;
-    var aiNeedCount = selList ? selList.filter(function (it) { return !!it.needs_ai; }).length : null;
+    var aiNeedCount = selList ? selList.filter(function (it) { return itemNeedsAi(it); }).length : null;
     if (selList && selList.length > 0 && aiNeedCount === 0) {
       box.innerHTML = '<div class="wbt-callout info" style="font-size:12px;padding:10px 11px"><b style="color:var(--brand-ink)">无需 AI，可直接写回</b><div style="font-size:11.5px;margin-top:3px">勾选的标题都已由你手动定稿或为纯规则结果，0 积分、不调任何模型。</div></div>';
       btnBox.innerHTML = '<button type="button" class="btn primary block" id="wbtRunWebNowBtn">直接写回这 ' + (selList.length || t.selCount || 0) + ' 个（不调 AI）</button>' +
@@ -3754,25 +3910,34 @@ function openQuickTidy(override) {
     var t0 = S.runTasks[pid] || {};
     var itemsList = (t0.lastPlanRes && t0.lastPlanRes.items) || null;
     var selList = itemsList ? itemsList.filter(function (it) { return it.selected !== false; }) : null;
-    var noAi = !!(selList && selList.length > 0 && selList.every(function (it) { return !it.needs_ai && !it.user_requirement; }));
+    var noAi = !!(selList && selList.length > 0 && selList.every(function (it) { return !itemNeedsAi(it) && !it.user_requirement; }));
     confirmSub({
       title: noAi ? "确认直接写回这些标题？" : "确认由后台直接整理标题？",
       sub: noAi ? "按规则生成已定稿（0 积分 · 不调模型）" : "本地归纳 + 受控写入（执行前自动备份数据库）",
       html: noAi
         ? '<div class="wbt-callout info">将把已勾选的规则定稿标题直接写入，不会调用模型。执行前自动备份数据库。当前客户端正在运行时，侧边栏需<b>重开列表或重启软件</b>后完全显示。</div>'
-        : '<div class="wbt-callout warn">将由本地后台直接归纳并写入标题。当前客户端正在运行时，新标题需<b>重开侧边栏列表或重启软件</b>后完全显示（非当前账号同步副本下次切号可见）。</div>',
+        : '<div class="wbt-callout warn">将由本地后台直接归纳并写入标题。个别未归纳成功的条目会保留原标题并在结果中列出，不会强写。当前客户端正在运行时，新标题需<b>重开侧边栏列表或重启软件</b>后完全显示（非当前账号同步副本下次切号可见）。</div>',
       okText: noAi ? "直接写回" : "后台直接跑",
       hint: noAi ? "原文写回，不调用任何模型" : "后台归纳使用当前策略模型链，失败会给出原因"
     }).then(function (ok) {
       if (!ok) return;
       post({ action: "titles_execute_web", plan_id: pid }).then(function (res) {
         if (!res || !res.ok) { toast("启动后台执行失败：" + errMsg(res), "err"); return; }
-        var t = S.runTasks[pid] || { planId: pid, lastApplied: 0 };
+        var t = S.runTasks[pid] || (S.runTasks[pid] = { planId: pid, lastApplied: 0 });
+        if (res.started === false) {
+          toast(res.report || "该整理计划已在后台执行中，已为你同步最新进度。", "warn");
+        }
         t.webMode = true;
+        t.finished = false;
+        t.failedState = false;
+        t.partialState = false;
+        t.toastDoneShown = false;
+        t.failCount = 0;
         t.deadline = Date.now() + 180000;
-        if (t.lastPlanRes) t.lastPlanRes.web_run = { state: "running", stage: "排队启动中", done: 0, total: t.selCount || 0, message: "后台任务已启动…" };
-        startPlanPolling(pid, "web");
-        renderWebCardBox();
+        // 不写死本地“排队中”假状态，直接拉后端真实 web_run 并启动轮询
+        pollPlanOnce(pid).then(function () {
+          if (!t.finished) startPlanPolling(pid, "web");
+        });
       });
     });
   }
@@ -3787,34 +3952,55 @@ function openQuickTidy(override) {
   function startPlanPolling(pid, kind) {
     var t = S.runTasks[pid];
     if (!t || t.finished) return;
-    if (t.timer) clearTimeout(t.timer);
-    var delay = kind === "web" ? 1500 : (kind === "ai" ? 2500 : 5500);
+    if (t.timer) { clearTimeout(t.timer); t.timer = null; }
+    var baseDelay = kind === "web" ? 1500 : (kind === "ai" ? 2500 : 5500);
+    if (!t.deadline) t.deadline = Date.now() + 180000; // bg 恢复默认 3 分钟窗口，防止无限轮询
+    t.failCount = t.failCount || 0;
     function loop() {
+      t.timer = null; // 本次定时器已触发，旧句柄立即置空，保证 deadline 到期后 t.timer 为 null
       if (t.finished) return;
       if (t.deadline && Date.now() > t.deadline) {
         t.deadline = 0;
         renderRunPills();
-        renderTidyLiveStatus(t.lastPlanRes || {});
-        return; // 3 分钟高频轮询到期后停表，胶囊仍可手动点击刷新
+        if (!TIDY_VIEW.closed && TIDY_VIEW.planId === pid) renderTidyLiveStatus(t.lastPlanRes || {});
+        return; // 到期后停表，下次 onShow 进入时重新开窗口恢复
       }
-      pollPlanOnce(pid).then(function () {
-        if (!t.finished) t.timer = setTimeout(loop, delay);
+      pollPlanOnce(pid).then(function (res) {
+        if (res && res.ok) t.failCount = 0;
+        else t.failCount = (t.failCount || 0) + 1;
+        if (!t.finished) {
+          var delay = t.failCount > 0 ? Math.min(30000, baseDelay * Math.pow(2, t.failCount - 1)) : baseDelay;
+          t.timer = setTimeout(loop, delay);
+        }
       });
     }
-    t.timer = setTimeout(loop, delay);
+    t.timer = setTimeout(loop, baseDelay);
   }
 
   function handlePlanStatus(pid, res) {
     if (!res || !res.ok) return;
     var t = S.runTasks[pid] || (S.runTasks[pid] = { planId: pid, lastApplied: 0, lastDone: 0, startedAt: Date.now() });
+    // 合并缓存兜底 needs_ai / orig_title：后端显式给出的值（含 false）绝不覆盖
+    var prevItems = (t.lastPlanRes && t.lastPlanRes.items) || [];
+    var prevBySid = {};
+    prevItems.forEach(function (it) { if (it && it.sid != null) prevBySid[String(it.sid)] = it; });
+    (res.items || []).forEach(function (it) {
+      if (!it) return;
+      var p = prevBySid[String(it.sid)] || {};
+      if (it.needs_ai === undefined && p.needs_ai !== undefined) it.needs_ai = p.needs_ai;
+      if ((it.orig_title === undefined || it.orig_title === null || it.orig_title === "") && p.orig_title) it.orig_title = p.orig_title;
+      it.needs_ai = !!it.needs_ai;
+      it.orig_title = it.orig_title || it.title || "";
+    });
     t.lastPlanRes = res;
     var c = res.summary_counts || {};
-    var done = (c.applied || 0) + (c.unchanged || 0) + (c.failed || 0) + (c.rolled_back || 0);
+    var okDone = (c.applied || 0) + (c.unchanged || 0) + (c.rolled_back || 0); // 真实成功数，不含 failed
+    var failN = (c.failed || 0);
     var total = c.total || (t.selCount || 0);
     var web = res.web_run || {};
 
     // 有实际写入进展时刷新记录卡（限频，避免高频重绘）
-    var touched = (c.applied || 0) + (c.unchanged || 0) + (c.failed || 0) > 0;
+    var touched = okDone + failN > 0;
     var now = Date.now();
     if (touched && (!t.lastBatchRefreshAt || now - t.lastBatchRefreshAt > 7000)) {
       t.lastBatchRefreshAt = now;
@@ -3825,12 +4011,17 @@ function openQuickTidy(override) {
       }
     }
 
-    var isDoneState = res.status === "applied" || res.status === "partial" || res.status === "failed" || res.status === "rolled_back" ||
-      (total > 0 && done >= total) || web.state === "done";
-    var isErrState = web.state === "error";
-    if (isDoneState || isErrState) {
+    var isErrState = res.status === "failed" || web.state === "error";
+    var isPartialState = !isErrState && (res.status === "partial" || web.state === "partial");
+    var isOkState = !isErrState && !isPartialState && (
+      res.status === "applied" || res.status === "rolled_back" || web.state === "done" || (total > 0 && okDone >= total)
+    );
+
+    if (isOkState || isPartialState || isErrState) {
       t.finished = true;
       if (t.timer) { clearTimeout(t.timer); t.timer = null; }
+      t.failedState = !isOkState;   // 失败/部分失败保留主页胶囊入口供用户查看明细
+      t.partialState = isPartialState;
       // 清理已改项的手改草稿缓存
       (res.items || []).forEach(function (it) {
         if (it.status === "applied" || it.status === "unchanged") delete S.draftEdits[it.sid];
@@ -3838,8 +4029,21 @@ function openQuickTidy(override) {
       Promise.all([loadBatches(), refreshPreview("keep")]).then(function () {
         renderRunPills();
       });
-      if (isDoneState && !t.toastDoneShown) { t.toastDoneShown = true; toast("标题整理已完成，结果已记入「改名记录与还原」。", "ok"); }
+      renderRunPills();
+      if (!t.toastDoneShown) {
+        t.toastDoneShown = true;
+        if (isErrState) {
+          var emsg = web.message || (failN ? ("失败 " + failN + " 条，可在详情中查看原因") : "未成功写回标题，可在详情中查看原因");
+          toast("标题整理未完成：" + emsg, "err");
+        } else if (isPartialState) {
+          toast(web.message || res.report || "标题整理部分完成，部分条目未写回，可在弹窗或改名记录中查看详情。", "warn");
+        } else {
+          toast("标题整理已完成，结果已记入「改名记录与还原」。", "ok");
+        }
+      }
     } else {
+      t.failedState = false;
+      t.partialState = false;
       renderRunPills();
     }
 
@@ -3857,12 +4061,19 @@ function openQuickTidy(override) {
     var total = c.total || (res.items ? res.items.length : 0);
     var t = S.runTasks[TIDY_VIEW.planId] || {};
     if (t.finished || done > 0 || (res.status && res.status !== "prepared" && res.status !== "drafted")) {
-      line.innerHTML = '<div class="wbt-callout info" style="padding:9px 12px;font-size:12px">进度：已写入 <b>' + (c.applied || 0) + '</b> 个' +
+      var boxCls = (t.failedState && !t.partialState) || res.status === "failed" || (res.web_run && res.web_run.state === "error") ? "err"
+        : ((t.partialState || res.status === "partial" || (res.web_run && res.web_run.state === "partial")) ? "warn" : "info");
+      var prefix = boxCls === "err" ? "未完成：" : (boxCls === "warn" ? "部分完成：" : "进度：");
+      line.innerHTML = '<div class="wbt-callout ' + boxCls + '" style="padding:9px 12px;font-size:12px">' + prefix + '已写入 <b>' + (c.applied || 0) + '</b> 个' +
         (c.failed ? ' · 失败 <b>' + c.failed + '</b>' : '') + (c.unchanged ? ' · 无需变化 ' + c.unchanged : '') +
-        '（共 ' + total + ' 个）' + (t.deadline ? ' · 自动轮询中' : ' · 点下方按钮可手动刷新') +
+        '（共 ' + total + ' 个）' + (t.deadline && !t.finished ? ' · 自动轮询中' : ' · 点下方按钮可手动刷新') +
         ' <button type="button" class="btn small ghost" id="wbtManualPollBtn" style="margin-left:6px">刷新进度</button></div>';
       var mp = document.getElementById("wbtManualPollBtn");
-      if (mp) mp.addEventListener("click", function () { var pid = TIDY_VIEW.planId; if (t) { t.finished = false; t.deadline = Date.now() + 60000; } pollPlanOnce(pid).then(function () { startPlanPolling(pid, "ai"); }); });
+      if (mp) mp.addEventListener("click", function () {
+        var pid = TIDY_VIEW.planId;
+        if (t) { t.finished = false; t.deadline = Date.now() + 60000; t.toastDoneShown = true; t.failCount = 0; }
+        pollPlanOnce(pid).then(function () { if (t && !t.finished) startPlanPolling(pid, "ai"); });
+      });
     } else {
       line.innerHTML = '<div class="wbt-callout" style="padding:9px 12px;font-size:12px">计划已就绪，共 ' + (total || t.selCount || 0) + ' 个待处理会话。点下方「复制给 AI 的对话」去 WorkBuddy 发送后，这里会自动显示进度。</div>';
     }
@@ -3874,17 +4085,29 @@ function openQuickTidy(override) {
     var html = "";
     Object.keys(S.runTasks).forEach(function (pid) {
       var t = S.runTasks[pid];
-      if (!t || t.finished) return;
+      if (!t) return;
+      var c = (t.lastPlanRes && t.lastPlanRes.summary_counts) || {};
+      var appliedN = (c.applied || 0) + (c.unchanged || 0);
+      var failedN = (c.failed || 0);
+      var total = c.total || t.selCount || 0;
+      if (t.finished && t.failedState) {
+        // 失败/部分失败保留警示胶囊，点击重新打开明细，点 × 或查看后关闭弹窗再清除
+        var col = t.partialState ? "var(--warm, #d98a00)" : "var(--danger, #d93026)";
+        var label = t.partialState ? "部分完成 · 点击查看" : "整理失败 · 点击查看";
+        html += '<div class="wbt-run-pill" data-wt-open-run="' + esc(pid) + '" role="button" tabindex="0" title="点击查看未完成的标题明细" style="border-color:rgba(214,69,69,.35)">' +
+          '<span class="dot-live" style="background:' + col + ';box-shadow:none;animation:none"></span>' +
+          '<span><b style="color:' + col + '">' + label + '</b> · 已写回 ' + appliedN + ' / 共 ' + total + (failedN ? ' · 失败 ' + failedN : '') + '</span>' +
+          '<button type="button" class="btn small ghost" data-wt-dismiss-run="' + esc(pid) + '" style="margin-left:2px;padding:0 7px" title="清除此提示" aria-label="清除此提示">×</button></div>';
+        return;
+      }
+      if (t.finished) return;
       // 只给已开始执行的（复制后或 Web 启动后）显示胶囊
       var hasProgress = t.aiStarted || t.webMode || (t.lastPlanRes && t.lastPlanRes.summary_counts && t.lastPlanRes.summary_counts.applied > 0);
       if (!hasProgress) return;
-      var c = (t.lastPlanRes && t.lastPlanRes.summary_counts) || {};
-      var done = (c.applied || 0) + (c.unchanged || 0) + (c.failed || 0);
-      var total = c.total || t.selCount || 0;
-      var pct = total ? Math.round(done / total * 100) : 15;
+      var pct = total ? Math.round(appliedN / total * 100) : 15;
       var stage = (t.lastPlanRes && t.lastPlanRes.web_run && t.lastPlanRes.web_run.stage) || (t.deadline ? "跟踪中" : "待检查");
       html += '<div class="wbt-run-pill" data-wt-open-run="' + esc(pid) + '" role="button" tabindex="0" title="点击查看一键整理进度">' +
-        '<span class="dot-live"></span><span><b>后台正在执行：</b>' + done + '/' + total + ' · ' + esc(stage) + '</span>' +
+        '<span class="dot-live"></span><span><b>后台正在执行：</b>' + appliedN + '/' + total + ' · ' + esc(stage) + '</span>' +
         '<div class="wbt-progress"><i style="width:' + Math.max(4, pct) + '%"></i></div><span class="wbt-muted-xs">查看</span></div>';
     });
     mount.innerHTML = html;
@@ -4142,6 +4365,15 @@ function openQuickTidy(override) {
         return;
       }
 
+      var disPill = e.target.closest("[data-wt-dismiss-run]");
+      if (disPill) {
+        e.stopPropagation();
+        var dpid = disPill.getAttribute("data-wt-dismiss-run");
+        if (S.runTasks[dpid] && S.runTasks[dpid].timer) { clearTimeout(S.runTasks[dpid].timer); S.runTasks[dpid].timer = null; }
+        delete S.runTasks[dpid];
+        renderRunPills();
+        return;
+      }
       var pill = e.target.closest("[data-wt-open-run]");
       if (pill) { openExistingPlanModal(pill.getAttribute("data-wt-open-run")); return; }
 

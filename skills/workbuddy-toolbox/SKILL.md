@@ -12,7 +12,7 @@ description: WorkBuddy 桌面端本地工具箱：每日签到、派猫猫旅行
 python "<本技能目录的绝对路径>/scripts/wb_toolbox.py" <子命令> [参数]
 ```
 
-在 Windows 的 Git Bash 里用 `python` 或 `python3` 均可。每条命令都输出 JSON：以 `ok` 判断成败，优先把 `report` / `summary` 用自然语言转述给用户；`needs_attention: true` 时必须明确提醒。
+在 Windows 的 Git Bash 里用 `python` 或 `python3` 均可。每条命令都输出 JSON：以 `ok` 判断成败（失败退出码 `1`，成功 `0`；**未知子命令、参数格式或互斥错误也统一输出 `ok:false` 的 JSON 且退出码 1**，只有 `-h`/`--help` 输出纯文本帮助退出 0）。优先把 `report` / `summary` 用自然语言转述给用户；报错时先读 `error.code` 与 `error.message`（部分命令另有 `report`/`reason`）；`needs_attention: true` 时必须明确提醒。
 
 > 小贴士（仅 Windows 10/11）：长 JSON 参数优先写临时文件用 `--*-file` 传入（如 `--spec-file`、`--edits-file`、`--drafts-file`、`--policy-file`、`--settings-file`）避免转义出错；下文速查里的 `...` 均代表上面那行 `python "<本技能目录的绝对路径>/scripts/wb_toolbox.py"`。
 
@@ -58,40 +58,41 @@ python "<本技能目录的绝对路径>/scripts/wb_toolbox.py" <子命令> [参
 ### 账号绑定、添加（OAuth 授权入池）与切换
 - `... accounts list`：绑定账号与当前登录账号；`... accounts probe <名字>`：只读重查某账号登录态（不切号）。
 - `... accounts bind <名字> [--force]`【确认】：绑定当前桌面登录账号；`... accounts remove <名字>`【确认】：移除绑定。
-- **网页 OAuth 添加新账号**（只写快照进池、不替换桌面当前登录）：`... accounts login start --bind <备注名可空> --variant cn`（`cn` 国内 / `ai` 国际），从返回取 `login_id`（顶层或 `login.login_id`），每 2~3 秒执行 `... accounts login poll <login_id>` 直到 `result=="LOGIN_DONE"`（`login.completed=true`）。
-- 重登已绑定账号：`... accounts login start --account <已绑定名字>`（强制校验 UID 一致）后同样 `poll`；取消用 `... accounts login cancel <login_id>`。授权页若自动显示旧账号，**绝不点「退出登录」**，复制链接到浏览器无痕窗口打开。
+- **网页 OAuth 添加新账号**（只写快照进池、不替换桌面当前登录）：`... accounts login start --bind <备注名可空> --variant cn`（`cn` 国内 / `ai` 国际），从返回取 `login_id`（顶层 `login_id`、`login.login_id`，兼容字段 `loginId`），每 2~3 秒执行 `... accounts login poll <login_id>`。`poll` 返回四种 `result`：进行中是 `LOGIN_PENDING`（`ok:true` 继续等）；**只有 `result=="LOGIN_DONE"` 且顶层 `ok:true`（退出码 0、`login.ok:true`）才算授权成功**；`LOGIN_FAILED` 或 `LOGIN_CANCELLED` 时顶层 `ok:false`、退出码 1，按 `error.code` 与 `login.error` 如实告知用户失败原因，不要当成功也不要对同一已终态 `login_id` 继续轮询。
+- 重登已绑定账号：`... accounts login start --account <已绑定名字>`（强制校验 UID 一致）后同样 `poll`；取消用 `... accounts login cancel <login_id>`（已取消的请求不会在后台落盘凭据并翻回成功）。授权页若自动显示旧账号，**绝不点「退出登录」**，复制链接到浏览器无痕窗口打开。
 - `... accounts switch <名字>`【确认，会重启客户端中断当前对话】：单次在线预检通过后切号。可选 `--no-launch`（桌面未运行只写凭据不启动）、`--confirm-oauth-switch`（仅用户已知悉并同意外部 OAuth 凭据首刷 401/12153 风险时加）、`--follow-groups` / `--no-follow-groups`、`--no-lane` / `--lane-minutes N`。**严禁擅自加 `--allow-unverified`。**
 
 ### 对话检索、迁移、血缘与分组
 - `... search <关键词...> [--account <名字>] [--days N] [--role user|assistant] [--any] [--merge]`：跨账号全文检索（默认多词同时包含，`--any` 任一包含，`--merge` 折叠同源副本）。「按语义找对话」由你换关键词多搜几次、读片段自行汇总。
 - `... sessions list [--account <名字>]`：列出本地未删除会话。
-- `... sessions migrate --to <目标账号名> (--ids <id...> | --all) --mode move|copy [--dry-run] [--full]`【确认】：`move` 改归属源不再显示，`copy` 真复制新 ID 源保留；先加 `--dry-run` 看预检。空选择报 `NO_SELECTION` 绝不当作全量。
+- `... sessions migrate --to <目标账号名> (--ids <id...> | --all) --mode move|copy [--dry-run] [--full] [--reset-cloud-mapping]`【确认】：`move` 改归属源不再显示，`copy` 真复制新 ID 源保留；先加 `--dry-run` 看预检（dry-run 不写血缘库、不抢主库写锁）。空选择报 `NO_SELECTION` 绝不当作全量；`--all` 与 `--ids` 互斥（同传报 `BAD_REQUEST`）。**E3 云端映射守卫**：`move` 遇到源会话有 `edge_sync_mapping` 云端映射默认拦截，须改用 `copy` 或在用户明确同意清理映射后加 `--reset-cloud-mapping`（`--full` 已含）才执行（清理前自动做删前整库 `.db` 备份）。注意 `--all` 按未软删口径包含归档会话，只迁活跃会话请显式用 `--ids`。
 - `... lineage overview|passport <sid或L编号>|diff --a <sidA> --b <sidB>|batches`：血缘账本、护照、五态对比与批次；`... lineage fast-forward --from-sid <A> --to-sid <B>`【确认】：严格线性前缀无损快进。
-- `... sessions rollback --op-id <批次id> --dry-run` → 用户确认后去 `--dry-run`【确认】：按哈希守卫回滚，不强拽已二次迁走的会话。
+- `... sessions rollback --op-id <批次id> --dry-run` → 用户确认后去 `--dry-run`【确认】：按哈希守卫回滚，不强拽已二次迁走或回滚规划后又聊了新消息的会话（文件覆盖前自动备份当前 JSONL，覆盖/回收有快照复核）。`--manifest <路径>` 仅限 `~/.workbuddy/toolbox/backups/` 根目录下的 `migrate-*.json`（v3 与可核验 v2 统一走安全回滚通道，`backups/` 外路径一律拒绝）。
 - `... groups list` / `... groups preview --trigger manual --target <名字>`（只读）/ `... groups save --json '<规则JSON>'` / `... groups run ...` / `... groups delete <group_id>`【save/run/delete 确认】：工具箱内部 `tool_group` 分组随切随迁，不占用也不直接改原生 `spaces` 语义。
 
 ### 共享圈与自动补齐（`share` CLI，与 Web 同源，进程内直调不依赖 8765 端口）
 - `... share` 或 `... share status`：只读查共享状态、缺口与新账号提示；`... share preview --settings-json '<settings>'`：只读预演。
-- `... share apply --settings-json '<settings JSON>' [--mark-guide-done] --yes`【确认】：应用共享范围。`scope_mode`：`all` 全部账号 / `custom` 部分 / `none` 不共享；`content_mode`：`all` / `spaces` / `manual`。开启「全部账号共享全部对话」传 `{"scope_mode":"all","content_mode":"all"}`。
-- `... share fill-now [--to-uids uid1,uid2] --yes`【确认】：立即补齐共享差异副本；`... share inherit-apply --target-uids uid1,uid2 [--contribute-own] [--no-fill] --yes`【确认】：把现有策略同步到新账号；`... share lane-return --yes` / `... share lane-protect --minutes 60 --yes`【确认】：结束临时车道保护/设置保护分钟数。
+- `... share apply (--settings-json '<settings JSON>' | --settings-file <路径>) [--mark-guide-done] --yes`【确认】：应用共享范围。`--settings-*` **二选一必填非空 JSON**，且 JSON 内**必须显式带 `scope_mode`**（缺省或 `{}` 报 `BAD_REQUEST` 0 写入，不会默认全量共享）：`all` 全部账号 / `custom` 部分 / `none` 不共享；`content_mode`：`all` / `spaces` / `manual`。开启「全部账号共享全部对话」传 `{"scope_mode":"all","content_mode":"all"}`。传 `scope_mode:"none"` 关闭时会同步停用原共享分组（不再随切号/接力复制；若停用失败报 `SHARE_DISABLE_FAILED` 且不改配置）。
+- `... share fill-now [--to-uids uid1,uid2] --yes`【确认】：立即补齐共享差异副本（`--to-uids` 若传必须非空且全在圈内，省略表示全部圈成员）；`... share inherit-apply --target-uids uid1,uid2 [--contribute-own] [--no-fill] --yes`【确认】：把现有策略同步到新账号（**看结果不能只看 `ok`**：部分成功时 `ok:true` 但 `errors` 非空、`incomplete_count>0`；完全失败 `copied=0` 时 `ok:false, error.code="SHARE_FILL_FAILED"`，务必一并检查 `errors` 与 `incomplete_count` 再向用户汇报）；`... share lane-return --yes` / `... share lane-protect --minutes 60 --yes`【确认】：结束临时车道保护/设置保护分钟数。
 
 ### AI 会话批量命名与重命名（titles）
-用户让你「重命名/整理全部或部分会话标题」时**可以直接通过脚本完成**（不要求面板开着）：预览 → 建计划 → AI 归纳或按用户指定生成标题 → 给用户看清单并获确认 → 写入。默认只处理**当前登录账号**的会话；其他账号已有副本通过专用 `sync-replicas` 通道同步。
+用户让你「重命名/整理全部或部分会话标题」时**可以直接通过脚本完成**（不要求面板开着）：预览 → 建计划 → AI 归纳或按用户指定生成标题 → 给用户看清单并获确认 → 写入。默认只处理**当前登录账号**的会话；其他账号已有副本通过工具箱内置副本同步机制更新（**注意**：当「自动命名整理」总开关 `title_auto_tidy_enabled` 生效且前置满足时，`apply --via sqlite` 与 `record` 会在本地有成功写入项时**自动联动**用 SQL 直写方式同步副本标题；总开关未开启时只改当前账号，如需同步其他账号再用显式 `sync-replicas`）。
 - `... titles policies` / `... titles templates`：只读列策略与模板积木（内置 24 套模板 + `block_types`）。
 - `... titles policy-save --policy-file <p.json> [--as-new] [--set-default] --yes`【确认】：保存命名策略（`style` 六种风格 `clean/action/plain/minimal/detail/lively`、模板 `tpl_id` 或 `custom_blocks`、分隔符 `sep_override`、长度 `max_len` 6~200）。
 - `... titles preview (--policy-id <id> | --ids <sid...> | --spec-file <f.json>)`：纯内存预览（0 写入）。显式 `--ids` 会自动并入 `force_ids` 避免被策略默认范围或「保护手改标题」静默过滤。
-- `... titles plan <范围参数同上> [--edits-json '<JSON>' | --edits-file <f.json>] [--edits-mode manual_lock|requirement] [--include-archived]`：生成计划与回滚账本（不改标题），拿 `plan_id`。用户指定确切标题用默认 `manual_lock`（锁定手改文字直接生效、不走 AI）；用户提「按需求改成某风格/含义」用 `--edits-mode requirement` 让 AI 按要求改写后由后端按模板拼装。
-- `... titles context --plan-id <id>`：取待归纳抽样文本与 `style`/`style_hint`，由你或 `session-titler` 子代理（`Agent` 工具 `subagent_type="session-titler"`）归纳 `[{"sid":"...","summary":"..."}]`，写入临时文件后 `... titles draft --plan-id <id> --drafts-file <drafts.json>` 得到后端拼装好的最终标题。
+- `... titles plan <范围参数同上> [--edits-json '<JSON数组>' | --edits-file <f.json>] [--edits-mode manual_lock|requirement] [--include-archived]`：生成计划与回滚账本（不改标题），拿 `plan_id`（`edits` 必须是 `[{sid, draft}]` JSON 数组，传单个对象或非数组会报 `BAD_JSON` 而非静默丢弃）。用户指定确切标题用默认 `manual_lock`（锁定手改文字直接生效、不走 AI）；用户提「按需求改成某风格/含义」用 `--edits-mode requirement` 让 AI 按要求改写后由后端按模板拼装。
+- `... titles context --plan-id <id>`：取待归纳抽样文本与 `style`/`style_hint`，由你或 `session-titler` 子代理（`Agent` 工具 `subagent_type="session-titler"`）归纳非空数组 `[{"sid":"...","summary":"..."}]`（带 `user_requirement` 的条目也可产出按要求改好的 `{"sid":"...","title":"完整标题"}`），写入临时文件后 `... titles draft --plan-id <id> --drafts-file <drafts.json>` 得到后端拼装好的最终标题（空数组或非数组报 `BAD_JSON`，sid 均不属于该计划报 `DRAFT_NO_MATCH`）。
 - 把最终标题对照给用户确认后执行（二选一）：
-  - 本地直写：`... titles apply --plan-id <id> --via sqlite --confirmed`（客户端运行时界面不立即刷新；加 `--allow-while-client-running` 前必须告知用户需重开列表或自行重启客户端，**绝不擅自杀客户端进程**）。
-  - 官方工具（运行中立即刷新）：`... titles apply --plan-id <id> --via prepare` → 按返回参数逐条调用宿主官方会话改名工具 → 结果写 JSON 文件后 `... titles record --plan-id <id> --results-file <r.json>` 记账。
-- `... titles sync-replicas --plan-id <id>`（先 dry-run 给用户看）→ 确认且自动命名总开关生效后加 `--execute`【确认】：同步其他账号已有副本标题。
-- `... titles status --plan-id <id>` / `... titles batches --limit 30`：进度与历史批次；回滚先 `... titles rollback --batch-id <id>`（默认 dry-run）→ 确认后加 `--execute`（`--via sqlite` 另加 `--confirmed`）【确认】。
+  - 本地直写：`... titles apply --plan-id <id> --via sqlite --confirmed`（客户端运行时界面不立即刷新；加 `--allow-while-client-running` 前必须告知用户需重开列表或自行重启客户端，**绝不擅自杀客户端进程**）。未先 `draft` 归纳的 `pending_ai` 项会被自动跳过（返回 `skipped_pending_ai`），不会把占位草稿或需求原文写进标题。
+  - 官方工具（运行中立即刷新）：`... titles apply --plan-id <id> --via prepare` → 按返回参数逐条调用宿主官方会话改名工具 → 结果写**非空 JSON 数组**文件后 `... titles record --plan-id <id> --results-file <r.json>` 记账。`record` 只接受 `queued` 项并核对本地真实生效标题（用户在窗口内手改过的记 `post_hash=NULL` 不被回滚覆盖；未真实改成的记 `NOT_APPLIED`）。
+  - **副本联动提示**：以上 `apply`（`applied+unchanged>0`）与 `record`（本次新记 `applied>0`）在总开关生效时会自动同步副本（内部 SQL 直写副本库，目标分组强制与总开关前置批准的共享圈 `group_id` 一致且要求该分组 `enabled=true`）；**自 v1.7.2 起隐式副本同步不再绕过客户端运行保护**——若 WorkBuddy 客户端正在运行或副本同步失败，本地结果仍 `ok:true`，但会返回 `replica_sync_ok:false` 与 `replica_sync_error` 并在 `report` 写明原因（且不置 `replica_sync_done=true`），请如实转告用户并稍后重试 `sync-replicas` 补齐，不要当作已完整同步。
+- `... titles sync-replicas --plan-id <id>`（先 dry-run 给用户看）→ 确认且自动命名总开关生效后加 `--execute`【确认】（`--execute` 即确认，此命令没有 `--yes`）：同步其他账号已有副本标题（只按精确副本关系匹配，预演与实写候选口径一致）。
+- `... titles status --plan-id <id>` / `... titles batches --limit 30`：进度与历史批次；回滚先 `... titles rollback --batch-id <id>`（默认 dry-run）→ 确认后加 `--execute`（`--via sqlite` 另加 `--confirmed`）【确认】（模块层所有非 dry-run 回滚均校验 `confirmed`）。
 - `... titles auto status`：只读查「自动命名整理」总开关与前置；`... titles auto on|off --yes`【确认】：开关总开关（`on` 要求共享圈已开「全部账号共享全部对话」且分组规则启用有目标，不满足返回 `SHARE_ALL_REQUIRED` 不强开；开启后整理会同步副本，`off` 后只改当前登录账号）。
-- **命名三红线**：绝不往 JSONL 追加 `custom-title` 或改写转录正文；绝不绕过 `sync-replicas` 直接 SQL UPDATE 其他账号会话；绝不未 dry-run / 未确认就真写。
+- **命名三红线**：绝不往 JSONL 追加 `custom-title` 或改写转录正文；绝不绕过工具箱内置副本同步机制手动 SQL 改其他账号会话（跨账号改副本只走总开关自动联动或 `titles sync-replicas` 通道）；绝不未 dry-run / 未向用户展示并确认最终标题就真写（除非用户在面板明确选择了文档已声明的「Web 后台直接跑/不预览直接改」模式）。
 
 ### 积分接力、设置、自启、诊断与更新
-- `... relay plan [--threshold N]`（只读）/ `... relay now [--to <账号>] [--ids ... | --all] [--mode move|copy] [--follow-groups]`【确认，会预检目标令牌、交接对话并重启客户端】。
+- `... relay plan [--threshold N]`（只读）/ `... relay now [--to <账号>] (--ids ... | --all | --session-id <sid>) [--mode move|copy] [--follow-groups] [--confirm-oauth-switch]`【确认，会预检目标令牌、交接对话并重启客户端】：`--ids`/`--all`/`--session-id` **三选一**（多传报 `BAD_REQUEST`，空选择报 `NO_SELECTION`）。目标是网页 OAuth 快照（`external_oauth`）须用户同意后加 `--confirm-oauth-switch`；若返回 `RELAY_PARTIAL`（`error.code` 同为 `RELAY_PARTIAL`）表示对话已处理但切号未排上，点「仅重试切换」或单独切号，不要重跑接力；`LANE_STAY` 是车道保护驻守当前号（保护机制，不要绕过车道强切）。
 - `... relay auto status` / `... relay auto on [--threshold 30] [--every 5]` / `... relay auto off`【on/off 确认】：自动接力（守护进程热读生效，有 1 分钟宽限期，不重启守护进程）。
 - `... settings` / `... settings set --json '<设置JSON>'`【set 确认】：查看/修改白名单设置（**改配置只用 `settings set` 或对应 CLI，不手改 `config.json`**）。
 - `... autostart status|install|uninstall`【install/uninstall 确认】：开机自启双计划任务；`... doctor --online`：诊断；`... check-update`：只读检查 GitHub 新版本。
